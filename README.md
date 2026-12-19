@@ -1,0 +1,16 @@
+# cida
+
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
+The agent letter of the forge family `cid`: what an agent or a person runs at the two ends of a change, to land it.
+
+The packages of this letter are the members of one Cargo workspace, each in a directory of its own.
+
+| Package | Kind | What | Where |
+|---|---|---|---|
+| `cida` | library and binary | Put commits into a repository's push queue (`cida push`, `cida main-push`) | [`cida/`](cida/README.md) |
+
+Each package keeps its own licence files in its directory. CI is declared once, in `.ci/ccid.toml`. The folder `proof/` holds the scripts that
+prove the programs equal to the shell scripts they replace.

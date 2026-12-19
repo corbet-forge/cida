@@ -1,0 +1,25 @@
+[package]
+name = "cida"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository = "https://git.corbet.ch/corbet-forge/cida"
+description = "What an agent or a person runs at the two ends of a change: queue a push, wait for a fact of the fleet"
+include = ["src/**", "README.md", "LICENSE", "LICENSES/**", "Cargo.toml"]
+
+[lib]
+name = "cida"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cida"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
