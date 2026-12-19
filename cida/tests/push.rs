@@ -359,3 +359,61 @@ fn main_push_waits_for_the_landing_or_the_rejection() {
         "{rc}: {out}"
     );
 }
+
+#[test]
+fn a_hung_fetch_ends_the_wait_with_a_failure() {
+    let f = Forge::new("main-push-hung");
+    git(
+        &f.work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{}:refs/heads/main", f.base),
+        ],
+    );
+    let _ = fs::write(f.tmp.join("plan"), "ok\n");
+    // a git that hangs in every fetch
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let bin = f.tmp.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("git");
+    fs::write(
+        &stub,
+        format!("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = fetch ] && exec sleep 60; done\nexec {} \"$@\"\n", real.trim()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .current_dir(&f.work)
+        .args(["main-push", &f.tip, "lane", "topic", "--wait", "2"])
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("QUEUE_PUSH_BACKOFF", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("git fetch did not finish within the wait of 2s"),
+        "{text}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the wait ended with the fetch: {:?}",
+        started.elapsed()
+    );
+}

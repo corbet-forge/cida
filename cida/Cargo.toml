@@ -5,7 +5,7 @@ edition = "2021"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 repository = "https://git.corbet.ch/corbet-forge/cida"
 description = "What an agent or a person runs at the two ends of a change: queue a push, wait for a fact of the fleet"
-include = ["src/**", "config.example", "README.md", "LICENSE", "LICENSES/**", "Cargo.toml"]
+include = ["src/**", "config.example", "README.md", "Cargo.toml"]
 
 [lib]
 name = "cida"

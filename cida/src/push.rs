@@ -53,6 +53,31 @@ fn git_ok(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// A `git fetch` that may not outlive `limit`: `None` when it did not finish in time (it is killed), else whether it succeeded.
+fn git_fetch_within(args: &[&str], limit: Duration) -> Option<bool> {
+    let mut child = Command::new("git")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) => {}
+            Err(_) => return Some(false),
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The sha origin holds for REF (empty: no such ref); `None` when origin cannot be asked.
 fn remote_tip(refname: &str) -> Option<String> {
     let (code, out) = git_capture(&["ls-remote", "origin", refname], false)?;
@@ -260,19 +285,28 @@ pub fn queue_main_push(
     if wait == 0 {
         return 0;
     }
-    let end = now() + wait;
+    let end = now().saturating_add(wait);
     let rejected_ref = format!("refs/remotes/origin/queue-rejected/{lane}/{topic}");
     while now() < end {
         // Two fetches, not one: the old script asked for both refs in one command, and git refuses the whole command when the
         // queue-rejected ref does not exist (the usual case), so origin/main was never updated and --wait could not see a landing.
         let spec = format!("+refs/heads/queue-rejected/{lane}/{topic}:{rejected_ref}");
-        let _ = git_ok(&[
-            "fetch",
-            "-q",
-            "origin",
-            "+refs/heads/main:refs/remotes/origin/main",
-        ]);
-        let _ = git_ok(&["fetch", "-q", "origin", &spec]);
+        // a fetch may not outlive the wait: a hung one ends it with a failure
+        for args in [
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ][..],
+            &["fetch", "-q", "origin", &spec][..],
+        ] {
+            let left = Duration::from_secs(end.saturating_sub(now()).max(1));
+            if git_fetch_within(args, left).is_none() {
+                eprintln!("queue-main-push: git fetch did not finish within the wait of {wait}s: the wait ends, {sha} is not known to be on main");
+                return 1;
+            }
+        }
         if git_ok(&[
             "merge-base",
             "--is-ancestor",

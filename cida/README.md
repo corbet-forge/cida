@@ -17,7 +17,12 @@ retried once after `QUEUE_PUSH_BACKOFF` seconds (default 3), anything else is a 
 `queue-push: <sha> is queued as queue/<lane>/<topic>`.
 
 `cida main-push` is the same for scripts (all its output goes to stderr). With `--wait SECONDS` it looks every 20 seconds until the commit is part of
-`origin/main` (exit 0), is the tip of `queue-rejected/<lane>/<topic>` (exit 1) or the time is over (exit 2).
+`origin/main` (exit 0), is the tip of `queue-rejected/<lane>/<topic>` (exit 1) or the time is over (exit 2). A `git fetch` that does not finish before
+the time is over is killed and ends the wait with exit 1 and a line that says so.
+
+Known limits of the wait: it re-reads the forge every 20 seconds until its deadline (polling); the planned replacement is an event from the forge
+delivered through the relay of `cidh`, so that the wait ends when the landing happens. After a re-push of the SAME sha that the queue rejected before,
+the forge's old `queue-rejected/<lane>/<topic>` still holds that sha, so the wait says "rejected" at once.
 
 ## fleet-wait
 
@@ -30,7 +35,7 @@ fleet-wait [--timeout SEC] converged <host> <sha>  # the converged-nixos.json re
 fleet-wait [--timeout SEC] published <sha>         # the signed stable.json revision includes <sha>
 fleet-wait [--timeout SEC] trained <sha>           # every train host runs a commit that includes <sha>
 fleet-wait [--timeout SEC] lock-free <name>        # the lock directory <name> is gone (owner printed while waiting)
-fleet-wait [--timeout SEC] gate <sha> [context]    # forge status success (default context "ci / ci-verdict (push)"); fails at once on failure/error
+fleet-wait [--timeout SEC] gate <sha> [context]    # forge status success (context: the argument, else `FLEET_GATE_CONTEXT`); fails at once on failure/error
 fleet-wait status                                  # one-shot summary
 ```
 
@@ -50,12 +55,12 @@ a line that is not an assignment is refused). An invented example is [`config.ex
 | `FLEET_PUBLISHED_URL` | the signed release pointer (`stable.json`) |
 | `FLEET_HOST_<name>` | the ssh destination of host `<name>` for `converged <name>` |
 | `FLEET_TRAIN_HOSTS` | the ssh destinations `trained` checks, space separated |
-| `FLEET_STATE_DIR` | the receiver's state directory on the hosts (default `/var/lib/nixdeploy`) |
+| `FLEET_STATE_DIR` | required for `converged` and `trained`: the receiver's state directory on the hosts, where `converged-nixos.json` is |
 | `FLEET_LOCK_ROOT` | the directory of named lock directories for `lock-free` |
-| `FLEET_GATE_CONTEXT` | the default status context of `gate` and `status` |
+| `FLEET_GATE_CONTEXT` | required for `gate` without a context argument and for the gate line of `status`: the status context |
 
 ### Reads only, and never as root
 
 The receiver writes `converged-<plane>.json` mode 0644 in a 0755 directory, so the converged revision is read with an ordinary login
-(`ssh <user>@<host> jq ...`). The tool refuses an ssh destination that logs in as root. Besides that it reads the release pointer over HTTPS, the forge
+(`ssh <user>@<host> jq ...`). The tool refuses an ssh destination that logs in as root: `converged` for a named host and `trained` for any train host refuse it at the start (exit 2, one line), never after waiting. Besides that it reads the release pointer over HTTPS, the forge
 API, and fetches the local checkout. Facts come from the processes `git`, `ssh` and `curl`.

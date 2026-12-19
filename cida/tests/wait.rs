@@ -136,6 +136,41 @@ fn the_facts_that_need_no_network() {
     assert!(out.contains("lock held: lane-a "), "{out}");
     fs::remove_dir_all(locks.join("deploy")).unwrap();
     expect(0, &[("FLEET_LOCK_ROOT", lr)], &["lock-free", "deploy"]);
+    // a root login for a train host is refused at the start, with one line, not at every poll until the timeout
+    let started = std::time::Instant::now();
+    let out = expect(
+        2,
+        &[
+            (
+                "FLEET_TRAIN_HOSTS",
+                "alice@n0.example.org root@n1.example.org",
+            ),
+            ("FLEET_STATE_DIR", "/state"),
+        ],
+        &["trained", &f.landed],
+    );
+    assert!(
+        out.contains("refusing a root login (root@n1.example.org)"),
+        "{out}"
+    );
+    assert_eq!(out.trim().lines().count(), 1, "{out}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // nothing is built in: the state directory and the gate context must be set
+    let out = expect(
+        2,
+        &[("FLEET_TRAIN_HOSTS", "alice@n0.example.org")],
+        &["trained", &f.landed],
+    );
+    assert!(
+        out.contains("FLEET_STATE_DIR") || out.contains("STATE_DIR"),
+        "{out}"
+    );
+    let out = expect(
+        2,
+        &[("FLEET_FORGE_API", "http://127.0.0.1:9/api")],
+        &["gate", &f.landed],
+    );
+    assert!(out.contains("GATE_CONTEXT"), "{out}");
     expect(2, &[], &["published", &f.landed]); // no FLEET_PUBLISHED_URL
     expect(2, &[], &["gate", &f.landed]); // no FLEET_FORGE_API
 }

@@ -34,6 +34,11 @@ enum Check {
 }
 
 fn usage_text(timeout: &str, ctx: &str) -> String {
+    let ctx = if ctx.is_empty() {
+        String::new()
+    } else {
+        format!(", now \"{ctx}\"")
+    };
     format!(
         "usage: fleet-wait [--timeout SEC] <cmd>   (default timeout {timeout}s; exit 0 ok, 1 timeout/failure, 2 usage)
   landed <sha>             <sha> (the tip you queue-pushed) is part of main; fails at once when the queue rejected it (queue-rejected/**)
@@ -41,7 +46,7 @@ fn usage_text(timeout: &str, ctx: &str) -> String {
   published <sha>          signed stable.json revision includes <sha>
   trained <sha>            every host of FLEET_TRAIN_HOSTS records a commit that includes <sha>
   lock-free <name>         the lock directory FLEET_LOCK_ROOT/<name> is gone
-  gate <sha> [context]     forge status is success (default \"{ctx}\")
+  gate <sha> [context]     forge status is success (context: the argument, else the setting FLEET_GATE_CONTEXT{ctx})
   status                   one-shot summary
 "
     )
@@ -159,7 +164,7 @@ impl Wait {
         self.s.get("FLEET_PUBLISHED_URL")
     }
     fn state_dir(&self) -> &str {
-        self.s.get_or("FLEET_STATE_DIR", "/var/lib/nixdeploy")
+        self.s.get("FLEET_STATE_DIR")
     }
     fn lock_root(&self) -> &str {
         self.s.get("FLEET_LOCK_ROOT")
@@ -168,8 +173,7 @@ impl Wait {
         self.s.get("FLEET_TRAIN_HOSTS")
     }
     fn gate_context(&self) -> &str {
-        self.s
-            .get_or("FLEET_GATE_CONTEXT", "ci / ci-verdict (push)")
+        self.s.get("FLEET_GATE_CONTEXT")
     }
 
     /// `need NAME`: a setting that must not be empty (the message names the old variable, as before).
@@ -565,8 +569,12 @@ impl Wait {
         let gate = if self.api().is_empty() {
             "unreadable".to_string()
         } else {
-            self.status_of(&head, self.gate_context())
-                .unwrap_or_else(|_| "unreadable".to_string())
+            if self.gate_context().is_empty() {
+                "unreadable (FLEET_GATE_CONTEXT is empty)".to_string()
+            } else {
+                self.status_of(&head, self.gate_context())
+                    .unwrap_or_else(|_| "unreadable".to_string())
+            }
         };
         println!("origin/main: {head} gate: {gate}");
         0
@@ -590,6 +598,7 @@ impl Wait {
                     return Err(Stop::Usage);
                 }
                 let dest = self.host_dest(arg(0))?;
+                self.need("STATE_DIR", "FLEET_STATE_DIR")?;
                 self.fullsha(arg(1))?;
                 Ok(self.wait_loop(|| self.c_converged(arg(0), &dest, arg(1))))
             }
@@ -600,6 +609,11 @@ impl Wait {
             }
             "trained" => {
                 self.need("TRAIN_HOSTS", "FLEET_TRAIN_HOSTS")?;
+                self.need("STATE_DIR", "FLEET_STATE_DIR")?;
+                // a root login is refused here, once, and not found out at every poll until the timeout
+                for d in self.train_hosts().split_whitespace() {
+                    self.dest_ok(d)?;
+                }
                 self.fullsha(arg(0))?;
                 Ok(self.wait_loop(|| self.c_trained(arg(0))))
             }
@@ -617,15 +631,23 @@ impl Wait {
             }
             "gate" => {
                 self.need("API", "FLEET_FORGE_API")?;
-                self.fullsha(arg(0))?;
                 let ctx = if args.len() > 1 && !arg(1).is_empty() {
                     arg(1).to_string()
                 } else {
+                    self.need("GATE_CONTEXT", "FLEET_GATE_CONTEXT")?;
                     self.gate_context().to_string()
                 };
+                self.fullsha(arg(0))?;
                 Ok(self.wait_loop(|| self.c_gate(arg(0), &ctx)))
             }
-            "status" => Ok(self.status()),
+            "status" => {
+                let hosts = !self.s.names_with_prefix("FLEET_HOST_").is_empty()
+                    || !self.train_hosts().is_empty();
+                if hosts {
+                    self.need("STATE_DIR", "FLEET_STATE_DIR")?;
+                }
+                Ok(self.status())
+            }
             _ => Err(Stop::Usage),
         }
     }
@@ -671,13 +693,7 @@ pub fn main_with(args: &[String]) -> i32 {
         rest = &rest[2..];
     }
     let Some(cmd) = rest.first().filter(|c| !c.is_empty()) else {
-        eprint!(
-            "{}",
-            usage_text(
-                &timeout,
-                s.get_or("FLEET_GATE_CONTEXT", "ci / ci-verdict (push)")
-            )
-        );
+        eprint!("{}", usage_text(&timeout, s.get("FLEET_GATE_CONTEXT")));
         return 2;
     };
     if timeout.parse::<i64>().is_err() {

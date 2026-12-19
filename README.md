@@ -12,5 +12,4 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 |---|---|---|---|
 | `cida` | library and two binaries (`cida`, `fleet-wait`) | Put commits into a repository's push queue (`cida push`, `cida main-push`), and wait for a fact of a deployment (`fleet-wait`) | [`cida/`](cida/README.md) |
 
-Each package keeps its own licence files in its directory. CI is declared once, in `.ci/ccid.toml`. The folder `proof/` holds the scripts that
-prove the programs equal to the shell scripts they replace.
+CI is declared once, in `.ci/ccid.toml`.
