@@ -6,6 +6,8 @@
 
 The agent letter of the forge family `cid`: what an agent or a person runs at the two ends of a change, to land it and to ask for its state.
 
+The workspace also holds `cfrga`, the `cfrg land` and `cfrg observe` commands of `cfrg`. It moved here from the `cfrg` repository with its history.
+
 The packages of this letter are the members of one Cargo workspace, each in a directory of its own.
 
 | Package | Kind | What | Where |
