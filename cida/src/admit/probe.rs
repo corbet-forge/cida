@@ -6,7 +6,8 @@
 //! spawns a process: files are read, the refault rate waits between two reads of one counter.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// One reading of everything the decision needs. All memory values are in KiB.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +150,33 @@ pub fn parse_psi(content: &str) -> Option<(f64, f64)> {
         };
     }
     None
+}
+
+/// The swap-out counter (`pswpout`) from `vmstat` content; `None` when absent or unparsable.
+pub fn parse_vmstat_pswpout(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("pswpout") {
+            return fields.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+/// A rate from two counter readings `elapsed` apart: `None` when either reading is absent,
+/// the second is smaller than the first (a counter reset), or no time passed.
+fn counter_rate(previous: Option<u64>, current: Option<u64>, elapsed: Duration) -> Option<f64> {
+    match (previous, current) {
+        (Some(a), Some(b)) if b >= a => {
+            let secs = elapsed.as_secs_f64();
+            if secs > 0.0 {
+                Some((b - a) as f64 / secs)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The working-set refault counter from `vmstat` content: `workingset_refault_file` when the
@@ -302,33 +330,93 @@ fn caller_room(dir: &Path, cgroup_root: &Path) -> LevelPair {
     }
 }
 
+/// Everything except the two counter rates, read in one pass. Fails closed (`Err`) on
+/// unreadable `MemAvailable` or memory pressure, exactly as [`ProcProbe`] always did.
+struct BaseReading {
+    mem_available: u64,
+    arc_size: Option<u64>,
+    arc_c_min: Option<u64>,
+    psi_some_avg10: f64,
+    psi_some_avg60: f64,
+    refaults: Option<u64>,
+    pswpout: Option<u64>,
+    caller_current: Option<u64>,
+    caller_limit: Option<u64>,
+    caller_cgroup_path: Option<String>,
+}
+
+fn read_base(
+    proc_root: &Path,
+    cgroup_root: &Path,
+    cgroup_path: Option<&Path>,
+) -> Result<BaseReading, String> {
+    let mem_available = read_string(&proc_root.join("meminfo")).and_then(|c| parse_meminfo(&c));
+    let Some(mem_available) = mem_available else {
+        return Err("unreadable: MemAvailable".to_string());
+    };
+    let pressure =
+        read_string(&proc_root.join("pressure").join("memory")).and_then(|c| parse_psi(&c));
+    let Some((psi_some_avg10, psi_some_avg60)) = pressure else {
+        return Err("unreadable: memory pressure".to_string());
+    };
+    let (arc_size, arc_c_min) = match read_string(&proc_root.join("spl/kstat/zfs/arcstats")) {
+        Some(c) => parse_arcstats(&c),
+        None => (None, None),
+    };
+    let vmstat = read_string(&proc_root.join("vmstat"));
+    let (caller_current, caller_limit, caller_path) =
+        match caller_cgroup_dir(proc_root, cgroup_root, cgroup_path) {
+            Some((dir, shown)) => {
+                let (current, limit) = caller_room(&dir, cgroup_root);
+                (current, limit, Some(shown))
+            }
+            None => (None, None, None),
+        };
+    Ok(BaseReading {
+        mem_available,
+        arc_size,
+        arc_c_min,
+        psi_some_avg10,
+        psi_some_avg60,
+        refaults: vmstat.as_deref().and_then(parse_vmstat_refaults),
+        pswpout: vmstat.as_deref().and_then(parse_vmstat_pswpout),
+        caller_current,
+        caller_limit,
+        caller_cgroup_path: caller_path,
+    })
+}
+
+fn base_snapshot(base: &BaseReading, refaults_per_s: Option<f64>) -> Snapshot {
+    Snapshot {
+        mem_available: base.mem_available,
+        arc_size: base.arc_size,
+        arc_c_min: base.arc_c_min,
+        psi_some_avg10: base.psi_some_avg10,
+        psi_some_avg60: base.psi_some_avg60,
+        refaults_per_s,
+        caller_current: base.caller_current,
+        caller_limit: base.caller_limit,
+        caller_cgroup_path: base.caller_cgroup_path.clone(),
+    }
+}
+
 impl Probe for ProcProbe {
     fn snapshot(&self, window: Duration) -> Result<Snapshot, String> {
-        let meminfo = read_string(&self.proc_root.join("meminfo")).and_then(|c| parse_meminfo(&c));
-        let Some(mem_available) = meminfo else {
-            return Err("unreadable: MemAvailable".to_string());
-        };
-        let pressure = read_string(&self.proc_root.join("pressure").join("memory"))
-            .and_then(|c| parse_psi(&c));
-        let Some((psi_some_avg10, psi_some_avg60)) = pressure else {
-            return Err("unreadable: memory pressure".to_string());
-        };
-
-        // The ARC is a bonus reclaimable pool; a machine without it (or without ZFS) is fine.
-        let (arc_size, arc_c_min) =
-            match read_string(&self.proc_root.join("spl/kstat/zfs/arcstats")) {
-                Some(c) => parse_arcstats(&c),
-                None => (None, None),
-            };
-
-        // Two reads of the refault counter, `window` apart; the rate is delta over that time.
+        let first = read_base(
+            &self.proc_root,
+            &self.cgroup_root,
+            self.cgroup_path.as_deref(),
+        )?;
+        // Two reads of the refault counter, `window` apart; the rate is delta over that
+        // time, exactly as before. A zero window reads the same value twice, a rate of 0.
         let vmstat_path = self.proc_root.join("vmstat");
-        let first = read_string(&vmstat_path).and_then(|c| parse_vmstat_refaults(&c));
-        if !window.is_zero() {
+        let second = if window.is_zero() {
+            first.refaults
+        } else {
             std::thread::sleep(window);
-        }
-        let second = read_string(&vmstat_path).and_then(|c| parse_vmstat_refaults(&c));
-        let refaults_per_s = match (first, second) {
+            read_string(&vmstat_path).and_then(|c| parse_vmstat_refaults(&c))
+        };
+        let refaults_per_s = match (first.refaults, second) {
             (Some(a), Some(b)) => {
                 let secs = window.as_secs_f64();
                 if secs > 0.0 {
@@ -339,30 +427,80 @@ impl Probe for ProcProbe {
             }
             _ => None,
         };
+        Ok(base_snapshot(&first, refaults_per_s))
+    }
+}
 
-        let (caller_current, caller_limit, caller_path) = match caller_cgroup_dir(
+/// A probe for a long-lived caller: it keeps the previous counters and the time of the
+/// previous call, and each [`Probe::snapshot`] returns the refault rate since the last
+/// call WITHOUT sleeping. The first call has no rate (`refaults_per_s` is `None`, as when
+/// the counter is absent); a counter reset (a smaller value) also gives no rate instead
+/// of a negative one. Rates are per counter: each is `None` until both readings exist.
+/// The `now` seam injects the clock; the production constructor uses [`Instant::now`].
+struct PreviousReading {
+    refaults: Option<u64>,
+    // Kept for the swap-out rate; read once `Snapshot` carries it.
+    #[allow(dead_code)]
+    pswpout: Option<u64>,
+    at: Instant,
+}
+
+type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+
+pub struct RollingProbe {
+    pub proc_root: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub cgroup_path: Option<PathBuf>,
+    previous: Mutex<Option<PreviousReading>>,
+    now: Clock,
+}
+
+impl RollingProbe {
+    pub fn new(proc_root: impl Into<PathBuf>, cgroup_root: impl Into<PathBuf>) -> Self {
+        RollingProbe {
+            proc_root: proc_root.into(),
+            cgroup_root: cgroup_root.into(),
+            cgroup_path: None,
+            previous: Mutex::new(None),
+            now: Box::new(Instant::now),
+        }
+    }
+
+    /// A rolling probe whose clock is `now` (tests inject a fake clock; no real sleeps).
+    pub fn with_clock(
+        proc_root: impl Into<PathBuf>,
+        cgroup_root: impl Into<PathBuf>,
+        now: Box<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
+        RollingProbe {
+            proc_root: proc_root.into(),
+            cgroup_root: cgroup_root.into(),
+            cgroup_path: None,
+            previous: Mutex::new(None),
+            now,
+        }
+    }
+}
+
+impl Probe for RollingProbe {
+    fn snapshot(&self, _window: Duration) -> Result<Snapshot, String> {
+        let base = read_base(
             &self.proc_root,
             &self.cgroup_root,
             self.cgroup_path.as_deref(),
-        ) {
-            Some((dir, shown)) => {
-                let (current, limit) = caller_room(&dir, &self.cgroup_root);
-                (current, limit, Some(shown))
-            }
-            None => (None, None, None),
+        )?;
+        let at = (self.now)();
+        let mut guard = self.previous.lock().expect("rolling probe state");
+        let refaults_per_s = match guard.as_ref() {
+            Some(prev) => counter_rate(prev.refaults, base.refaults, at.duration_since(prev.at)),
+            None => None,
         };
-
-        Ok(Snapshot {
-            mem_available,
-            arc_size,
-            arc_c_min,
-            psi_some_avg10,
-            psi_some_avg60,
-            refaults_per_s,
-            caller_current,
-            caller_limit,
-            caller_cgroup_path: caller_path,
-        })
+        *guard = Some(PreviousReading {
+            refaults: base.refaults,
+            pswpout: base.pswpout,
+            at,
+        });
+        Ok(base_snapshot(&base, refaults_per_s))
     }
 }
 
@@ -656,6 +794,82 @@ mod tests {
         let s = probe.snapshot(Duration::ZERO).expect("s");
         assert_eq!(s.caller_current, Some(1024));
         assert_eq!(s.caller_limit, None);
+    }
+
+    fn fake_clock(
+        start: Instant,
+    ) -> (
+        Box<dyn Fn() -> Instant + Send + Sync>,
+        std::sync::Arc<std::sync::Mutex<Instant>>,
+    ) {
+        let current = std::sync::Arc::new(std::sync::Mutex::new(start));
+        let held = current.clone();
+        (Box::new(move || *held.lock().expect("clock")), current)
+    }
+
+    #[test]
+    fn rolling_probe_first_call_has_no_rate() {
+        let t = TempDir::new("rolling-first");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", "workingset_refault_file 100\npswpout 1000\n");
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1048576\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        let (clock, _set) = fake_clock(Instant::now());
+        let rolling =
+            RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
+        let s = rolling.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.refaults_per_s, None);
+    }
+
+    #[test]
+    fn rolling_probe_rate_is_delta_over_elapsed() {
+        let t = TempDir::new("rolling-rate");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", "workingset_refault_file 100\npswpout 1000\n");
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1048576\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        let start = Instant::now();
+        let (clock, set) = fake_clock(start);
+        let rolling =
+            RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
+        let _ = rolling.snapshot(Duration::ZERO).expect("first");
+        // Two seconds pass and the counter advances by 400: 200 per second.
+        t.write("proc/vmstat", "workingset_refault_file 500\npswpout 3000\n");
+        *set.lock().expect("clock") = start + Duration::from_secs(2);
+        let s = rolling.snapshot(Duration::ZERO).expect("second");
+        assert_eq!(s.refaults_per_s, Some(200.0));
+    }
+
+    #[test]
+    fn rolling_probe_counter_reset_gives_no_rate() {
+        let t = TempDir::new("rolling-reset");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", "workingset_refault_file 500\npswpout 3000\n");
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1048576\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        let start = Instant::now();
+        let (clock, set) = fake_clock(start);
+        let rolling =
+            RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
+        let _ = rolling.snapshot(Duration::ZERO).expect("first");
+        t.write("proc/vmstat", "workingset_refault_file 100\npswpout 10\n");
+        *set.lock().expect("clock") = start + Duration::from_secs(1);
+        let s = rolling.snapshot(Duration::ZERO).expect("second");
+        assert_eq!(s.refaults_per_s, None);
+    }
+
+    #[test]
+    fn parse_vmstat_pswpout_cases() {
+        assert_eq!(parse_vmstat_pswpout("pswpout 42\n"), Some(42));
+        assert_eq!(parse_vmstat_pswpout("nr_free_pages 1\n"), None);
+        assert_eq!(parse_vmstat_pswpout(""), None);
+        assert_eq!(parse_vmstat_pswpout("pswpout junk\n"), None);
     }
 
     #[test]
