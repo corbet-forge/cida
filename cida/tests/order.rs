@@ -189,6 +189,61 @@ fn pushes_releases_and_the_bot() {
     assert_eq!(classify(&infra, &p), 0);
 }
 
+#[test]
+fn an_infra_repository_is_class_zero_only_for_delivery() {
+    let p = policy();
+    let infra = |handle: &str, event: &str, git_ref: &str| {
+        let mut j = job(handle, "org-infra", 1, event, git_ref);
+        j.repo = "deploy".to_string();
+        j
+    };
+    // Delivery: class 0.
+    for (event, git_ref) in [
+        ("push", "refs/heads/main"),
+        ("schedule", "refs/heads/main"),
+        ("workflow_dispatch", "refs/heads/work"),
+        ("push", "refs/heads/queue/7"),
+        ("push", "refs/heads/queue-batch/7"),
+        ("push", "refs/tags/v1.0.0"),
+    ] {
+        assert_eq!(
+            classify(&infra("d", event, git_ref), &p),
+            0,
+            "{event} {git_ref}"
+        );
+    }
+    let mut release = infra("r", "push", "refs/heads/work");
+    release.workflow = "release.yaml".to_string();
+    assert_eq!(classify(&release, &p), 0);
+    // Not delivery: the normal rules, the organisation being a priority organisation.
+    assert_eq!(classify(&infra("w", "push", "refs/heads/work"), &p), 2);
+    assert_eq!(
+        classify(&infra("pr", "pull_request", "refs/pull/3/head"), &p),
+        3
+    );
+    assert_eq!(
+        classify(&infra("bot", "push", "refs/heads/renovate/x"), &p),
+        3
+    );
+    let mut outside = p.clone();
+    outside.priority_organisations.clear();
+    assert_eq!(
+        classify(&infra("w", "push", "refs/heads/work"), &outside),
+        3
+    );
+}
+
+#[test]
+fn an_unreadable_run_of_an_infra_repository_stays_class_zero() {
+    let p = policy();
+    let mut unreadable = job("u", "org-infra", 1, "", "");
+    unreadable.repo = "deploy".to_string();
+    assert_eq!(classify(&unreadable, &p), 0);
+    // Elsewhere it is nothing special: class 3.
+    let other = job("o", "org-libre", 1, "", "");
+    assert_eq!(classify(&other, &p), 3);
+}
+
 // ---- the order ----
 
 #[test]
@@ -209,7 +264,7 @@ fn classes_are_served_in_turn() {
         job("c2", "org-prio", 2, "push", "refs/heads/work"),
         push_main("c1", "org-libre", 3),
         {
-            let mut i = job("c0", "org-infra", 4, "push", "refs/heads/work");
+            let mut i = job("c0", "org-infra", 4, "push", "refs/heads/main");
             i.repo = "deploy".to_string();
             i
         },
@@ -322,7 +377,7 @@ fn promotion_never_reaches_class_one_or_zero() {
     let mut c1 = push_main("c1", "org-libre", 2);
     c1.waited = 1_000_000;
     assert_eq!(effective_class(&c1, &p), 1);
-    let mut c0 = job("c0", "org-infra", 3, "push", "refs/heads/work");
+    let mut c0 = job("c0", "org-infra", 3, "push", "refs/heads/main");
     c0.repo = "deploy".to_string();
     assert_eq!(effective_class(&c0, &p), 0);
     // A job never promoted stays where it is without an age.

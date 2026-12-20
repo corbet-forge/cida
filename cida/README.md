@@ -389,7 +389,7 @@ The job order of the runner dispatcher, as a library (`cida::order`): a pure fun
 
 | Class | What |
 |---|---|
-| 0 | every job of an infrastructure repository (the caller names them) |
+| 0 | delivery of an infrastructure repository (the caller names them): its default-branch events, `queue/` and `queue-batch/` refs, dispatches, schedules, releases and unreadable runs; its other jobs follow the rules below |
 | 1 | a landing waits on it: a push to the default branch, a queue batch (`queue-batch/...`), a release (a tag, or a `release.yml` / `release.yaml` workflow) |
 | 2 | any other push of a priority organisation (the caller names them), and a `workflow_dispatch` run in such an organisation |
 | 3 | everything else: other dispatches (first runs, census runs), schedules, pushes of other organisations, the update bot's `renovate/` branches and pull requests |

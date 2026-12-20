@@ -9,10 +9,21 @@
 //!
 //! | Class | What |
 //! |---|---|
-//! | 0 | delivery of an infrastructure repository ([`Policy::infra_repositories`]): every job of such a repository |
+//! | 0 | delivery of an infrastructure repository ([`Policy::infra_repositories`]): its default-branch events, `queue/` and `queue-batch/` refs, dispatches, schedules and releases, and a run that cannot be read; its other jobs fall through to the rules below |
 //! | 1 | a landing waits on it: a push to the default branch, a queue batch (`queue-batch/...`), a release (a tag, or a `release.yml` / `release.yaml` workflow, however it was started) |
 //! | 2 | any other push run of a priority organisation ([`Policy::priority_organisations`]), and any `workflow_dispatch` run in such an organisation (a landing can wait on one, for example a probe) |
 //! | 3 | everything else: every other `workflow_dispatch` (first runs, census runs), schedules, pushes of other organisations, the update bot's `renovate/` branches and pull requests |
+//!
+//! The dispatch-class vectors describe the first step, applied to the current dispatcher (only its
+//! dispatch rule changes there); this module implements the full rule of the slice, so a schedule
+//! and a push to another branch outside the priority organisations are class 3 here.
+//!
+//! An infrastructure repository's job is class 0 only for a delivery event: any event on the
+//! default branch, a ref under `queue/` or `queue-batch/`, a `workflow_dispatch`, a `schedule`, a
+//! release (a tag or a `release.yml` / `release.yaml` workflow), or a run that cannot be read (a
+//! [`Job`] whose `event` is empty). Its other jobs are ranked like any other repository's: a push
+//! to another branch is class 2 when its organisation is a priority organisation, a pull request
+//! or the update bot's `renovate/` branch is class 3.
 //!
 //! A first run is a dispatch like the check a landing waits on; nothing in the event tells them
 //! apart. A dispatch therefore never reaches class 1 (unless it is a release), and the
@@ -75,6 +86,7 @@ pub struct Job {
     /// The forge's id of the job; a larger id is a younger job.
     pub job_id: u64,
     /// The event of its run: `push`, `workflow_dispatch`, `schedule`, `pull_request`, ...
+    /// Empty when the run could not be read.
     pub event: String,
     /// The full ref of the run: `refs/heads/main`, `refs/tags/v1`, `refs/pull/3/head`.
     pub git_ref: String,
@@ -98,6 +110,41 @@ impl Job {
         self.event.starts_with("pull_request")
     }
 
+    fn is_unreadable(&self) -> bool {
+        self.event.is_empty()
+    }
+
+    /// The branch of the ref, empty for any other kind of ref.
+    fn branch(&self) -> &str {
+        self.git_ref.strip_prefix("refs/heads/").unwrap_or("")
+    }
+
+    fn is_on_default_branch(&self) -> bool {
+        !self.branch().is_empty() && self.branch() == self.default_branch
+    }
+
+    fn is_queue_ref(&self) -> bool {
+        self.branch().starts_with("queue/") || self.branch().starts_with("queue-batch/")
+    }
+
+    fn is_release(&self) -> bool {
+        self.git_ref.starts_with("refs/tags/") || self.is_release_workflow()
+    }
+
+    /// An infrastructure repository's job that is delivery: class 0.
+    fn is_delivery(&self) -> bool {
+        if self.is_unreadable() {
+            return true;
+        }
+        if self.is_pull_request() {
+            return false;
+        }
+        self.is_on_default_branch()
+            || self.is_queue_ref()
+            || self.is_release()
+            || matches!(self.event.as_str(), "workflow_dispatch" | "schedule")
+    }
+
     fn is_release_workflow(&self) -> bool {
         let file = self.workflow.rsplit('/').next().unwrap_or("");
         file == "release.yml" || file == "release.yaml"
@@ -107,7 +154,7 @@ impl Job {
 /// What the order needs to know besides the jobs. The caller reads these from its declaration.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Policy {
-    /// Repositories of the infrastructure, as `owner/name`: their jobs are class 0.
+    /// Repositories of the infrastructure, as `owner/name`: their delivery jobs are class 0.
     pub infra_repositories: BTreeSet<String>,
     /// Organisations whose ordinary push runs are class 2.
     pub priority_organisations: BTreeSet<String>,
@@ -117,7 +164,7 @@ pub struct Policy {
 
 /// The class of a job, 0 (first) to 3, before any promotion.
 pub fn classify(job: &Job, policy: &Policy) -> u8 {
-    if policy.infra_repositories.contains(&job.repository()) {
+    if job.is_delivery() && policy.infra_repositories.contains(&job.repository()) {
         return 0;
     }
     if job.is_pull_request() {
@@ -137,8 +184,8 @@ fn classify_push(job: &Job, policy: &Policy) -> u8 {
     if job.git_ref.starts_with("refs/tags/") {
         return 1;
     }
-    let branch = job.git_ref.strip_prefix("refs/heads/").unwrap_or("");
-    if branch.starts_with("queue-batch/") || (!branch.is_empty() && branch == job.default_branch) {
+    let branch = job.branch();
+    if branch.starts_with("queue-batch/") || job.is_on_default_branch() {
         return 1;
     }
     if branch.starts_with("renovate/") {
