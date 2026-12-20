@@ -81,7 +81,10 @@ The decision, in order (all reasons are collected, never just the first): memory
 file-page refaults at or above their gate are added as `refaults` only together with real
 memory pressure (`avg10` at or above its gate), never alone — one cargo build on an idle
 machine reads over 1600 refaults per second, so refaults alone would refuse exactly when we
-work; the budget
+work; swap-outs at or above their gate are added as `swapping` in the same shape — only
+together with real memory pressure (`avg10` at or above its gate), never alone: a machine can
+swap thousands of pages per second harmlessly while it has memory to spare, and swap usage
+itself is never read (only the rate counts); the budget
 (`MemAvailable` + credited ARC above its floor − reserve) holding less than one peak refuses as
 `memory`; the caller's cgroup limit leaving room for less than one peak refuses as
 `caller-limit`. The caller's room is bounded by every cgroup on the way to the root, not only
@@ -131,6 +134,7 @@ Units are in the name.
 | `pressure_avg60_gate` | `--pressure-avg60-gate` | `CIDA_ADMIT_PRESSURE_AVG60_GATE` | 1.0 | Refuse at or above this memory pressure (`some`, `avg60`, percent), from the hand rule: at 1 % the page cache is already being fought over. |
 | `pressure_avg10_gate` | `--pressure-avg10-gate` | `CIDA_ADMIT_PRESSURE_AVG10_GATE` | 5.0 | Refuse at or above this short-term pressure (`some`, `avg10`, percent); catches a spike the 60 s average has not shown yet. |
 | `refault_gate_per_s` | `--refault-gate-per-s` | `CIDA_ADMIT_REFAULT_GATE_PER_S` | 500 | At or above this rate of file-page working-set refaults per second, `refaults` is added only together with real memory pressure (`avg10` at its gate), never alone: one cargo build on an idle machine reads over 1600/s, so refaults alone would refuse exactly when we work. 500 pages is about 2 MiB/s of re-read working set. Start value, to be tuned. |
+| `swapout_gate_per_s` | `--swapout-gate-per-s` | `CIDA_ADMIT_SWAPOUT_GATE_PER_S` | 1000 | At or above this rate of swap-outs (`pswpout`) per second, `swapping` is added only together with real memory pressure (`avg10` at its gate), never alone: a machine can swap thousands of pages per second harmlessly while it has memory to spare. Swap usage is never read; only the rate counts. Start value, to be tuned. |
 | `refault_window_ms` | `--refault-window-ms` | `CIDA_ADMIT_REFAULT_WINDOW_MS` | 1000 | The time between the two reads of the refault counter; one second makes the rate a per-second reading. |
 | `default_peak_mib` | `--default-peak-mib` | `CIDA_ADMIT_DEFAULT_PEAK_MIB` | 3072 | Peak of a known class when no measurement exists yet: the hand rule's 3 GiB per builder. |
 | `unmeasured_peak_mib` | `--unmeasured-peak-mib` | `CIDA_ADMIT_UNMEASURED_PEAK_MIB` | 8192 | Peak assumed for a class with neither a measurement nor `--peak-mib`; such a class is only ever admitted alone (one start). |

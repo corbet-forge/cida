@@ -24,6 +24,10 @@ pub struct Snapshot {
     pub psi_some_avg60: f64,
     /// Working-set refaults of file pages per second; `None` when the counter is absent.
     pub refaults_per_s: Option<f64>,
+    /// Swap-outs (`pswpout`) per second; `None` when there is no rate: on the first
+    /// call of a rolling probe, when the counter is absent, or on a reset. Swap
+    /// usage itself is never read.
+    pub swapout_per_s: Option<f64>,
     /// `memory.current` in KiB of the tightest cgroup level on the way from the caller to the
     /// root (see [`Snapshot::caller_limit`]); the caller's own when no level has a limit.
     /// `None` when it cannot be read.
@@ -386,7 +390,11 @@ fn read_base(
     })
 }
 
-fn base_snapshot(base: &BaseReading, refaults_per_s: Option<f64>) -> Snapshot {
+fn base_snapshot(
+    base: &BaseReading,
+    refaults_per_s: Option<f64>,
+    swapout_per_s: Option<f64>,
+) -> Snapshot {
     Snapshot {
         mem_available: base.mem_available,
         arc_size: base.arc_size,
@@ -394,6 +402,7 @@ fn base_snapshot(base: &BaseReading, refaults_per_s: Option<f64>) -> Snapshot {
         psi_some_avg10: base.psi_some_avg10,
         psi_some_avg60: base.psi_some_avg60,
         refaults_per_s,
+        swapout_per_s,
         caller_current: base.caller_current,
         caller_limit: base.caller_limit,
         caller_cgroup_path: base.caller_cgroup_path.clone(),
@@ -407,16 +416,21 @@ impl Probe for ProcProbe {
             &self.cgroup_root,
             self.cgroup_path.as_deref(),
         )?;
-        // Two reads of the refault counter, `window` apart; the rate is delta over that
-        // time, exactly as before. A zero window reads the same value twice, a rate of 0.
+        // Two reads of the counters, `window` apart; the rates are deltas over that
+        // time, exactly as before. A zero window reads the same values twice, a refault
+        // rate of 0 and no swap-out rate.
         let vmstat_path = self.proc_root.join("vmstat");
-        let second = if window.is_zero() {
-            first.refaults
+        let (second_refaults, second_pswpout) = if window.is_zero() {
+            (first.refaults, first.pswpout)
         } else {
             std::thread::sleep(window);
-            read_string(&vmstat_path).and_then(|c| parse_vmstat_refaults(&c))
+            let vmstat = read_string(&vmstat_path);
+            (
+                vmstat.as_deref().and_then(parse_vmstat_refaults),
+                vmstat.as_deref().and_then(parse_vmstat_pswpout),
+            )
         };
-        let refaults_per_s = match (first.refaults, second) {
+        let refaults_per_s = match (first.refaults, second_refaults) {
             (Some(a), Some(b)) => {
                 let secs = window.as_secs_f64();
                 if secs > 0.0 {
@@ -427,20 +441,24 @@ impl Probe for ProcProbe {
             }
             _ => None,
         };
-        Ok(base_snapshot(&first, refaults_per_s))
+        let swapout_per_s = if window.is_zero() {
+            None
+        } else {
+            counter_rate(first.pswpout, second_pswpout, window)
+        };
+        Ok(base_snapshot(&first, refaults_per_s, swapout_per_s))
     }
 }
 
 /// A probe for a long-lived caller: it keeps the previous counters and the time of the
 /// previous call, and each [`Probe::snapshot`] returns the refault rate since the last
-/// call WITHOUT sleeping. The first call has no rate (`refaults_per_s` is `None`, as when
-/// the counter is absent); a counter reset (a smaller value) also gives no rate instead
-/// of a negative one. Rates are per counter: each is `None` until both readings exist.
+/// call WITHOUT sleeping. The first call has no rate (`refaults_per_s` and
+/// `swapout_per_s` are `None`, as when a counter is absent); a counter reset (a smaller
+/// value) also gives no rate instead of a negative one. Rates are per counter: each is
+/// `None` until both readings exist.
 /// The `now` seam injects the clock; the production constructor uses [`Instant::now`].
 struct PreviousReading {
     refaults: Option<u64>,
-    // Kept for the swap-out rate; read once `Snapshot` carries it.
-    #[allow(dead_code)]
     pswpout: Option<u64>,
     at: Instant,
 }
@@ -491,16 +509,22 @@ impl Probe for RollingProbe {
         )?;
         let at = (self.now)();
         let mut guard = self.previous.lock().expect("rolling probe state");
-        let refaults_per_s = match guard.as_ref() {
-            Some(prev) => counter_rate(prev.refaults, base.refaults, at.duration_since(prev.at)),
-            None => None,
+        let (refaults_per_s, swapout_per_s) = match guard.as_ref() {
+            Some(prev) => {
+                let elapsed = at.duration_since(prev.at);
+                (
+                    counter_rate(prev.refaults, base.refaults, elapsed),
+                    counter_rate(prev.pswpout, base.pswpout, elapsed),
+                )
+            }
+            None => (None, None),
         };
         *guard = Some(PreviousReading {
             refaults: base.refaults,
             pswpout: base.pswpout,
             at,
         });
-        Ok(base_snapshot(&base, refaults_per_s))
+        Ok(base_snapshot(&base, refaults_per_s, swapout_per_s))
     }
 }
 
@@ -821,6 +845,7 @@ mod tests {
             RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
         let s = rolling.snapshot(Duration::ZERO).expect("s");
         assert_eq!(s.refaults_per_s, None);
+        assert_eq!(s.swapout_per_s, None);
     }
 
     #[test]
@@ -842,6 +867,8 @@ mod tests {
         *set.lock().expect("clock") = start + Duration::from_secs(2);
         let s = rolling.snapshot(Duration::ZERO).expect("second");
         assert_eq!(s.refaults_per_s, Some(200.0));
+        // pswpout advanced by 2000 over the same two seconds: 1000 per second.
+        assert_eq!(s.swapout_per_s, Some(1000.0));
     }
 
     #[test]
@@ -862,6 +889,7 @@ mod tests {
         *set.lock().expect("clock") = start + Duration::from_secs(1);
         let s = rolling.snapshot(Duration::ZERO).expect("second");
         assert_eq!(s.refaults_per_s, None);
+        assert_eq!(s.swapout_per_s, None);
     }
 
     #[test]
