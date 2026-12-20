@@ -10,9 +10,10 @@ fn main() {
         Some("push") => cida::push::push_main(&args[1..]),
         Some("main-push") => cida::push::main_push_main(&args[1..]),
         Some("wait") => cida::wait::main_with(&args[1..]),
+        Some("admit") => cida::admit::admit_main(&args[1..]),
         _ => {
             eprintln!(
-                "usage: cida <command> ...\n  push <lane> <topic> [REV]                      put commits into the push queue (queue/<lane>/<topic>)\n  main-push <rev> <lane> <topic> [--wait SECONDS]  the same for scripts; --wait blocks until the commit is in main (0 landed, 1 rejected, 2 not in time)\n  wait [--timeout SEC] <cmd> ...                 wait for a fact of the fleet (the program fleet-wait)"
+                "usage: cida <command> ...\n  push <lane> <topic> [REV]                      put commits into the push queue (queue/<lane>/<topic>)\n  main-push <rev> <lane> <topic> [--wait SECONDS]  the same for scripts; --wait blocks until the commit is in main (0 landed, 1 rejected, 2 not in time)\n  wait [--timeout SEC] <cmd> ...                 wait for a fact of the fleet (the program fleet-wait)\n  admit --class <name> [--peak-mib <n>] [--want <n>] [--json]  the memory gate before starting a worker (0 allow, 1 refuse, 2 usage; `admit record` stores a finished worker's peak)"
             );
             2
         }

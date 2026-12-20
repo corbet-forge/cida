@@ -2,7 +2,9 @@
 //!
 //! * [`push`]: `cida push` and `cida main-push` put commits into the push queue of a repository and optionally wait for the landing.
 //! * [`wait`]: `fleet-wait` (`cida wait`) blocks until a fact of the fleet is true and prints one line.
+//! * [`admit`]: `cida admit` is the memory gate before starting a worker: allow or refuse, with the reason and the numbers.
 
+pub mod admit;
 pub mod config;
 pub mod push;
 pub mod wait;

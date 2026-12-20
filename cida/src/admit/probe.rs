@@ -1,0 +1,668 @@
+//! Reading the memory facts the gate decides on: `/proc` snapshots and the caller's cgroup.
+//!
+//! The gate fails closed on the two inputs it cannot do without (`MemAvailable` and the memory
+//! pressure file): [`Probe::snapshot`] then returns `unreadable: <what>`. A missing ARC file or a
+//! missing refault counter is not an error; that input simply counts as absent. Nothing here
+//! spawns a process: files are read, the refault rate waits between two reads of one counter.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// One reading of everything the decision needs. All memory values are in KiB.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    /// `MemAvailable` from `/proc/meminfo`, in KiB.
+    pub mem_available: u64,
+    /// ZFS ARC size in KiB; `None` when the ARC stats file is absent.
+    pub arc_size: Option<u64>,
+    /// ZFS ARC floor (`c_min`) in KiB; `None` when the ARC stats file is absent.
+    pub arc_c_min: Option<u64>,
+    /// Memory pressure, `some` line of `/proc/pressure/memory`, `avg10` in percent.
+    pub psi_some_avg10: f64,
+    /// Memory pressure, `some` line of `/proc/pressure/memory`, `avg60` in percent.
+    pub psi_some_avg60: f64,
+    /// Working-set refaults of file pages per second; `None` when the counter is absent.
+    pub refaults_per_s: Option<f64>,
+    /// `memory.current` in KiB of the tightest cgroup level on the way from the caller to the
+    /// root (see [`Snapshot::caller_limit`]); the caller's own when no level has a limit.
+    /// `None` when it cannot be read.
+    pub caller_current: Option<u64>,
+    /// The limit in KiB of that tightest level: the smaller of its `memory.max` and
+    /// `memory.high` when numeric. `None` means no level on the way to the root has a numeric
+    /// limit (`max`, or the files are absent).
+    pub caller_limit: Option<u64>,
+    /// The caller's cgroup path as written in `/proc/self/cgroup` (or given by `--cgroup`).
+    pub caller_cgroup_path: Option<String>,
+}
+
+impl Snapshot {
+    /// The reclaimable ARC: `arc_size - arc_c_min`, saturating; 0 when the ARC is absent.
+    pub fn arc_reclaimable(&self) -> u64 {
+        match (self.arc_size, self.arc_c_min) {
+            (Some(size), Some(floor)) => size.saturating_sub(floor),
+            _ => 0,
+        }
+    }
+
+    /// Whether the ARC stats were available at all.
+    pub fn arc_available(&self) -> bool {
+        self.arc_size.is_some() && self.arc_c_min.is_some()
+    }
+}
+
+/// Where a snapshot comes from. The real probe reads `/proc` and sleeps between the two refault
+/// reads; a fake (tests) hands back a stored snapshot and never sleeps.
+pub trait Probe {
+    fn snapshot(&self, window: Duration) -> Result<Snapshot, String>;
+}
+
+/// The real probe: files under `proc_root` and `cgroup_root`, so tests can point it at a temp
+/// directory with fake files instead of the machine's `/proc`.
+#[derive(Debug, Clone)]
+pub struct ProcProbe {
+    pub proc_root: PathBuf,
+    pub cgroup_root: PathBuf,
+    /// The caller's cgroup as given by `--cgroup`: a cgroup directory, or a cgroupfs path
+    /// (relative, or absolute such as `/user.slice/...`) resolved under `cgroup_root`.
+    pub cgroup_path: Option<PathBuf>,
+}
+
+impl ProcProbe {
+    pub fn new(proc_root: impl Into<PathBuf>, cgroup_root: impl Into<PathBuf>) -> Self {
+        ProcProbe {
+            proc_root: proc_root.into(),
+            cgroup_root: cgroup_root.into(),
+            cgroup_path: None,
+        }
+    }
+}
+
+/// A fake probe: always the same snapshot, never sleeps between refault reads.
+#[derive(Debug, Clone)]
+pub struct FixedProbe {
+    pub snapshot: Snapshot,
+}
+
+impl Probe for FixedProbe {
+    fn snapshot(&self, _window: Duration) -> Result<Snapshot, String> {
+        Ok(self.snapshot.clone())
+    }
+}
+
+/// `MemAvailable` (KiB) from `meminfo` content; `None` when the line is missing or unparsable.
+pub fn parse_meminfo(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("MemAvailable:") {
+            return fields.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+/// `(size, c_min)` in KiB from ARC stats content; each is `None` when its line is missing or
+/// has fewer than three fields. The real file starts with two header lines and then has three
+/// columns `name type data`, the value being the third field in bytes.
+pub fn parse_arcstats(content: &str) -> (Option<u64>, Option<u64>) {
+    let (mut size, mut c_min) = (None, None);
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("size") => {
+                fields.next();
+                size = fields
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(bytes_to_kib);
+            }
+            Some("c_min") => {
+                fields.next();
+                c_min = fields
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(bytes_to_kib);
+            }
+            _ => {}
+        }
+    }
+    (size, c_min)
+}
+
+/// `(avg10, avg60)` of the `some` line from pressure content, in percent.
+pub fn parse_psi(content: &str) -> Option<(f64, f64)> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("some") {
+            continue;
+        }
+        let (mut avg10, mut avg60) = (None, None);
+        for field in fields {
+            if let Some(v) = field.strip_prefix("avg10=") {
+                avg10 = v.parse::<f64>().ok();
+            } else if let Some(v) = field.strip_prefix("avg60=") {
+                avg60 = v.parse::<f64>().ok();
+            }
+        }
+        return match (avg10, avg60) {
+            (Some(a10), Some(a60)) if a10.is_finite() && a60.is_finite() => Some((a10, a60)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The working-set refault counter from `vmstat` content: `workingset_refault_file` when the
+/// kernel has it, else the older `workingset_refault`.
+pub fn parse_vmstat_refaults(content: &str) -> Option<u64> {
+    let (mut file, mut plain) = (None, None);
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("workingset_refault_file") => {
+                file = fields.next().and_then(|v| v.parse::<u64>().ok())
+            }
+            Some("workingset_refault") => plain = fields.next().and_then(|v| v.parse::<u64>().ok()),
+            _ => {}
+        }
+    }
+    file.or(plain)
+}
+
+/// The cgroup path of the caller from `/proc/self/cgroup` content: the path of the `0::<path>`
+/// line (cgroup v2). `None` when there is no such line.
+pub fn parse_proc_self_cgroup(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let mut parts = line.splitn(3, ':');
+        if parts.next() == Some("0") && parts.next() == Some("") {
+            let path = parts.next().unwrap_or("").trim();
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// A cgroup memory value: `max` (or anything unparsable, or a missing file) is no limit.
+fn parse_limit_value(content: &str) -> Option<u64> {
+    let text = content.trim();
+    if text == "max" || text.is_empty() {
+        return None;
+    }
+    text.parse::<u64>().ok().map(bytes_to_kib)
+}
+
+/// cgroup v2 files count bytes; the rest of the gate counts KiB.
+fn bytes_to_kib(bytes: u64) -> u64 {
+    bytes / 1024
+}
+
+fn read_string(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// The cgroup directory to read the caller's usage from: the `--cgroup` override when given
+/// (an existing directory is used as it is; a cgroupfs path is resolved under `cgroup_root`),
+/// else the path in `/proc/self/cgroup` under `cgroup_root`.
+fn caller_cgroup_dir(
+    proc_root: &Path,
+    cgroup_root: &Path,
+    override_path: Option<&Path>,
+) -> Option<(PathBuf, String)> {
+    if let Some(path) = override_path {
+        let shown = path.to_string_lossy().into_owned();
+        if path.exists() {
+            return Some((path.to_path_buf(), shown));
+        }
+        // A cgroupfs absolute path such as /sys/fs/cgroup/user.slice/x, named under a fake root.
+        if let Ok(rest) = path.strip_prefix("/sys/fs/cgroup") {
+            let dir = cgroup_root.join(rest);
+            if dir.exists() {
+                return Some((dir, shown));
+            }
+        }
+        let rel = path.strip_prefix("/").unwrap_or(path);
+        let dir = cgroup_root.join(rel);
+        if dir.exists() {
+            return Some((dir, shown));
+        }
+        // Nothing exists: read from the resolved path anyway, every value will be absent.
+        let dir = path
+            .strip_prefix("/sys/fs/cgroup")
+            .map(|rest| cgroup_root.join(rest))
+            .unwrap_or(dir);
+        return Some((dir, shown));
+    }
+    let content = read_string(&proc_root.join("self").join("cgroup"))?;
+    let rel = parse_proc_self_cgroup(&content)?;
+    let stripped = rel.strip_prefix('/').unwrap_or(rel.as_str());
+    Some((cgroup_root.join(stripped), rel))
+}
+
+/// `(current, limit)` for one cgroup directory: `current` from `memory.current` in KiB, and
+/// `limit` the smaller numeric of `memory.max` / `memory.high` in KiB (`None` when neither is
+/// numeric).
+fn cgroup_level(dir: &Path) -> (Option<u64>, Option<u64>) {
+    let current = read_string(&dir.join("memory.current"))
+        .and_then(|c| c.trim().parse::<u64>().ok())
+        .map(bytes_to_kib);
+    let max = read_string(&dir.join("memory.max")).and_then(|c| parse_limit_value(&c));
+    let high = read_string(&dir.join("memory.high")).and_then(|c| parse_limit_value(&c));
+    let limit = match (max, high) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    (current, limit)
+}
+
+/// The caller's `(current, limit)` room: bounded by every cgroup on the way to the root, not
+/// only its own. For the caller's directory and each ancestor up to (excluding) the cgroup
+/// root, take the level with the smallest room (`limit - current`, with a missing current
+/// counting as a room below any measured one so a limit we cannot measure fails closed);
+/// a level with no numeric limit is ignored. When no level has a limit, the caller's own
+/// `(current, None)` is returned.
+type LevelPair = (Option<u64>, Option<u64>);
+
+fn caller_room(dir: &Path, cgroup_root: &Path) -> LevelPair {
+    let own = cgroup_level(dir);
+    // (current, limit-with-room-as-i128-for-comparison): a missing current with a limit ranks
+    // below every measured room, so it wins and `decide` fails closed on it.
+    let mut best: Option<(LevelPair, i128)> = None;
+    let mut level_dir: Option<PathBuf> = Some(dir.to_path_buf());
+    while let Some(level) = level_dir {
+        if level != *cgroup_root {
+            let (current, limit) = cgroup_level(&level);
+            if let Some(limit) = limit {
+                let room: i128 = match current {
+                    Some(c) => limit as i128 - c as i128,
+                    None => i128::MIN,
+                };
+                let better = match &best {
+                    None => true,
+                    Some((_, best_room)) => room < *best_room,
+                };
+                if better {
+                    best = Some(((current, Some(limit)), room));
+                }
+            }
+        }
+        // Walk up only inside the cgroup tree: stop at the cgroup root (never above it, so a
+        // `--cgroup` directory outside the root counts only its own level).
+        let parent = level.parent().map(Path::to_path_buf);
+        level_dir = match parent {
+            Some(p) if p != *cgroup_root && level.starts_with(cgroup_root) => Some(p),
+            _ => None,
+        };
+    }
+    match best {
+        Some((pair, _)) => pair,
+        None => own,
+    }
+}
+
+impl Probe for ProcProbe {
+    fn snapshot(&self, window: Duration) -> Result<Snapshot, String> {
+        let meminfo = read_string(&self.proc_root.join("meminfo")).and_then(|c| parse_meminfo(&c));
+        let Some(mem_available) = meminfo else {
+            return Err("unreadable: MemAvailable".to_string());
+        };
+        let pressure = read_string(&self.proc_root.join("pressure").join("memory"))
+            .and_then(|c| parse_psi(&c));
+        let Some((psi_some_avg10, psi_some_avg60)) = pressure else {
+            return Err("unreadable: memory pressure".to_string());
+        };
+
+        // The ARC is a bonus reclaimable pool; a machine without it (or without ZFS) is fine.
+        let (arc_size, arc_c_min) =
+            match read_string(&self.proc_root.join("spl/kstat/zfs/arcstats")) {
+                Some(c) => parse_arcstats(&c),
+                None => (None, None),
+            };
+
+        // Two reads of the refault counter, `window` apart; the rate is delta over that time.
+        let vmstat_path = self.proc_root.join("vmstat");
+        let first = read_string(&vmstat_path).and_then(|c| parse_vmstat_refaults(&c));
+        if !window.is_zero() {
+            std::thread::sleep(window);
+        }
+        let second = read_string(&vmstat_path).and_then(|c| parse_vmstat_refaults(&c));
+        let refaults_per_s = match (first, second) {
+            (Some(a), Some(b)) => {
+                let secs = window.as_secs_f64();
+                if secs > 0.0 {
+                    Some(b.saturating_sub(a) as f64 / secs)
+                } else {
+                    Some(0.0)
+                }
+            }
+            _ => None,
+        };
+
+        let (caller_current, caller_limit, caller_path) = match caller_cgroup_dir(
+            &self.proc_root,
+            &self.cgroup_root,
+            self.cgroup_path.as_deref(),
+        ) {
+            Some((dir, shown)) => {
+                let (current, limit) = caller_room(&dir, &self.cgroup_root);
+                (current, limit, Some(shown))
+            }
+            None => (None, None, None),
+        };
+
+        Ok(Snapshot {
+            mem_available,
+            arc_size,
+            arc_c_min,
+            psi_some_avg10,
+            psi_some_avg60,
+            refaults_per_s,
+            caller_current,
+            caller_limit,
+            caller_cgroup_path: caller_path,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let n = NEXT.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "cida-admit-probe-{}-{name}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, content).expect("write fake file");
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MEMINFO: &str = "MemTotal:       65536000 kB\nMemFree:        1000000 kB\nMemAvailable:  56623104 kB\nBuffers:           1234 kB\n";
+    const PRESSURE: &str = "some avg10=0.00 avg60=0.08 avg300=0.00 total=12345\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    const ARCSTATS: &str = "24 1 0x01 148 40256 1741276184 152451429050837\nname                            type data\nhits                            4    24580676692\nmisses                          4    12345\nsize                            4    4294967296\nc_min                           4    1073741824\nc_max                           4    1023999999999\n";
+    const VMSTAT: &str =
+        "nr_free_pages 10\nworkingset_refault_file 777000\nworkingset_refault 999000\n";
+
+    fn fake_tree() -> (TempDir, ProcProbe) {
+        let t = TempDir::new("tree");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/spl/kstat/zfs/arcstats", ARCSTATS);
+        t.write("proc/vmstat", VMSTAT);
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1288192\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        t.write("cgroup/worker1/memory.high", "1073741824\n");
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        (t, probe)
+    }
+
+    #[test]
+    fn parse_meminfo_cases() {
+        assert_eq!(parse_meminfo(MEMINFO), Some(56623104));
+        assert_eq!(parse_meminfo("MemTotal: 10 kB\n"), None);
+        assert_eq!(parse_meminfo(""), None);
+        assert_eq!(parse_meminfo("MemAvailable: plenty kB\n"), None);
+        assert_eq!(parse_meminfo("MemAvailable:\n"), None);
+        assert_eq!(parse_meminfo("garbage\nMemAvailable: 42 kB\n"), Some(42));
+    }
+
+    #[test]
+    fn parse_arcstats_cases() {
+        // size 4294967296 bytes = 4194304 KiB; c_min 1073741824 bytes = 1048576 KiB.
+        assert_eq!(parse_arcstats(ARCSTATS), (Some(4194304), Some(1048576)));
+        assert_eq!(parse_arcstats(""), (None, None));
+        assert_eq!(
+            parse_arcstats("size                            4    10240\n"),
+            (Some(10), None)
+        );
+        assert_eq!(
+            parse_arcstats("c_min                           4    3072\n"),
+            (None, Some(3))
+        );
+        assert_eq!(parse_arcstats("size junk\nc_min 3\n"), (None, None));
+        assert_eq!(
+            parse_arcstats("size 4 junk\nc_min 4 3072\n"),
+            (None, Some(3))
+        );
+        // fewer than three fields counts as missing
+        assert_eq!(parse_arcstats("size 10\n"), (None, None));
+        assert_eq!(parse_arcstats("garbage\n"), (None, None));
+    }
+
+    #[test]
+    fn parse_psi_cases() {
+        assert_eq!(parse_psi(PRESSURE), Some((0.0, 0.08)));
+        assert_eq!(
+            parse_psi("some avg10=1.25 avg60=2.50 avg300=9.99 total=5\n"),
+            Some((1.25, 2.5))
+        );
+        assert_eq!(
+            parse_psi("full avg10=1.00 avg60=1.00 avg300=1.00 total=0\n"),
+            None
+        );
+        assert_eq!(parse_psi(""), None);
+        assert_eq!(parse_psi("some avg10=1.00 total=0\n"), None);
+        assert_eq!(parse_psi("some avg10=soon avg60=0.10 total=0\n"), None);
+        assert_eq!(parse_psi("garbage\n"), None);
+    }
+
+    #[test]
+    fn parse_vmstat_refaults_cases() {
+        assert_eq!(parse_vmstat_refaults(VMSTAT), Some(777000));
+        assert_eq!(parse_vmstat_refaults("workingset_refault 55\n"), Some(55));
+        assert_eq!(
+            parse_vmstat_refaults("workingset_refault_file junk\nworkingset_refault 55\n"),
+            Some(55)
+        );
+        assert_eq!(parse_vmstat_refaults("nr_free_pages 1\n"), None);
+        assert_eq!(parse_vmstat_refaults(""), None);
+        assert_eq!(parse_vmstat_refaults("workingset_refault_file\n"), None);
+    }
+
+    #[test]
+    fn parse_proc_self_cgroup_cases() {
+        assert_eq!(
+            parse_proc_self_cgroup("0::/user.slice/user-1000.slice/session-2.scope\n"),
+            Some("/user.slice/user-1000.slice/session-2.scope".to_string())
+        );
+        assert_eq!(parse_proc_self_cgroup("0::/\n"), Some("/".to_string()));
+        assert_eq!(
+            parse_proc_self_cgroup("12:memory:/a/b\n0::/worker1\n"),
+            Some("/worker1".to_string())
+        );
+        assert_eq!(parse_proc_self_cgroup("12:memory:/a/b\n"), None);
+        assert_eq!(parse_proc_self_cgroup(""), None);
+        assert_eq!(parse_proc_self_cgroup("garbage\n"), None);
+        assert_eq!(parse_proc_self_cgroup("0::\n"), None);
+    }
+
+    #[test]
+    fn snapshot_from_fake_tree() {
+        let (_t, probe) = fake_tree();
+        let s = probe.snapshot(Duration::ZERO).expect("snapshot");
+        assert_eq!(s.mem_available, 56623104);
+        assert_eq!(s.arc_size, Some(4194304));
+        assert_eq!(s.arc_c_min, Some(1048576));
+        assert_eq!(s.arc_reclaimable(), 3145728);
+        assert_eq!(s.psi_some_avg10, 0.0);
+        assert_eq!(s.psi_some_avg60, 0.08);
+        assert_eq!(s.refaults_per_s, Some(0.0));
+        assert_eq!(s.caller_current, Some(1258));
+        // memory.max is "max", memory.high is numeric: the numeric one is the limit.
+        assert_eq!(s.caller_limit, Some(1048576));
+        assert_eq!(s.caller_cgroup_path.as_deref(), Some("/worker1"));
+    }
+
+    #[test]
+    fn snapshot_without_arc_file() {
+        let t = TempDir::new("noarc");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", "nr_free_pages 1\n");
+        t.write("proc/self/cgroup", "0::/\n");
+        t.write("cgroup/memory.current", "2048\n");
+        t.write("cgroup/memory.max", "max\n");
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let s = probe.snapshot(Duration::ZERO).expect("snapshot");
+        assert_eq!(s.arc_size, None);
+        assert_eq!(s.arc_c_min, None);
+        assert_eq!(s.arc_reclaimable(), 0);
+        assert_eq!(s.refaults_per_s, None);
+        assert_eq!(s.caller_current, Some(2));
+        assert_eq!(s.caller_limit, None);
+    }
+
+    #[test]
+    fn snapshot_caller_limit_is_smaller_numeric() {
+        let t = TempDir::new("limit");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", VMSTAT);
+        t.write("proc/self/cgroup", "0::/big\n");
+        t.write("cgroup/big/memory.current", "10240\n");
+        t.write("cgroup/big/memory.max", "9216000\n");
+        t.write("cgroup/big/memory.high", "5120000\n");
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        assert_eq!(
+            probe.snapshot(Duration::ZERO).expect("s").caller_limit,
+            Some(5000)
+        );
+        // and the other way round
+        t.write("cgroup/big/memory.max", "3072000\n");
+        assert_eq!(
+            probe.snapshot(Duration::ZERO).expect("s").caller_limit,
+            Some(3000)
+        );
+    }
+
+    #[test]
+    fn snapshot_cgroup_override_dir_and_relpath() {
+        let (_t, mut probe) = fake_tree();
+        let direct = _t.path().join("cgroup/worker1");
+        probe.cgroup_path = Some(direct);
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(1258));
+        probe.cgroup_path = Some(PathBuf::from("worker1"));
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(1258));
+        probe.cgroup_path = Some(PathBuf::from("/sys/fs/cgroup/worker1"));
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(1258));
+    }
+
+    #[test]
+    fn snapshot_fails_closed_without_memavailable_or_pressure() {
+        let t = TempDir::new("closed");
+        t.write("proc/meminfo", "MemTotal: 10 kB\n");
+        t.write("proc/pressure/memory", PRESSURE);
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let err = probe.snapshot(Duration::ZERO).expect_err("closed");
+        assert!(err.starts_with("unreadable:"), "{err}");
+        assert!(err.contains("MemAvailable"), "{err}");
+
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", "garbage\n");
+        let err = probe.snapshot(Duration::ZERO).expect_err("closed");
+        assert!(err.starts_with("unreadable:"), "{err}");
+        assert!(err.contains("pressure"), "{err}");
+    }
+
+    #[test]
+    fn fixed_probe_does_not_sleep() {
+        let (_t, probe) = fake_tree();
+        let snap = probe.snapshot(Duration::ZERO).expect("s");
+        let fake = FixedProbe { snapshot: snap };
+        let started = std::time::Instant::now();
+        let s = fake.snapshot(Duration::from_secs(30)).expect("s");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(s.mem_available, 56623104);
+    }
+
+    #[test]
+    fn snapshot_caller_room_from_ancestor_cgroups() {
+        // Parent has little room: its pair wins over the child's own.
+        let t = TempDir::new("ancestor");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", VMSTAT);
+        t.write("proc/self/cgroup", "0::/parent/child\n");
+        // child: current 1024 KiB, limit 102400 KiB -> room 101376 KiB
+        t.write("cgroup/parent/child/memory.current", "1048576\n");
+        t.write("cgroup/parent/child/memory.max", "104857600\n");
+        t.write("cgroup/parent/child/memory.high", "max\n");
+        // parent: current 102400 KiB, limit 103424 KiB -> room 1024 KiB (smallest)
+        t.write("cgroup/parent/memory.current", "104857600\n");
+        t.write("cgroup/parent/memory.max", "105906176\n");
+        t.write("cgroup/parent/memory.high", "max\n");
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(102400));
+        assert_eq!(s.caller_limit, Some(103424));
+
+        // Other way round: the child's own room is the smallest.
+        t.write("cgroup/parent/child/memory.max", "2097152\n"); // 2048 KiB limit
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(1024));
+        assert_eq!(s.caller_limit, Some(2048));
+
+        // Both unlimited: no limit, caller's own current.
+        t.write("cgroup/parent/child/memory.max", "max\n");
+        t.write("cgroup/parent/memory.max", "max\n");
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(1024));
+        assert_eq!(s.caller_limit, None);
+    }
+
+    #[test]
+    fn the_walk_up_stops_at_the_cgroup_root() {
+        let t = TempDir::new("stop-at-root");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", VMSTAT);
+        t.write("proc/self/cgroup", "0::/child\n");
+        t.write("cgroup/child/memory.current", "1048576\n");
+        t.write("cgroup/child/memory.max", "max\n");
+        // A directory ABOVE the cgroup root with a tight limit is not a cgroup level.
+        t.write("memory.current", "104857600\n");
+        t.write("memory.max", "105906176\n");
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.caller_current, Some(1024));
+        assert_eq!(s.caller_limit, None);
+    }
+
+    #[test]
+    fn caller_limit_value_parsing() {
+        assert_eq!(parse_limit_value("max\n"), None);
+        assert_eq!(parse_limit_value(""), None);
+        assert_eq!(parse_limit_value("junk\n"), None);
+        assert_eq!(parse_limit_value("12288\n"), Some(12));
+    }
+}
