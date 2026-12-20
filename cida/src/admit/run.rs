@@ -120,25 +120,18 @@ pub fn run_scope(
         };
         let mut new_id: Option<String> = None;
         if decision.allow && decision.granted >= 1 {
-            // One implementation with the library API: pushing the pending
-            // reservation inside this same critical section.
-            let id = reservations::new_id();
-            res.items.push(reservations::Reservation {
-                id: id.clone(),
-                class: request.class.clone(),
-                peak_kib: decision.peak_kib,
+            // The same pending-reservation construction the library `reserve`
+            // uses (`push_pending`), inside this same critical section, so the
+            // decision and the push stay under one lock.
+            new_id = Some(reservations::push_pending(
+                res,
+                &request.class,
+                decision.peak_kib,
                 stop_kib,
                 owner_uid,
-                boot_id: boot_id.clone(),
-                unit: reservations::unit_for(&id),
-                granted_at: now,
-                state: ResState::Pending,
-                invocation_id: None,
-                cgroup: None,
-                cgroup_inode: None,
-                armed_at: None,
-            });
-            new_id = Some(id);
+                &boot_id,
+                now,
+            ));
         }
         let text = format_text(&snapshot, settings, request, &decision);
         let doc = format_json(&snapshot, settings, request, &decision);

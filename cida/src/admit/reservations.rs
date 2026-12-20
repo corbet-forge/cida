@@ -325,6 +325,39 @@ pub fn peek_reservations(state_dir: &Path, current_boot: &str) -> Reservations {
     load_inner(state_dir, current_boot, false).0
 }
 
+/// Push one `pending` reservation onto an already-locked [`Reservations`] and
+/// return its id. This is the single construction both `admit run` (inside its
+/// `with_reservations` closure) and the library `reserve` entry point use, so
+/// there is one implementation of what a pending reservation is. The caller
+/// holds the lock; this helper only appends.
+pub fn push_pending(
+    res: &mut Reservations,
+    class: &str,
+    peak_kib: u64,
+    stop_kib: u64,
+    owner_uid: u32,
+    boot_id: &str,
+    now: i64,
+) -> String {
+    let id = new_id();
+    res.items.push(Reservation {
+        id: id.clone(),
+        class: class.to_string(),
+        peak_kib,
+        stop_kib,
+        owner_uid,
+        boot_id: boot_id.to_string(),
+        unit: unit_for(&id),
+        granted_at: now,
+        state: ResState::Pending,
+        invocation_id: None,
+        cgroup: None,
+        cgroup_inode: None,
+        armed_at: None,
+    });
+    id
+}
+
 /// Drop pending reservations older than `reservation_ttl_s` since `granted_at`.
 /// Returns whether anything was dropped.
 pub fn prune_expired_pending(res: &mut Reservations, now: i64, ttl_s: u64) -> bool {

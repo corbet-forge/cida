@@ -215,7 +215,13 @@ and by `admit run` when its scope ends). `cida admit list [--json]` prints the l
 their state and usage.
 
 A library caller that owns its cgroup (rather than starting through `admit run`) uses the
-same reservation API the CLI uses: `reserved_now_count(state_dir, settings, proc_root,
+same reservation API the CLI uses. To decide and reserve without a race, use
+`decide_and_reserve(state_dir, snapshot, settings, request, peak, boot_id, owner_uid,
+stop_kib, cgroup_root, now)`: it computes the reserved count, decides and — only when the
+decision allows — pushes one `pending` reservation, all under one lock, and returns
+`(Decision, Option<id>)`. (Deciding first and calling `reserve` afterwards would be two lock
+sections, so two callers could decide on the same reserved count and both reserve.)
+`reserved_now_count(state_dir, settings, proc_root,
 cgroup_root)` counts what
 live reservations already count against the budget; `reserve(state_dir, boot_id, owner_uid,
 class, peak_kib, stop_kib, now)` pushes a `pending` reservation and returns its id (it counts

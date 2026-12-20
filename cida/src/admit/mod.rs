@@ -1127,11 +1127,14 @@ fn reserved_now_count_parsed(
 
 /// Push a `pending` reservation for an admitted start and return its id: the start
 /// counts its full peak against the budget from now until it is armed or released
-/// (see [`arm`] and [`release`]). This is the one implementation `admit run` uses.
+/// (see [`arm`] and [`release`]).
 ///
-/// Library interface for a caller that owns its cgroup: decide with [`decide`] or
-/// [`decide_with_reserved`], then reserve the peak of each granted start, so the
-/// next decision sees earlier grants at once. A pending reservation older than
+/// Library interface for a caller that owns its cgroup. A caller that must
+/// decide with [`decide_with_reserved`] and then reserve should use
+/// [`decide_and_reserve`] instead: it computes the reserved count, decides and
+/// reserves under one lock, so two callers cannot decide on the same reserved
+/// count and both reserve. Use `reserve` alone when the decision was already
+/// made atomically (or no decision is needed). A pending reservation older than
 /// `Settings::reservation_ttl_s` is dropped.
 pub fn reserve(
     state_dir: &std::path::Path,
@@ -1142,25 +1145,65 @@ pub fn reserve(
     stop_kib: u64,
     now: i64,
 ) -> Result<String, String> {
-    let id = reservations::new_id();
     reservations::with_reservations(state_dir, boot_id, |res| {
-        res.items.push(reservations::Reservation {
-            id: id.clone(),
-            class: class.to_string(),
-            peak_kib,
-            stop_kib,
-            owner_uid,
-            boot_id: boot_id.to_string(),
-            unit: reservations::unit_for(&id),
-            granted_at: now,
-            state: reservations::ResState::Pending,
-            invocation_id: None,
-            cgroup: None,
-            cgroup_inode: None,
-            armed_at: None,
-        });
-    })?;
-    Ok(id)
+        reservations::push_pending(res, class, peak_kib, stop_kib, owner_uid, boot_id, now)
+    })
+}
+
+/// Decide with [`decide_with_reserved`] and, only when the decision allows,
+/// reserve one start — under one reservations lock.
+///
+/// The reserved count is computed inside the same lock section as the decision
+/// and the push, so two callers cannot both decide on the same reserved count
+/// and both reserve (the race `admit run`'s single critical section prevents).
+/// Returns the decision and, when it allows, the new reservation id (`None` on
+/// refusal, when nothing is pushed). One reservation is pushed per allowing
+/// call, for [`Decision::peak_kib`] against the budget; a caller wanting
+/// several starts asks with `want` and reserves the granted starts itself only
+/// after an allowing decision made atomically — for the common want-1 case this
+/// entry point is the whole gate.
+///
+/// Signature choice: direct arguments (state_dir, snapshot, settings, request,
+/// peak, boot_id, owner_uid, stop_kib, cgroup_root, now) rather than a closure
+/// around `with_reservations`, because the snapshot is taken before the lock
+/// (it may sleep between counter reads) and the lock section must contain no
+/// sleep and no spawn. Passing the snapshot in keeps that rule visible at the
+/// call site, exactly as `admit run` does.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_and_reserve(
+    state_dir: &std::path::Path,
+    snapshot: &Snapshot,
+    settings: &Settings,
+    request: &Request,
+    peak: PeakSource,
+    boot_id: &str,
+    owner_uid: u32,
+    stop_kib: u64,
+    cgroup_root: Option<&std::path::Path>,
+    now: i64,
+) -> Result<(Decision, Option<String>), String> {
+    let cg_root = cgroup_root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+    reservations::with_reservations(state_dir, boot_id, |res| {
+        reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
+        let reserved_now = reservations::count_reserved_kib(res, settings, now, &cg_root);
+        let decision = decide_with_reserved(snapshot, settings, request, peak, reserved_now);
+        let id = if decision.allow && decision.granted >= 1 {
+            Some(reservations::push_pending(
+                res,
+                &request.class,
+                decision.peak_kib,
+                stop_kib,
+                owner_uid,
+                boot_id,
+                now,
+            ))
+        } else {
+            None
+        };
+        (decision, id)
+    })
 }
 
 /// Arm a pending reservation with no invocation id (`enter`/scope: the caller owns
@@ -2535,6 +2578,122 @@ mod tests {
         // And asking once with want = n caps the unmeasured class at alone (1).
         let batched = decide_with_reserved(&s, &settings, &request(2), peak, 0);
         assert_eq!(batched.granted, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn decide_and_reserve_fixture(
+        name: &str,
+    ) -> (PathBuf, PathBuf, Settings, Snapshot, PeakSource) {
+        let (dir, state, _cg_root) = library_state(name);
+        let settings = Settings {
+            reserve_mib: 0,
+            ..Settings::default()
+        };
+        let mut s = snapshot();
+        s.arc_size = None;
+        s.arc_c_min = None;
+        s.mem_available = 10 * 1024 * 1024; // 10 GiB of budget, no reserve
+        s.caller_limit = None;
+        s.caller_current = None;
+        // A 6 GiB peak fits once but not twice in a 10 GiB budget.
+        let peak = PeakSource::Measured {
+            kib: 6 * 1024 * 1024,
+            runs: 4,
+        };
+        (dir, state, settings, s, peak)
+    }
+
+    #[test]
+    fn decide_and_reserve_reserves_on_allow_not_on_refuse() {
+        let (dir, state, settings, s, peak) = decide_and_reserve_fixture("dar-allow");
+        let cg_root = dir.join("cgroup");
+        let now = reservations::now_epoch();
+        let (d, id) = decide_and_reserve(
+            &state,
+            &s,
+            &settings,
+            &request(1),
+            peak,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("decide_and_reserve");
+        assert!(d.allow);
+        let id = id.expect("an allowing decision reserves");
+        let left = reservations::peek_reservations(&state, "boot-lib");
+        assert_eq!(left.items.len(), 1);
+        assert_eq!(left.items[0].id, id);
+        assert_eq!(left.items[0].state, reservations::ResState::Pending);
+        assert_eq!(left.items[0].peak_kib, d.peak_kib);
+
+        // A refusal pushes nothing: pressure refuses even with budget to spare.
+        let mut s2 = s.clone();
+        s2.psi_some_avg60 = 2.0;
+        let (d2, id2) = decide_and_reserve(
+            &state,
+            &s2,
+            &settings,
+            &request(1),
+            peak,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("decide_and_reserve refuse");
+        assert!(!d2.allow);
+        assert_eq!(id2, None);
+        let left = reservations::peek_reservations(&state, "boot-lib");
+        assert_eq!(left.items.len(), 1, "a refusal must not reserve");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_decide_and_reserve_sees_the_first_reservation() {
+        // Budget holds exactly one 6 GiB peak (10 GiB, no reserve): the first
+        // decide_and_reserve allows and reserves; the second, deciding under the
+        // same lock with that reservation counted, refuses.
+        let (dir, state, settings, s, peak) = decide_and_reserve_fixture("dar-seq");
+        let cg_root = dir.join("cgroup");
+        let now = reservations::now_epoch();
+        let (first, first_id) = decide_and_reserve(
+            &state,
+            &s,
+            &settings,
+            &request(1),
+            peak,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("first");
+        assert!(first.allow);
+        assert!(first_id.is_some());
+        assert_eq!(first.reserved_kib, 0);
+        let (second, second_id) = decide_and_reserve(
+            &state,
+            &s,
+            &settings,
+            &request(1),
+            peak,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("second");
+        assert!(!second.allow);
+        assert_eq!(second_id, None);
+        assert_eq!(second.reserved_kib, first.peak_kib);
+        let left = reservations::peek_reservations(&state, "boot-lib");
+        assert_eq!(left.items.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
