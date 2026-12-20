@@ -395,3 +395,5 @@ The job order of the runner dispatcher, as a library (`cida::order`): a pure fun
 | 3 | everything else: other dispatches (first runs, census runs), schedules, pushes of other organisations, the update bot's `renovate/` branches and pull requests |
 
 Within a class the scopes take turns, each oldest job first; the scope served longest ago goes first. Pull requests stay at the bottom of class 3. With a promotion age, a class-3 job that waited longer than it ranks as class 2 (never higher); `promotion_age_from` derives that age from the longest class-1 wait of a recorded window of at least six hours.
+
+`cida-order-replay [--infra-repo OWNER/NAME]... [--priority-org ORG]... [--promotion-age SECONDS] FILE` reads recorded queue snapshots (JSONL, one line per dispatcher cycle; the format is in the docs of `cida::order::replay`) and prints, per snapshot, the old order next to the new one, every job whose position changed with its old and new class, and the longest class-3 wait seen.

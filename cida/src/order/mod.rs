@@ -33,6 +33,10 @@
 //! [`order`] serves class by class (after promotion). Within a class the scopes take turns
 //! (round-robin); each scope serves its jobs oldest first by job id; the scopes are ranked by the
 //! time they were last served (a scope never served first), ties by their oldest job.
+//!
+//! [`replay`] reads recorded queue snapshots and puts the old order next to the new one.
+
+pub mod replay;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

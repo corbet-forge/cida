@@ -1,6 +1,7 @@
 //! The job order of the runner dispatcher (`cida::order`): the dispatch-class vectors, landing
 //! checks first, fairness, promotion and the replay of a recorded queue.
 
+use cida::order::replay;
 use cida::order::{
     classify, effective_class, fair_order, order, promotion_age_from, Job, Policy, Scope,
     MIN_WINDOW_SECS,
@@ -10,6 +11,7 @@ use std::collections::HashMap;
 
 /// The dispatch-class vectors. The file is the source of truth: a case added to it is run here.
 const VECTORS: &str = include_str!("fixtures/dispatch-class-vectors.json");
+const REPLAY: &str = include_str!("fixtures/order-replay.jsonl");
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -350,4 +352,63 @@ fn the_promotion_age_is_the_longest_class_one_wait_of_a_window_of_six_hours() {
     assert_eq!(promotion_age_from(&waits, 10 * 3600), Some(600));
     assert_eq!(promotion_age_from(&waits, MIN_WINDOW_SECS - 1), None);
     assert_eq!(promotion_age_from(&[], 24 * 3600), None);
+}
+
+// ---- the replay ----
+
+fn replay_policy() -> Policy {
+    let mut p = policy();
+    p.infra_repositories.clear();
+    p
+}
+
+#[test]
+fn the_replay_fixture_serves_the_landing_check_first() {
+    let snapshots = replay::parse(REPLAY).unwrap();
+    assert_eq!(snapshots.len(), 2);
+    for snapshot in &snapshots {
+        let cmp = replay::compare(snapshot, &replay_policy());
+        assert_eq!(cmp.new[0], "forge-landing-push", "{}", snapshot.label);
+        // The old order served it behind the first runs of the two other scopes.
+        assert!(cmp.old[0] != "forge-landing-push", "{}", snapshot.label);
+        let moved = cmp
+            .changes
+            .iter()
+            .find(|c| c.handle == "forge-landing-push")
+            .unwrap();
+        assert_eq!(
+            (moved.new_position, moved.old_class, moved.new_class),
+            (1, 1, 1)
+        );
+        assert!(moved.old_position > 1);
+        // The probe dispatch of the same organisation is class 2 and follows it; every first
+        // run is class 3 and waits behind both.
+        assert_eq!(cmp.new[1], "forge-probe-verify", "{}", snapshot.label);
+        assert!(cmp
+            .changes
+            .iter()
+            .filter(|c| c.handle.contains("-first-"))
+            .all(|c| c.old_class == 1 && c.new_class == 3 && c.new_position > c.old_position));
+        assert!(cmp.longest_class3_new > 0);
+    }
+}
+
+#[test]
+fn the_replay_report_names_the_moves_and_the_longest_wait() {
+    let text = replay::run(REPLAY, &replay_policy()).unwrap();
+    assert!(text.contains("snapshot 1 (2026-12-20T12:31:40Z): 68 waiting"));
+    assert!(text.contains("snapshot 2 (2026-12-20T12:31:50Z): 66 waiting"));
+    assert!(text.contains("forge-landing-push: position 3 -> 1, class 1 -> 1"));
+    assert!(text.contains("forge-probe-verify: position 6 -> 2, class 1 -> 2"));
+    assert!(text.contains("longest class-3 wait seen, new classes: 81 s"));
+    assert!(text.contains("longest class-3 wait seen, old classes: 0 s"));
+}
+
+#[test]
+fn the_replay_refuses_a_malformed_line() {
+    let err = replay::parse("{\"jobs\": [{\"handle\": \"x\"}]}").unwrap_err();
+    assert!(err.starts_with("line 1: "), "{err}");
+    assert!(replay::parse("not json").is_err());
+    assert!(replay::parse("{\"time\": \"t\"}").is_err());
+    assert!(replay::parse("\n\n").unwrap().is_empty());
 }

@@ -20,6 +20,11 @@ path = "src/main.rs"
 name = "fleet-wait"
 path = "src/bin/fleet-wait.rs"
 
+# Replays recorded queue snapshots through the old and the new job order (see `cida::order::replay`).
+[[bin]]
+name = "cida-order-replay"
+path = "src/bin/cida-order-replay.rs"
+
 [dependencies]
 serde_json = "1"
 base64 = "0.23"
