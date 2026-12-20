@@ -1,0 +1,1452 @@
+//! `cida admit watch`: the one long-running watcher unit. It stops ONLY scopes that
+//! `cida admit run` itself created (see [`crate::admit::reservations`]): a reservation can
+//! name nothing else, and at the moment of every signal the watcher's identity check must
+//! still match — unit name, boot id, InvocationID, ControlGroup, Description, cgroup inode,
+//! owner uid, and the watcher not being inside the target scope. Anything else: nothing is
+//! sent, one `not stopping` line is logged.
+//!
+//! Event-driven, no polling interval and no cron: inotify on the state directory and on each
+//! armed scope's `memory.events` (memory.high is set to the stop threshold at scope creation,
+//! so a crossing wakes the watcher), plus a blocking `poll` whose timeout is the next real
+//! deadline — a pending expiry, a confirm re-check while a scope is over its threshold, or
+//! the shared TERM→KILL grace. When nothing is armed and nothing pending, it blocks without
+//! timeout. Samples live only in memory; nothing about them is persisted.
+
+use crate::admit::events::{Event, Waiter};
+use crate::admit::peaks;
+use crate::admit::reservations::{self, ResState, Reservation};
+use crate::admit::units::{Signal, Units};
+use crate::admit::Settings;
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Everything the watcher needs from its surroundings, so tests can fake it all.
+pub struct Watcher {
+    pub settings: Settings,
+    pub state_dir: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub proc_root: PathBuf,
+    pub boot_id: String,
+    pub dry_run: bool,
+    /// Extra log file (`--log`), appended one line per stop like the stops file.
+    pub extra_log: Option<PathBuf>,
+}
+
+/// The stops file: the `stops_file` setting, else `<state_dir>/stops.log`.
+pub fn stops_path(settings: &Settings, state_dir: &Path) -> PathBuf {
+    match &settings.stops_file {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => state_dir.join("stops.log"),
+    }
+}
+
+fn gib1(kib: u64) -> String {
+    format!("{:.1} GiB", kib as f64 / 1048576.0)
+}
+
+/// The stop line (and, dry, the would-stop line): one line per stopped scope.
+#[allow(clippy::too_many_arguments)]
+pub fn stop_line(
+    verb: &str,
+    class: &str,
+    id: &str,
+    usage_kib: u64,
+    peak_kib: u64,
+    factor: u64,
+    samples: u32,
+    grace_s: u64,
+) -> String {
+    format!(
+        "cida-admit: {verb} {class} {id} at {} committed (anon+shmem+swap) of declared {} (factor {factor} %, {samples} samples), TERM then KILL after {grace_s} s",
+        gib1(usage_kib),
+        gib1(peak_kib)
+    )
+}
+
+/// Is `path` equal to or inside the cgroup `scope`?
+fn inside(path: &str, scope: &str) -> bool {
+    let scope = scope.trim_end_matches('/');
+    path == scope || path.starts_with(&format!("{scope}/"))
+}
+
+/// The identity check at the moment of every signal. `Ok(())` only when every recorded fact
+/// still matches the live unit and the watcher's own situation; otherwise `Err(what differs)`
+/// and nothing may be sent for this reservation.
+pub fn verify_identity(
+    res: &Reservation,
+    units: &dyn Units,
+    cgroup_root: &Path,
+    current_boot: &str,
+    watcher_uid: u32,
+    own_cgroup: &str,
+) -> Result<(), String> {
+    if res.state != ResState::Armed {
+        return Err("reservation is not armed".to_string());
+    }
+    if res.boot_id != current_boot {
+        return Err("boot id differs".to_string());
+    }
+    if res.unit != reservations::unit_for(&res.id) {
+        return Err("unit is not cida-admit-<id>.scope for its own id".to_string());
+    }
+    let Some(recorded_invocation) = res.invocation_id.as_deref() else {
+        return Err("no invocation id recorded".to_string());
+    };
+    let Some(recorded_cgroup) = res.cgroup.as_deref() else {
+        return Err("no cgroup recorded".to_string());
+    };
+    let Some(recorded_inode) = res.cgroup_inode else {
+        return Err("no cgroup inode recorded".to_string());
+    };
+    let facts = units.show(&res.unit)?;
+    if facts.invocation_id != recorded_invocation {
+        return Err("invocation id differs".to_string());
+    }
+    let last = facts
+        .control_group
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if last != res.unit || facts.control_group != recorded_cgroup {
+        return Err("control group differs".to_string());
+    }
+    if facts.description != reservations::expected_description(&res.id, &res.class) {
+        return Err("description differs".to_string());
+    }
+    if facts.active_state != "active" {
+        return Err(format!("active state is '{}'", facts.active_state));
+    }
+    let dir = reservations::cgroup_dir(cgroup_root, recorded_cgroup);
+    let inode = std::fs::metadata(&dir)
+        .map(|m| m.ino())
+        .map_err(|_| "cgroup directory differs (gone)".to_string())?;
+    if inode != recorded_inode {
+        return Err("cgroup inode differs".to_string());
+    }
+    if res.owner_uid != watcher_uid {
+        return Err("owner uid differs".to_string());
+    }
+    if inside(own_cgroup, recorded_cgroup) {
+        return Err("the watcher is inside the target scope".to_string());
+    }
+    Ok(())
+}
+
+/// A scope collected for stopping, kept across the shared grace period.
+#[allow(dead_code)]
+struct PendingKill {
+    res: Reservation,
+    usage_kib: u64,
+    samples: u32,
+    deadline: Instant,
+}
+
+pub struct Engine<'a> {
+    pub watcher: &'a Watcher,
+    pub units: &'a dyn Units,
+    pub log: &'a mut dyn Write,
+    /// Consecutive over-threshold evaluations per reservation id (memory only).
+    over: HashMap<String, u32>,
+    confirm_at: HashMap<String, Instant>,
+    pending_kills: Vec<PendingKill>,
+    watch_wd: HashMap<String, i32>,
+    /// Reservations whose `memory.events` watch failed (already logged + evaluated once).
+    watch_failed: std::collections::HashSet<String>,
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(watcher: &'a Watcher, units: &'a dyn Units, log: &'a mut dyn Write) -> Self {
+        Engine {
+            watcher,
+            units,
+            log,
+            over: HashMap::new(),
+            confirm_at: HashMap::new(),
+            pending_kills: Vec::new(),
+            watch_wd: HashMap::new(),
+            watch_failed: std::collections::HashSet::new(),
+        }
+    }
+
+    fn watcher_uid(&self) -> u32 {
+        reservations::self_uid(&self.watcher.proc_root)
+    }
+
+    fn own_cgroup(&self) -> String {
+        reservations::own_cgroup(&self.watcher.proc_root)
+    }
+
+    fn verify(&self, res: &Reservation) -> Result<(), String> {
+        verify_identity(
+            res,
+            self.units,
+            &self.watcher.cgroup_root,
+            &self.watcher.boot_id,
+            self.watcher_uid(),
+            &self.own_cgroup(),
+        )
+    }
+
+    /// Load the reservation table lock-free: the file is replaced by atomic rename, so a
+    /// lock-free read is consistent. Other-boot entries are dropped in memory only; the
+    /// file is never rewritten by a read. Only the watcher's writes take the lock.
+    fn load(&self) -> Vec<Reservation> {
+        reservations::peek_reservations(&self.watcher.state_dir, &self.watcher.boot_id).items
+    }
+
+    /// One-time loop startup step, factored out for tests: make the state directory exist
+    /// (so an inotify watch on it can be armed before anything else reads it), then arm
+    /// the state-directory watch. In dry-run a missing directory is refused instead (the
+    /// loop must not block forever without a way to learn about the directory) and
+    /// nothing is created. A failed `add_watch` on the state directory is an error the
+    /// caller reports and exits 1 on (the unit restarts the watcher) — never ignored.
+    pub fn setup_loop(&mut self, waiter: &mut dyn Waiter) -> Result<(), String> {
+        if self.watcher.dry_run {
+            if !self.watcher.state_dir.exists() {
+                return Err(format!(
+                    "state directory {} does not exist (dry-run creates nothing); refusing to start the watcher loop",
+                    self.watcher.state_dir.display()
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&self.watcher.state_dir).map_err(|e| {
+                format!(
+                    "cannot create state directory {}: {e}",
+                    self.watcher.state_dir.display()
+                )
+            })?;
+        }
+        waiter.add_watch(&self.watcher.state_dir).ok_or_else(|| {
+            format!(
+                "cannot watch the state directory {}",
+                self.watcher.state_dir.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Remove a reservation under the lock (never in dry-run).
+    fn remove(&self, id: &str) {
+        if !self.watcher.dry_run {
+            let _ = reservations::remove_id(&self.watcher.state_dir, &self.watcher.boot_id, id);
+        }
+        // samples are forgotten by the caller where relevant
+        let _ = id;
+    }
+
+    fn log_line(&mut self, line: &str) {
+        let _ = writeln!(self.log, "{line}");
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.over.remove(id);
+        self.confirm_at.remove(id);
+    }
+
+    /// One evaluation of one armed reservation: count a sample when over the threshold
+    /// (identity re-verified first), reset when below. Returns `Some((usage, samples))` when
+    /// the stop condition is reached, `Some` only then; `None` otherwise.
+    /// `gone` tells the caller the cgroup vanished (reservation dropped).
+    fn evaluate_one(&mut self, res: &Reservation) -> (Option<(u64, u32)>, bool) {
+        if res.stop_kib == 0 || res.state != ResState::Armed {
+            return (None, false);
+        }
+        let Some(cgroup) = res.cgroup.as_deref() else {
+            return (None, false);
+        };
+        let dir = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup);
+        if !dir.exists() {
+            self.forget(&res.id);
+            self.remove(&res.id);
+            return (None, true);
+        }
+        let usage = reservations::committed_kib(&dir).unwrap_or(0);
+        if usage < res.stop_kib {
+            self.over.insert(res.id.clone(), 0);
+            self.confirm_at.remove(&res.id);
+            return (None, false);
+        }
+        // Over the threshold: re-verify identity before this sample may count toward a stop.
+        match self.verify(res) {
+            Ok(()) => {}
+            Err(why) => {
+                self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+                self.over.insert(res.id.clone(), 0);
+                self.confirm_at.remove(&res.id);
+                // A unit systemctl can no longer show is gone: drop the reservation.
+                if self.units.show(&res.unit).is_err() {
+                    self.remove(&res.id);
+                    self.forget(&res.id);
+                    return (None, true);
+                }
+                return (None, false);
+            }
+        }
+        let samples = self.over.get(&res.id).copied().unwrap_or(0) + 1;
+        self.over.insert(res.id.clone(), samples);
+        if samples >= self.watcher.settings.stop_samples {
+            self.confirm_at.remove(&res.id);
+            (Some((usage, samples)), false)
+        } else {
+            self.confirm_at.insert(
+                res.id.clone(),
+                Instant::now() + Duration::from_millis(self.watcher.settings.confirm_interval_ms),
+            );
+            (None, false)
+        }
+    }
+
+    /// Stop a collected group: TERM every verified scope first, one shared grace, then KILL
+    /// the survivors (identity re-verified again). In loop mode the grace is a deadline of
+    /// the event loop instead (`stop_group_term` + `fire_due_kills`); in `--once` this waits
+    /// the grace through the waiter once.
+    fn stop_group(&mut self, group: Vec<(Reservation, u64, u32)>, waiter: &mut dyn Waiter) {
+        let termed = self.stop_group_term(group);
+        if termed.is_empty() {
+            return;
+        }
+        let grace = Duration::from_secs(self.watcher.settings.grace_s);
+        // One shared grace for all of them: a single wait, not a sleep per scope.
+        // A wait error here is logged; the KILL still fires (never silently skipped).
+        if let Err(e) = waiter.wait(Some(grace)) {
+            let _ = writeln!(self.log, "cida admit: waiting out the grace failed: {e}");
+        }
+        self.pending_kills.extend(termed);
+        self.fire_due_kills(true);
+    }
+
+    /// TERM phase of a stop group; returns the scopes now inside their grace period.
+    /// Dry-run prints `would stop` lines and sends nothing.
+    fn stop_group_term(&mut self, group: Vec<(Reservation, u64, u32)>) -> Vec<PendingKill> {
+        let settings = &self.watcher.settings;
+        let mut pending: Vec<PendingKill> = Vec::new();
+        for (res, usage, samples) in group {
+            // Re-verify identity immediately before the signal.
+            match self.verify(&res) {
+                Ok(()) => {}
+                Err(why) => {
+                    self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+                    if self.units.show(&res.unit).is_err() {
+                        self.remove(&res.id);
+                    }
+                    self.forget(&res.id);
+                    continue;
+                }
+            }
+            let line = stop_line(
+                if self.watcher.dry_run {
+                    "would stop"
+                } else {
+                    "stopped"
+                },
+                &res.class,
+                &res.id,
+                usage,
+                res.peak_kib,
+                settings.stop_factor_percent,
+                samples,
+                settings.grace_s,
+            );
+            if self.watcher.dry_run {
+                self.log_line(&line);
+                continue;
+            }
+            // Observed peak just before the TERM (a failure never prevents the stop).
+            let peak_kib = res.cgroup.as_deref().and_then(|cg| {
+                peaks::peak_from_cgroup(&reservations::cgroup_dir(&self.watcher.cgroup_root, cg))
+                    .ok()
+            });
+            // Under memory.high the kernel swaps, so memory.peak stops near the threshold:
+            // the observed size is at least what was committed when the stop was decided.
+            let peak_kib = Some(peak_kib.map_or(usage, |p| p.max(usage)));
+            if let Err(e) = self.units.kill(&res.unit, Signal::Term) {
+                let _ = writeln!(self.log, "cida admit: TERM for {} failed: {e}", res.id);
+            }
+            self.log_line(&line);
+            // Stops file: same line with an ISO-8601 UTC timestamp in front.
+            let stops = stops_path(settings, &self.watcher.state_dir);
+            let stamped = format!("{} {line}", peaks::utc_now_iso8601());
+            if let Some(parent) = stops.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            use std::io::Write as _;
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&stops)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{stamped}");
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        self.log,
+                        "cida admit: cannot append to {}: {e}",
+                        stops.display()
+                    );
+                }
+            }
+            if let Some(extra) = &self.watcher.extra_log {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(extra)
+                {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            // Optional notifier: the line as its single argument.
+            if let Some(cmd) = settings.notify_cmd.as_deref() {
+                if !cmd.trim().is_empty() {
+                    match std::process::Command::new(cmd).arg(&line).status() {
+                        Ok(s) if s.success() => {}
+                        Ok(_) => {
+                            let _ = writeln!(self.log, "cida admit: notifier '{cmd}' failed");
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                self.log,
+                                "cida admit: notifier '{cmd}' could not run: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(peak) = peak_kib {
+                if let Err(e) =
+                    peaks::record_and_save(&self.watcher.state_dir, &res.class, peak, settings)
+                {
+                    let _ = writeln!(self.log, "cida admit: recording peak failed: {e}");
+                }
+            }
+            self.remove(&res.id);
+            self.forget(&res.id);
+            pending.push(PendingKill {
+                res,
+                usage_kib: usage,
+                samples,
+                deadline: Instant::now() + Duration::from_secs(settings.grace_s),
+            });
+        }
+        pending
+    }
+
+    /// KILL phase: for each scope whose grace expired (or all when `force`, the `--once`
+    /// path after its single grace wait), re-verify identity and send KILL only then.
+    fn fire_due_kills(&mut self, force: bool) {
+        let now = Instant::now();
+        let mut due: Vec<PendingKill> = Vec::new();
+        let mut keep: Vec<PendingKill> = Vec::new();
+        for p in std::mem::take(&mut self.pending_kills) {
+            if force || p.deadline <= now {
+                due.push(p);
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending_kills = keep;
+        for p in due {
+            match self.verify(&p.res) {
+                Ok(()) => {
+                    if let Err(e) = self.units.kill(&p.res.unit, Signal::Kill) {
+                        let _ = writeln!(self.log, "cida admit: KILL for {} failed: {e}", p.res.id);
+                    }
+                }
+                Err(why) => {
+                    self.log_line(&format!("cida-admit: not stopping {}: {why}", p.res.id));
+                }
+            }
+        }
+    }
+
+    /// Evaluate every armed reservation once; collect and stop those that reached the stop
+    /// condition. With `confirm_now`, an over-threshold scope short of `stop_samples` is
+    /// re-evaluated back to back (no deadline wait) until it stops or drops below.
+    pub fn evaluate_all(
+        &mut self,
+        table: &[Reservation],
+        confirm_now: bool,
+        waiter: &mut dyn Waiter,
+    ) {
+        let mut group: Vec<(Reservation, u64, u32)> = Vec::new();
+        for res in table {
+            if res.state != ResState::Armed {
+                continue;
+            }
+            let (mut hit, _gone) = self.evaluate_one(res);
+            if confirm_now {
+                let mut guard = 0u32;
+                while hit.is_none() {
+                    guard += 1;
+                    if guard > self.watcher.settings.stop_samples {
+                        break;
+                    }
+                    if self.over.get(&res.id).copied().unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let (h, _) = self.evaluate_one(res);
+                    hit = h;
+                }
+            }
+            if let Some((usage, samples)) = hit {
+                group.push((res.clone(), usage, samples));
+            }
+        }
+        if !group.is_empty() {
+            self.stop_group(group, waiter);
+        }
+    }
+
+    /// The next real deadline: pending expiry, confirm re-check, or grace expiry.
+    fn next_deadline(&self, table: &[Reservation]) -> Option<Instant> {
+        let now = Instant::now();
+        let mut best: Option<Instant> = None;
+        let ttl = self.watcher.settings.reservation_ttl_s as i64;
+        let now_epoch = reservations::now_epoch();
+        for r in table {
+            if r.state == ResState::Pending {
+                let remain = (r.granted_at + ttl) - now_epoch;
+                let d = if remain <= 0 {
+                    now
+                } else {
+                    now + Duration::from_secs(remain as u64)
+                };
+                if best.is_none_or(|b| d < b) {
+                    best = Some(d);
+                }
+            }
+        }
+        for d in self.confirm_at.values() {
+            if best.is_none_or(|b| *d < b) {
+                best = Some(*d);
+            }
+        }
+        for p in &self.pending_kills {
+            if best.is_none_or(|b| p.deadline < b) {
+                best = Some(p.deadline);
+            }
+        }
+        best
+    }
+
+    /// Fire the earliest due deadline after a `wait` timeout (the waiter contract: an empty
+    /// return means the deadline it was given expired).
+    fn fire_earliest_deadline(&mut self, table: &mut Vec<Reservation>) {
+        // Grace expiry first if it is the earliest or already due.
+        let now = Instant::now();
+        let grace_due = self.pending_kills.iter().any(|p| p.deadline <= now);
+        // Confirm re-checks that are the earliest deadline this wake.
+        let earliest_confirm = self
+            .confirm_at
+            .iter()
+            .min_by_key(|(_, d)| *d)
+            .map(|(id, d)| (id.clone(), *d));
+        // Pending expiries.
+        let now_epoch = reservations::now_epoch();
+        let ttl = self.watcher.settings.reservation_ttl_s as i64;
+        let expired_pending: Vec<String> = table
+            .iter()
+            .filter(|r| {
+                r.state == ResState::Pending && now_epoch.saturating_sub(r.granted_at) > ttl
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        if !expired_pending.is_empty() && (earliest_confirm.is_none() || grace_due) {
+            // handled below together with confirm/grace checks
+        }
+        let mut fired = false;
+        if grace_due {
+            self.fire_due_kills(false);
+            fired = true;
+        }
+        if let Some((id, deadline)) = &earliest_confirm {
+            if deadline <= &now || !grace_due {
+                if let Some(res) = table.iter().find(|r| &r.id == id).cloned() {
+                    self.confirm_at.remove(id);
+                    let (hit, _gone) = self.evaluate_one(&res);
+                    if let Some((usage, samples)) = hit {
+                        let termed = self.stop_group_term(vec![(res.clone(), usage, samples)]);
+                        self.pending_kills.extend(termed);
+                    }
+                    fired = true;
+                }
+            }
+        }
+        if !expired_pending.is_empty() && !fired {
+            // Pending expiry is the reason we woke.
+            if !self.watcher.dry_run {
+                let expired = expired_pending.clone();
+                let _ = reservations::with_reservations(
+                    &self.watcher.state_dir,
+                    &self.watcher.boot_id,
+                    |r| {
+                        r.items
+                            .retain(|x| !(x.state == ResState::Pending && expired.contains(&x.id)));
+                    },
+                );
+            }
+            table.retain(|r| !expired_pending.contains(&r.id));
+            fired = true;
+        }
+        let _ = fired;
+    }
+
+    fn sync_watches(&mut self, waiter: &mut dyn Waiter, table: &[Reservation]) {
+        let wanted: Vec<String> = table
+            .iter()
+            .filter(|r| r.state == ResState::Armed)
+            .map(|r| r.id.clone())
+            .collect();
+        // Remove watches for reservations no longer armed/present.
+        let stale: Vec<String> = self
+            .watch_wd
+            .keys()
+            .filter(|id| !wanted.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(wd) = self.watch_wd.remove(&id) {
+                waiter.remove_watch(wd);
+            }
+            self.watch_failed.remove(&id);
+            self.forget(&id);
+        }
+        let mut failed_now: Vec<Reservation> = Vec::new();
+        for r in table {
+            if r.state != ResState::Armed
+                || self.watch_wd.contains_key(&r.id)
+                || self.watch_failed.contains(&r.id)
+            {
+                continue;
+            }
+            let Some(cgroup) = r.cgroup.as_deref() else {
+                continue;
+            };
+            let events_file =
+                reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup).join("memory.events");
+            match waiter.add_watch(&events_file) {
+                Some(wd) => {
+                    self.watch_wd.insert(r.id.clone(), wd);
+                }
+                // Not fatal: the scope may have just ended. Log one line, evaluate this
+                // reservation once immediately (drops it if its cgroup is gone).
+                None => {
+                    self.log_line(&format!(
+                        "cida-admit: cannot watch {} for {}",
+                        events_file.display(),
+                        r.id
+                    ));
+                    self.watch_failed.insert(r.id.clone());
+                    failed_now.push(r.clone());
+                }
+            }
+        }
+        for r in failed_now {
+            let _ = self.evaluate_one(&r);
+        }
+    }
+
+    /// `--once`: evaluate every armed reservation once (with `--confirm-now`, back to back)
+    /// and exit. Does not wait for events.
+    pub fn run_once(&mut self, waiter: &mut dyn Waiter, confirm_now: bool) {
+        let table = self.load();
+        self.evaluate_all(&table, confirm_now, waiter);
+    }
+
+    /// The event loop (forever, or `max_steps` iterations for tests). Blocks in `wait` with
+    /// the next real deadline — forever when nothing is armed and nothing is pending.
+    /// The loop body, split out so startup success/failure is a value: returns `Err` when
+    /// the watcher must exit 1 (setup failed, or a wait failed — never treated as a timeout).
+    /// Bounded by `max_steps` in tests; in production the caller passes `None` and the
+    /// loop ends only on error.
+    pub fn run_loop_inner(
+        &mut self,
+        waiter: &mut dyn Waiter,
+        max_steps: Option<usize>,
+    ) -> Result<(), String> {
+        self.setup_loop(waiter)?;
+        let mut table = self.load();
+        self.sync_watches(waiter, &table);
+        // Evaluate every armed scope once at start.
+        self.evaluate_all(&table, false, waiter);
+        let mut steps = 0usize;
+        loop {
+            if let Some(max) = max_steps {
+                if steps >= max {
+                    break;
+                }
+            }
+            steps += 1;
+            let deadline = self.next_deadline(&table);
+            let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            // A wait failure is an error the loop exits on, never "no events".
+            let events: Vec<Event> = waiter.wait(timeout)?;
+            if events.is_empty() {
+                if deadline.is_none() {
+                    // Nothing armed and nothing pending: a real waiter blocks forever
+                    // here, so an empty return means the deadline count above changed
+                    // under us or (tests, fake waiter) the queue ran dry. In production
+                    // (`max_steps` is `None`) the loop must NOT exit 0: reload (a state
+                    // change we may have missed) and keep waiting. With a step budget
+                    // (tests) the iteration ends normally.
+                    if max_steps.is_none() {
+                        table = self.load();
+                        self.sync_watches(waiter, &table);
+                        continue;
+                    }
+                    break;
+                }
+                self.fire_earliest_deadline(&mut table);
+                // A pending prune or a vanished scope changes the watch set.
+                self.sync_watches(waiter, &table);
+                continue;
+            }
+            let mut state_changed = false;
+            let mut touched: Vec<String> = Vec::new();
+            for ev in &events {
+                if ev.path == self.watcher.state_dir
+                    || ev.path.parent() == Some(self.watcher.state_dir.as_path())
+                {
+                    let name = ev
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
+                    if name.as_deref() == Some("reservations.json") {
+                        state_changed = true;
+                    }
+                    continue;
+                }
+                // A memory.events wake for one armed scope.
+                for (id, wd) in self.watch_wd.clone() {
+                    let _ = wd;
+                    let _ = id;
+                }
+                // match by the watched path stored for this reservation
+                for r in table.clone() {
+                    if r.state != ResState::Armed {
+                        continue;
+                    }
+                    let Some(cgroup) = r.cgroup.as_deref() else {
+                        continue;
+                    };
+                    let events_file = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup)
+                        .join("memory.events");
+                    if ev.path == events_file {
+                        touched.push(r.id.clone());
+                    }
+                    if ev.ignored && r.id.len() == 32 && ev.path.to_string_lossy().contains(&r.id) {
+                        touched.push(r.id.clone());
+                    }
+                }
+            }
+            if state_changed {
+                table = self.load();
+                self.sync_watches(waiter, &table);
+                // Evaluate every armed scope whenever the reservation file changes.
+                self.evaluate_all(&table, false, waiter);
+                // Drop watches/samples of vanished reservations is handled by sync.
+                table = self.load();
+                self.sync_watches(waiter, &table);
+                continue;
+            }
+            for id in touched {
+                if let Some(res) = table.iter().find(|r| r.id == id).cloned() {
+                    let (hit, _gone) = self.evaluate_one(&res);
+                    if let Some((usage, samples)) = hit {
+                        let termed = self.stop_group_term(vec![(res.clone(), usage, samples)]);
+                        self.pending_kills.extend(termed);
+                    }
+                }
+            }
+            // Fire grace deadlines that passed while events were processed.
+            if self
+                .pending_kills
+                .iter()
+                .any(|p| p.deadline <= Instant::now())
+            {
+                self.fire_due_kills(false);
+            }
+            // Cleanups: expired pendings and vanished cgroups are refreshed on the next load;
+            // resync watches in case a scope vanished (evaluate_one dropped it).
+            let before: Vec<String> = table.iter().map(|r| r.id.clone()).collect();
+            let fresh = self.load();
+            let after: Vec<String> = fresh.iter().map(|r| r.id.clone()).collect();
+            if before != after {
+                table = fresh;
+            }
+            self.sync_watches(waiter, &table);
+        }
+        Ok(())
+    }
+
+    /// The event loop (forever, or `max_steps` iterations for tests). Blocks in `wait` with
+    /// the next real deadline — forever when nothing is armed and nothing is pending.
+    /// Kept for callers/tests that ignore the result; `run_loop_inner` reports failures.
+    pub fn run_loop(&mut self, waiter: &mut dyn Waiter, max_steps: Option<usize>) {
+        let _ = self.run_loop_inner(waiter, max_steps);
+    }
+}
+
+/// Run the watcher forever (the systemd unit restarts it).
+pub fn run_watch_forever(
+    watcher: &Watcher,
+    units: &dyn Units,
+    waiter: &mut dyn Waiter,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    let mut engine = Engine::new(watcher, units, log);
+    engine.run_loop_inner(waiter, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admit::events::FakeWaiter;
+    use crate::admit::reservations::{self, ResState, Reservation};
+    use crate::admit::units::{FakeUnits, Signal, UnitFacts};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct World {
+        root: PathBuf,
+        state: PathBuf,
+        cg_root: PathBuf,
+        proc_root: PathBuf,
+    }
+
+    impl World {
+        fn new(name: &str) -> World {
+            let n = NEXT.fetch_add(1, Ordering::SeqCst);
+            let root = std::env::temp_dir().join(format!(
+                "cida-admit-watch-{}-{name}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            let cg_root = root.join("cgroup");
+            let proc_root = root.join("proc");
+            std::fs::create_dir_all(&state).expect("mkdir");
+            std::fs::create_dir_all(&cg_root).expect("mkdir");
+            std::fs::create_dir_all(proc_root.join("self")).expect("mkdir");
+            std::fs::create_dir_all(proc_root.join("sys/kernel/random")).expect("mkdir");
+            std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-test\n").expect("w");
+            std::fs::write(
+                proc_root.join("self/cgroup"),
+                "0::/user.slice/user-1000.slice/watcher.scope\n",
+            )
+            .expect("w");
+            World {
+                root,
+                state,
+                cg_root,
+                proc_root,
+            }
+        }
+        fn uid(&self) -> u32 {
+            reservations::self_uid(&self.proc_root)
+        }
+        fn cgroup_dir(&self, rel: &str) -> PathBuf {
+            let d = self.cg_root.join(rel.trim_start_matches('/'));
+            std::fs::create_dir_all(&d).expect("mkdir");
+            d
+        }
+        fn make_scope(&self, id: &str, anon_bytes: u64) -> (String, u64, PathBuf) {
+            let unit = reservations::unit_for(id);
+            let cg = format!("/user.slice/user-1000.slice/{unit}");
+            let dir = self.cgroup_dir(&cg);
+            std::fs::write(
+                dir.join("memory.stat"),
+                format!("anon {anon_bytes}\nshmem 0\n"),
+            )
+            .expect("w");
+            std::fs::write(dir.join("memory.current"), format!("{anon_bytes}\n")).expect("w");
+            std::fs::write(dir.join("memory.peak"), format!("{anon_bytes}\n")).expect("w");
+            std::fs::write(dir.join("memory.events"), "").expect("w");
+            let inode = std::fs::metadata(&dir).expect("meta").ino();
+            (cg, inode, dir)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn armed(
+            &self,
+            id: &str,
+            class: &str,
+            peak_kib: u64,
+            stop_kib: u64,
+            cg: &str,
+            inode: u64,
+            inv: &str,
+        ) -> Reservation {
+            Reservation {
+                id: id.to_string(),
+                class: class.to_string(),
+                peak_kib,
+                stop_kib,
+                owner_uid: self.uid(),
+                boot_id: "boot-test".to_string(),
+                unit: reservations::unit_for(id),
+                granted_at: 1000,
+                state: ResState::Armed,
+                invocation_id: Some(inv.to_string()),
+                cgroup: Some(cg.to_string()),
+                cgroup_inode: Some(inode),
+                armed_at: Some(1000),
+            }
+        }
+        fn facts_for(&self, res: &Reservation) -> UnitFacts {
+            UnitFacts {
+                invocation_id: res.invocation_id.clone().unwrap_or_default(),
+                control_group: res.cgroup.clone().unwrap_or_default(),
+                description: reservations::expected_description(&res.id, &res.class),
+                active_state: "active".to_string(),
+            }
+        }
+        fn save(&self, items: Vec<Reservation>) {
+            reservations::save(
+                &self.state,
+                &reservations::Reservations {
+                    boot_id: "boot-test".to_string(),
+                    items,
+                },
+            )
+            .expect("save");
+        }
+        fn watcher(&self, dry: bool) -> Watcher {
+            let settings = Settings {
+                grace_s: 0, // tests: the grace deadline is already due
+                ..Settings::default()
+            };
+            Watcher {
+                settings,
+                state_dir: self.state.clone(),
+                cgroup_root: self.cg_root.clone(),
+                proc_root: self.proc_root.clone(),
+                boot_id: "boot-test".to_string(),
+                dry_run: dry,
+                extra_log: None,
+            }
+        }
+        fn snapshot_tree(&self) -> Vec<(String, Vec<u8>)> {
+            fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+                for e in std::fs::read_dir(dir).expect("dir") {
+                    let e = e.expect("entry");
+                    let p = e.path();
+                    let rel = p
+                        .strip_prefix(base)
+                        .expect("rel")
+                        .to_string_lossy()
+                        .into_owned();
+                    if p.is_dir() {
+                        walk(&p, base, out);
+                    } else {
+                        out.push((rel, std::fs::read(&p).expect("read")));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            if self.state.exists() {
+                walk(&self.state, &self.state, &mut out);
+            }
+            out.sort();
+            out
+        }
+    }
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn two_sample_engine<'a>(
+        w: &'a Watcher,
+        units: &'a FakeUnits,
+        log: &'a mut Vec<u8>,
+    ) -> Engine<'a> {
+        Engine::new(w, units, log)
+    }
+
+    #[test]
+    fn compositor_and_identity_mismatches_refuse() {
+        // (a) a hand-written reservation naming a pre-existing session scope
+        {
+            let w = World::new("compositor");
+            let mut res = w.armed(
+                "a".repeat(32).as_str(),
+                "builder",
+                2048 * 1024,
+                3072 * 1024,
+                "/user.slice/user-1000.slice/session-c1.scope",
+                1,
+                "inv",
+            );
+            // point it at the session scope: unit/cgroup mismatch by construction
+            res.unit = "session-c1.scope".to_string();
+            res.cgroup = Some("/user.slice/user-1000.slice/session-c1.scope".to_string());
+            let dir = w.cgroup_dir("/user.slice/user-1000.slice/session-c1.scope");
+            std::fs::write(
+                dir.join("memory.stat"),
+                format!("anon {}\nshmem 0\n", 8u64 * 1024 * 1024 * 1024),
+            )
+            .expect("w");
+            w.save(vec![res.clone()]);
+            let mut units = FakeUnits::new();
+            units.set(
+                "session-c1.scope",
+                UnitFacts {
+                    invocation_id: "inv".into(),
+                    control_group: "/user.slice/user-1000.slice/session-c1.scope".into(),
+                    description: "x".into(),
+                    active_state: "active".into(),
+                },
+            );
+            let watcher = w.watcher(false);
+            let mut log: Vec<u8> = Vec::new();
+            let mut waiter = FakeWaiter::new();
+            let mut eng = two_sample_engine(&watcher, &units, &mut log);
+            eng.run_once(&mut waiter, true);
+            assert!(
+                units.kill_calls().is_empty(),
+                "kills: {:?}",
+                units.kill_calls()
+            );
+            assert!(
+                String::from_utf8_lossy(&log).contains("not stopping"),
+                "{}",
+                String::from_utf8_lossy(&log)
+            );
+        }
+        // (b)-(f) each single-field mismatch on an otherwise real scope
+        let cases: [&str; 5] = ["invocation", "description", "inode", "boot", "uid"];
+        for case in cases {
+            let w = World::new(&format!("mismatch-{case}"));
+            let id = "b".repeat(32);
+            let (cg, inode, _dir) = w.make_scope(&id, 8 * 1024 * 1024 * 1024);
+            let mut res = w.armed(
+                &id,
+                "builder",
+                2048 * 1024,
+                3072 * 1024,
+                &cg,
+                inode,
+                "inv-1",
+            );
+            match case {
+                "invocation" => {
+                    res.invocation_id = Some("other".to_string());
+                }
+                "boot" => {
+                    res.boot_id = "other-boot".to_string();
+                }
+                "uid" => {
+                    res.owner_uid += 1;
+                }
+                "inode" => {
+                    res.cgroup_inode = Some(inode + 999);
+                }
+                _ => {}
+            }
+            let mut facts = w.facts_for(&res);
+            if case == "description" {
+                facts.description = "something else".to_string();
+            }
+            if case == "invocation" {
+                facts.invocation_id = "inv-1".to_string();
+            }
+            w.save(vec![res.clone()]);
+            let mut units = FakeUnits::new();
+            units.set(&res.unit, facts);
+            let watcher = w.watcher(false);
+            let mut log: Vec<u8> = Vec::new();
+            let mut waiter = FakeWaiter::new();
+            let mut eng = two_sample_engine(&watcher, &units, &mut log);
+            eng.run_once(&mut waiter, true);
+            assert!(
+                units.kill_calls().is_empty(),
+                "{case}: kills {:?}",
+                units.kill_calls()
+            );
+        }
+    }
+
+    #[test]
+    fn over_limit_stops_after_stop_samples_with_shared_grace() {
+        let w = World::new("overlimit");
+        let id1 = "c".repeat(32);
+        let id2 = "d".repeat(32);
+        let (cg1, ino1, _) = w.make_scope(&id1, 8 * 1024 * 1024 * 1024);
+        let (cg2, ino2, _) = w.make_scope(&id2, 8 * 1024 * 1024 * 1024);
+        let r1 = w.armed(
+            &id1,
+            "builder",
+            2048 * 1024,
+            3072 * 1024,
+            &cg1,
+            ino1,
+            "inv-1",
+        );
+        let r2 = w.armed(
+            &id2,
+            "builder",
+            2048 * 1024,
+            3072 * 1024,
+            &cg2,
+            ino2,
+            "inv-2",
+        );
+        w.save(vec![r1.clone(), r2.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r1.unit, w.facts_for(&r1));
+        units.set(&r2.unit, w.facts_for(&r2));
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        let kills = units.kill_calls();
+        // Both TERMed before the first KILL (one shared grace then KILLs).
+        let term_at: Vec<usize> = kills
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s == Signal::Term)
+            .map(|(i, _)| i)
+            .collect();
+        let kill_at: Vec<usize> = kills
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s == Signal::Kill)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(term_at.len(), 2, "{kills:?}");
+        assert_eq!(kill_at.len(), 2, "{kills:?}");
+        assert!(
+            term_at.iter().max().unwrap() < kill_at.iter().min().unwrap(),
+            "{kills:?}"
+        );
+        // reservations removed; stops file exactly one line per scope
+        let left = reservations::with_reservations(&w.state, "boot-test", |r| r.items.len())
+            .expect("load");
+        assert_eq!(left, 0);
+        let stops = std::fs::read_to_string(w.state.join("stops.log")).expect("stops");
+        assert_eq!(stops.lines().count(), 2, "{stops}");
+        assert!(
+            stops
+                .lines()
+                .all(|l| l.contains("cida-admit: stopped builder")),
+            "{stops}"
+        );
+        let text = String::from_utf8_lossy(&log);
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("cida-admit: stopped"))
+                .count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn spike_resets_the_count() {
+        let w = World::new("spike");
+        let id = "e".repeat(32);
+        let (cg, ino, dir) = w.make_scope(&id, 8 * 1024 * 1024 * 1024); // over
+        let r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, false); // one over sample
+        assert!(units.kill_calls().is_empty());
+        // drops below: resets
+        std::fs::write(dir.join("memory.stat"), "anon 0\nshmem 0\n").expect("w");
+        eng.run_once(&mut waiter, false);
+        assert!(units.kill_calls().is_empty());
+        // over again once: still only 1 consecutive sample -> no stop
+        std::fs::write(
+            dir.join("memory.stat"),
+            format!("anon {}\nshmem 0\n", 8u64 * 1024 * 1024 * 1024),
+        )
+        .expect("w");
+        eng.run_once(&mut waiter, false);
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        // and the second consecutive over sample stops
+        eng.run_once(&mut waiter, false);
+        assert!(!units.kill_calls().is_empty());
+    }
+
+    #[test]
+    fn below_threshold_takes_no_sample() {
+        let w = World::new("below");
+        let id = "f".repeat(32);
+        let (cg, ino, _) = w.make_scope(&id, 1024 * 1024);
+        let r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert!(units.kill_calls().is_empty());
+        assert!(eng.over.get(&id).copied().unwrap_or(9) == 0);
+    }
+
+    #[test]
+    fn dry_run_changes_no_state() {
+        let w = World::new("dry");
+        let id = "1".repeat(32);
+        let (cg, ino, _) = w.make_scope(&id, 8 * 1024 * 1024 * 1024);
+        let r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let before = w.snapshot_tree();
+        let watcher = w.watcher(true);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert!(units.kill_calls().is_empty());
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.contains("would stop builder"), "{text}");
+        let after = w.snapshot_tree();
+        assert_eq!(before, after, "dry run must not change the state dir");
+    }
+
+    #[test]
+    fn stops_file_and_notify_once_per_stop() {
+        let w = World::new("notify");
+        let id = "2".repeat(32);
+        let (cg, ino, _) = w.make_scope(&id, 8 * 1024 * 1024 * 1024);
+        let r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let notify_log = w.root.join("notify.log");
+        let notify_script = w.root.join("notify.sh");
+        std::fs::write(
+            &notify_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n",
+                notify_log.display()
+            ),
+        )
+        .expect("w");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&notify_script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let mut watcher = w.watcher(false);
+        watcher.settings.notify_cmd = Some(notify_script.to_string_lossy().into_owned());
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert_eq!(units.kill_calls().len(), 2);
+        let notified = std::fs::read_to_string(&notify_log).expect("notify log");
+        assert_eq!(notified.lines().count(), 1, "{notified}");
+        assert!(
+            notified.contains("cida-admit: stopped builder"),
+            "{notified}"
+        );
+        let stops = std::fs::read_to_string(w.state.join("stops.log")).expect("stops");
+        assert_eq!(stops.lines().count(), 1);
+    }
+
+    #[test]
+    fn vanished_cgroup_is_removed_nothing_signalled() {
+        let w = World::new("gone");
+        let id = "3".repeat(32);
+        let (cg, ino, dir) = w.make_scope(&id, 8 * 1024 * 1024 * 1024);
+        let r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        w.save(vec![r.clone()]);
+        std::fs::remove_dir_all(&dir).expect("rm");
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert!(units.kill_calls().is_empty());
+        let left = reservations::with_reservations(&w.state, "boot-test", |x| x.items.len())
+            .expect("load");
+        assert_eq!(left, 0, "vanished scope's reservation removed");
+    }
+
+    #[test]
+    fn watcher_inside_target_is_refused() {
+        let w = World::new("selfinside");
+        let id = "4".repeat(32);
+        let (cg, ino, _) = w.make_scope(&id, 8 * 1024 * 1024 * 1024);
+        let r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        w.save(vec![r.clone()]);
+        // the watcher's own cgroup IS the target scope
+        std::fs::write(w.proc_root.join("self/cgroup"), format!("0::{cg}\n")).expect("w");
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert!(units.kill_calls().is_empty());
+    }
+
+    /// A waiter whose `add_watch` always fails (for the state-dir failure test).
+    struct FailingWaiter;
+    impl Waiter for FailingWaiter {
+        fn add_watch(&mut self, _path: &Path) -> Option<i32> {
+            None
+        }
+        fn remove_watch(&mut self, _wd: i32) {}
+        fn wait(&mut self, _deadline: Option<Duration>) -> Result<Vec<Event>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn state_dir_watch_failure_is_an_error_not_a_silent_block() {
+        let w = World::new("statewatchfail");
+        let watcher = w.watcher(false);
+        let units = FakeUnits::new();
+        let mut log: Vec<u8> = Vec::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        let mut waiter = FailingWaiter;
+        let err = eng
+            .run_loop_inner(&mut waiter, Some(1))
+            .expect_err("must fail");
+        assert!(err.contains("cannot watch"), "{err}");
+    }
+
+    #[test]
+    fn missing_state_dir_is_created_and_later_file_creation_wakes() {
+        // Real inotify: setup on a not-yet-existing state dir creates it, and a
+        // reservation file created afterwards wakes the waiter.
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "cida-admit-watch-missing-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state-does-not-exist-yet");
+        assert!(!state.exists());
+        let cg_root = root.join("cgroup");
+        let proc_root = root.join("proc");
+        std::fs::create_dir_all(&cg_root).expect("mkdir");
+        std::fs::create_dir_all(proc_root.join("self")).expect("mkdir");
+        std::fs::create_dir_all(proc_root.join("sys/kernel/random")).expect("mkdir");
+        std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-test\n").expect("w");
+        std::fs::write(
+            proc_root.join("self/cgroup"),
+            "0::/user.slice/user-1000.slice/watcher.scope\n",
+        )
+        .expect("w");
+        let watcher = Watcher {
+            settings: Settings::default(),
+            state_dir: state.clone(),
+            cgroup_root: cg_root,
+            proc_root,
+            boot_id: "boot-test".to_string(),
+            dry_run: false,
+            extra_log: None,
+        };
+        let units = FakeUnits::new();
+        let mut log: Vec<u8> = Vec::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        let mut waiter = crate::admit::events::InotifyWaiter::new().expect("waiter");
+        eng.setup_loop(&mut waiter).expect("setup");
+        assert!(state.exists(), "state dir must exist after setup");
+        // A reservation file created later wakes the waiter.
+        let state2 = state.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            reservations::save(
+                &state2,
+                &reservations::Reservations {
+                    boot_id: "boot-test".to_string(),
+                    items: Vec::new(),
+                },
+            )
+            .expect("save");
+        });
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            let evs = waiter.wait(Some(Duration::from_millis(500))).expect("wait");
+            if evs.iter().any(|e| {
+                e.path
+                    .file_name()
+                    .map(|n| n == "reservations.json")
+                    .unwrap_or(false)
+            }) {
+                got = evs;
+                break;
+            }
+        }
+        writer.join().expect("writer");
+        assert!(
+            got.iter().any(|e| {
+                e.path
+                    .file_name()
+                    .map(|n| n == "reservations.json")
+                    .unwrap_or(false)
+            }),
+            "create must wake the waiter: {got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dry_run_loop_refuses_a_missing_state_dir() {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "cida-admit-watch-drymissing-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("nope");
+        let watcher = Watcher {
+            settings: Settings::default(),
+            state_dir: state.clone(),
+            cgroup_root: root.join("cgroup"),
+            proc_root: root.join("proc"),
+            boot_id: "boot-test".to_string(),
+            dry_run: true,
+            extra_log: None,
+        };
+        let units = FakeUnits::new();
+        let mut log: Vec<u8> = Vec::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        let mut waiter = FailingWaiter;
+        let err = eng.setup_loop(&mut waiter).expect_err("must refuse");
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!state.exists(), "dry-run setup must create nothing");
+    }
+
+    #[test]
+    fn other_boot_reservation_never_signalled() {
+        let w = World::new("otherboot");
+        let id = "5".repeat(32);
+        let (cg, ino, _) = w.make_scope(&id, 8 * 1024 * 1024 * 1024);
+        let mut r = w.armed(&id, "builder", 2048 * 1024, 3072 * 1024, &cg, ino, "inv");
+        r.boot_id = "someone-elses-boot".to_string();
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = two_sample_engine(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert!(units.kill_calls().is_empty());
+    }
+}

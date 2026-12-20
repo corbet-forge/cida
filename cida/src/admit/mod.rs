@@ -10,9 +10,19 @@
 //!
 //! `cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>)`
 //! records the peak of a finished worker so later admissions measure against it.
+//!
+//! Slice 2 adds [`reservations`], [`run`], [`watch`], [`units`] and [`events`]: `admit run`
+//! starts a worker in a transient scope admit itself created (`admit enter` runs inside it
+//! and arms the reservation), and the watcher stops ONLY such a scope — eligibility by
+//! exclusion (pid trees, attached cgroups, pre-existing scopes) is gone by construction.
 
+pub mod events;
 pub mod peaks;
 pub mod probe;
+pub mod reservations;
+pub mod run;
+pub mod units;
+pub mod watch;
 
 use probe::{Probe, ProcProbe, Snapshot};
 use std::io::Write;
@@ -37,12 +47,13 @@ pub struct Settings {
     /// Refuse at or above this short-term memory pressure (`some`, `avg10`, percent).
     /// Catches a spike the 60 s average has not shown yet.
     pub pressure_avg10_gate: f64,
-    /// At or above this rate of file-page working-set refaults per second, `refaults` is
-    /// added as a refusal reason — but only together with real memory pressure
-    /// (`psi_some_avg10 >= pressure_avg10_gate`); refaults alone never refuse. One cargo
-    /// build on an idle machine reads over 1600 per second, so refaults alone would refuse
-    /// exactly when we work. 500 pages is about 2 MiB/s of re-read working set; a start
-    /// value, to be tuned from measurements.
+    /// File-page working-set refaults per second at which admission is refused — but
+    /// only together with real memory pressure (`psi_some_avg10` at or above
+    /// `pressure_avg10_gate`); the `refaults` reason is therefore never alone, always
+    /// accompanied by `pressure`. Refaults alone do not refuse: one cargo build on an
+    /// idle machine reads over 1600 per second, so refaults alone would refuse exactly
+    /// when we work. 500 pages is about 2 MiB/s of re-read working set; a start value,
+    /// to be tuned from measurements.
     pub refault_gate_per_s: f64,
     /// The time, in milliseconds, between the two reads of the refault counter. One second
     /// makes the rate a per-second reading instead of a guess from a single counter value.
@@ -51,7 +62,7 @@ pub struct Settings {
     /// 3 GiB per builder.
     pub default_peak_mib: u64,
     /// Peak, in MiB, assumed for a class that has neither a measurement nor a `--peak-mib`.
-    /// Such a class is only ever admitted alone (one start), because 8 GiB is
+    /// Such a class is only ever admitted alone (one start per reading), because 8 GiB is
     /// a guess, not a measurement.
     pub unmeasured_peak_mib: u64,
     /// A measured peak is multiplied by this percent before it is used: a later run can be
@@ -60,6 +71,37 @@ pub struct Settings {
     /// The measured peak of a class is the largest of its last N recorded runs. Ten runs
     /// keep the estimate recent without one old outlier freezing the gate for good.
     pub peak_window: usize,
+    /// How long, in seconds, a pending reservation (admitted, scope not yet armed) keeps
+    /// counting against the budget. It only cleans up a start that never armed: arming
+    /// replaces this timer with the growth window below.
+    pub reservation_ttl_s: u64,
+    /// A worker may exceed its declared peak by this percent before it is stopped. A declared
+    /// peak is an estimate, so the stop is for runaways, not for small overruns: half again.
+    pub stop_factor_percent: u64,
+    /// Consecutive over-threshold evaluations before a scope is stopped, so one spike of a
+    /// link step does not kill a worker.
+    pub stop_samples: u32,
+    /// Seconds between TERM and KILL: time for TERM to let a process write what it holds.
+    /// One shared grace for every scope stopped in the same wake-up.
+    pub grace_s: u64,
+    /// The classes the watcher may stop at all. Classes not listed are reserved and run in a
+    /// scope, but get no `MemoryHigh` and no stop.
+    pub stoppable_classes: Vec<String>,
+    /// The program run once per stop with the stop line as its single argument. Default
+    /// none: no `notify-send` by default any more.
+    pub notify_cmd: Option<String>,
+    /// How long, in seconds, after arming an armed reservation keeps counting the unused
+    /// part of its peak against the budget. A slow-starting worker is thus never
+    /// un-reserved by a timer inside its window; after it, its real use is already in
+    /// MemAvailable and it counts 0.
+    pub growth_window_s: u64,
+    /// Milliseconds later the watcher re-checks a scope that is over its threshold but has
+    /// not yet reached `stop_samples`. This is the watcher's only timer besides pending
+    /// expiry, and it exists only while a scope is over its threshold.
+    pub confirm_interval_ms: u64,
+    /// Where the watcher appends one line per stop (with an ISO-8601 timestamp). As a setting
+    /// it is the flag/env value verbatim; empty/unset means `<state_dir>/stops.log`.
+    pub stops_file: Option<String>,
 }
 
 impl Default for Settings {
@@ -75,6 +117,19 @@ impl Default for Settings {
             unmeasured_peak_mib: 8192,
             peak_margin_percent: 120,
             peak_window: 10,
+            reservation_ttl_s: 300,
+            stop_factor_percent: 150,
+            stop_samples: 2,
+            grace_s: 10,
+            stoppable_classes: vec![
+                "agent".to_string(),
+                "builder".to_string(),
+                "reviewer".to_string(),
+            ],
+            notify_cmd: None,
+            growth_window_s: 900,
+            confirm_interval_ms: 1000,
+            stops_file: None,
         }
     }
 }
@@ -99,6 +154,18 @@ impl Settings {
         }
         if self.peak_window == 0 {
             return bad("peak_window");
+        }
+        if self.stop_factor_percent < 100 {
+            return bad("stop_factor_percent");
+        }
+        if self.stop_samples == 0 {
+            return bad("stop_samples");
+        }
+        if self.confirm_interval_ms == 0 {
+            return bad("confirm_interval_ms");
+        }
+        if self.grace_s == 0 {
+            return bad("grace_s");
         }
         Ok(())
     }
@@ -148,10 +215,46 @@ impl Settings {
             }
             _ => {}
         }
+        take_u64("CIDA_ADMIT_RESERVATION_TTL_S", &mut s.reservation_ttl_s)?;
+        take_u64("CIDA_ADMIT_STOP_FACTOR_PERCENT", &mut s.stop_factor_percent)?;
+        match std::env::var("CIDA_ADMIT_STOP_SAMPLES") {
+            Ok(v) if !v.trim().is_empty() => {
+                s.stop_samples = v
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("CIDA_ADMIT_STOP_SAMPLES value '{v}' is not a number"))?;
+            }
+            _ => {}
+        }
+        take_u64("CIDA_ADMIT_GROWTH_WINDOW_S", &mut s.growth_window_s)?;
+        take_u64("CIDA_ADMIT_CONFIRM_INTERVAL_MS", &mut s.confirm_interval_ms)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_FILE") {
+            if !v.trim().is_empty() {
+                s.stops_file = Some(v);
+            }
+        }
+        take_u64("CIDA_ADMIT_GRACE_S", &mut s.grace_s)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPPABLE_CLASSES") {
+            if !v.trim().is_empty() {
+                s.stoppable_classes = v
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = std::env::var("CIDA_ADMIT_NOTIFY_CMD") {
+            if !v.trim().is_empty() {
+                s.notify_cmd = Some(v);
+            }
+        }
         s.validate()?;
         Ok(s)
     }
 
+    pub(crate) fn window_pub(&self) -> Duration {
+        self.window()
+    }
     fn window(&self) -> Duration {
         Duration::from_millis(self.refault_window_ms)
     }
@@ -173,6 +276,8 @@ pub struct Request {
     pub cgroup: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub json: bool,
+    /// What live reservations already count against the budget, in KiB (slice 2).
+    pub reserved_kib: u64,
 }
 
 /// Where the peak used for one worker of the class came from.
@@ -230,12 +335,14 @@ impl PeakSource {
 pub struct Decision {
     pub allow: bool,
     pub granted: u64,
-    /// Why admission is refused: `pressure`, `refaults` (only together with `pressure`),
-    /// `memory`, `caller-limit` (several at once are all listed). Empty when allowed.
+    /// Why admission is refused: `pressure`, `refaults`, `memory`, `caller-limit`
+    /// (several at once are all listed). Empty when allowed.
     pub reasons: Vec<String>,
     pub peak_source: PeakSource,
     pub peak_kib: u64,
     pub reserve_kib: u64,
+    /// What live reservations counted against the budget, in KiB.
+    pub reserved_kib: u64,
     /// The credited part of the reclaimable ARC, in KiB.
     pub arc_credit_kib: u64,
     /// `mem_available + arc_credit - reserve`, in KiB; negative when the reserve alone
@@ -250,23 +357,25 @@ pub struct Decision {
 }
 
 /// The pure decision: no I/O. Every check is collected as a reason (the lead wants every
-/// number), in the order pressure, refaults, memory budget, caller limit. `refaults` is
-/// added only when the refault rate is at its gate AND `psi_some_avg10` is at the pressure
-/// avg10 gate, so it is always accompanied by `pressure`, never alone.
-pub fn decide(
+/// number), in the order pressure, refaults, memory budget, caller limit.
+pub fn decide_with_reserved(
     snapshot: &Snapshot,
     settings: &Settings,
     request: &Request,
     peak: PeakSource,
+    reserved_kib: u64,
 ) -> Decision {
     let peak_kib = peak.kib().max(1);
     let mut reasons: Vec<String> = Vec::new();
 
-    if snapshot.psi_some_avg60 >= settings.pressure_avg60_gate
-        || snapshot.psi_some_avg10 >= settings.pressure_avg10_gate
-    {
+    let pressure = snapshot.psi_some_avg60 >= settings.pressure_avg60_gate
+        || snapshot.psi_some_avg10 >= settings.pressure_avg10_gate;
+    if pressure {
         reasons.push("pressure".to_string());
     }
+    // Refaults refuse only under real memory pressure: one cargo build on an idle
+    // machine reads over 1600/s, so refaults alone would refuse exactly when we work.
+    // The psi_avg10 gate is the real-pressure half; `refaults` is never alone.
     if let Some(rate) = snapshot.refaults_per_s {
         if rate >= settings.refault_gate_per_s
             && snapshot.psi_some_avg10 >= settings.pressure_avg10_gate
@@ -279,7 +388,9 @@ pub fn decide(
         ((snapshot.arc_reclaimable() as u128 * settings.arc_credit_percent as u128) / 100)
             .min(u64::MAX as u128) as u64;
     let reserve_kib = settings.reserve_kib();
-    let budget_kib = snapshot.mem_available as i128 + arc_credit_kib as i128 - reserve_kib as i128;
+    let budget_kib = snapshot.mem_available as i128 + arc_credit_kib as i128
+        - reserve_kib as i128
+        - reserved_kib as i128;
     let slots = whole_peaks(budget_kib, peak_kib);
     if slots == 0 {
         reasons.push("memory".to_string());
@@ -323,12 +434,23 @@ pub fn decide(
         peak_source: peak,
         peak_kib,
         reserve_kib,
+        reserved_kib,
         arc_credit_kib,
         budget_kib,
         slots,
         caller_slots,
         caller_room_kib,
     }
+}
+
+/// [`decide_with_reserved`] with no reservations yet counted (slice 1 behaviour).
+pub fn decide(
+    snapshot: &Snapshot,
+    settings: &Settings,
+    request: &Request,
+    peak: PeakSource,
+) -> Decision {
+    decide_with_reserved(snapshot, settings, request, peak, request.reserved_kib)
 }
 
 /// Whole peaks that fit in `room_kib` (0 when the room is negative or less than one peak).
@@ -418,17 +540,24 @@ fn budget_text(snapshot: &Snapshot, settings: &Settings, d: &Decision) -> String
         format_gib_signed(d.budget_kib),
         format_gib(snapshot.mem_available)
     );
+    let reserved_part = if d.reserved_kib > 0 {
+        format!(" - reserved {}", format_gib(d.reserved_kib))
+    } else {
+        String::new()
+    };
     if snapshot.arc_available() {
         format!(
-            "{budget} + {} % of {} arc above its floor - reserve {}",
+            "{budget} + {} % of {} arc above its floor - reserve {}{}",
             settings.arc_credit_percent,
             format_gib(snapshot.arc_reclaimable()),
-            format_gib(d.reserve_kib)
+            format_gib(d.reserve_kib),
+            reserved_part
         )
     } else {
         format!(
-            "{budget} - reserve {}; arc: not available",
-            format_gib(d.reserve_kib)
+            "{budget} - reserve {}{}; arc: not available",
+            format_gib(d.reserve_kib),
+            reserved_part
         )
     }
 }
@@ -497,6 +626,9 @@ fn opt_u64(v: Option<u64>) -> serde_json::Value {
     }
 }
 
+pub(crate) fn settings_value_pub(s: &Settings) -> serde_json::Value {
+    settings_value(s)
+}
 fn settings_value(s: &Settings) -> serde_json::Value {
     serde_json::json!({
         "reserve_mib": s.reserve_mib,
@@ -509,6 +641,18 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "unmeasured_peak_mib": s.unmeasured_peak_mib,
         "peak_margin_percent": s.peak_margin_percent,
         "peak_window": s.peak_window,
+        "reservation_ttl_s": s.reservation_ttl_s,
+        "stop_factor_percent": s.stop_factor_percent,
+        "stop_samples": s.stop_samples,
+        "growth_window_s": s.growth_window_s,
+        "confirm_interval_ms": s.confirm_interval_ms,
+        "stops_file": match &s.stops_file { Some(f) => serde_json::json!(f), None => serde_json::Value::Null },
+        "grace_s": s.grace_s,
+        "stoppable_classes": s.stoppable_classes,
+        "notify_cmd": match &s.notify_cmd {
+            Some(c) => serde_json::json!(c),
+            None => serde_json::Value::Null,
+        },
     })
 }
 
@@ -540,6 +684,7 @@ pub fn format_json(
         "arc_reclaimable_kib": snapshot.arc_reclaimable(),
         "arc_credit_kib": d.arc_credit_kib,
         "reserve_kib": d.reserve_kib,
+        "reserved_kib": d.reserved_kib,
         "budget_kib": d.budget_kib,
         "slots": d.slots,
         "psi_some_avg10": snapshot.psi_some_avg10,
@@ -568,7 +713,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--cgroup <path>] [--state-dir <dir>] [--json]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--cgroup <path>] [--state-dir <dir>] [--json]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
 fn usage_err(msg: &str) -> i32 {
     eprintln!("cida admit: {msg}");
@@ -604,9 +749,16 @@ struct Parsed {
     proc_root: Option<PathBuf>,
     cgroup_root: Option<PathBuf>,
     settings: Settings,
+    confirm_now: bool,
+    systemd_run: Option<String>,
+    systemctl: Option<String>,
+    dry_run: bool,
+    once: bool,
+    log_path: Option<PathBuf>,
 }
 
-fn parse_args(args: &[String], record: bool) -> Result<Parsed, String> {
+fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
+    let record = mode == "record";
     let args = expand_equals(args);
     let mut settings = Settings::from_env()?;
     let mut p = Parsed {
@@ -621,6 +773,12 @@ fn parse_args(args: &[String], record: bool) -> Result<Parsed, String> {
         proc_root: None,
         cgroup_root: None,
         settings: Settings::default(),
+        confirm_now: false,
+        systemd_run: None,
+        systemctl: None,
+        dry_run: false,
+        once: false,
+        log_path: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -663,6 +821,12 @@ fn parse_args(args: &[String], record: bool) -> Result<Parsed, String> {
             "--json" if !record => p.json = true,
             "--proc-root" => p.proc_root = Some(PathBuf::from(value(&mut i)?)),
             "--cgroup-root" => p.cgroup_root = Some(PathBuf::from(value(&mut i)?)),
+            "--systemd-run" => p.systemd_run = Some(value(&mut i)?),
+            "--systemctl" => p.systemctl = Some(value(&mut i)?),
+            "--confirm-now" if mode == "watch" => p.confirm_now = true,
+            "--dry-run" if mode == "watch" => p.dry_run = true,
+            "--once" if mode == "watch" => p.once = true,
+            "--log" if mode == "watch" => p.log_path = Some(PathBuf::from(value(&mut i)?)),
             "--reserve-mib" => {
                 let v = value(&mut i)?;
                 settings.reserve_mib = v
@@ -723,6 +887,58 @@ fn parse_args(args: &[String], record: bool) -> Result<Parsed, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("--peak-window value '{v}' is not a number"))?;
             }
+            "--reservation-ttl-s" => {
+                let v = value(&mut i)?;
+                settings.reservation_ttl_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--reservation-ttl-s value '{v}' is not a number"))?;
+            }
+            "--stop-factor-percent" => {
+                let v = value(&mut i)?;
+                settings.stop_factor_percent = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--stop-factor-percent value '{v}' is not a number"))?;
+            }
+            "--stop-samples" => {
+                let v = value(&mut i)?;
+                settings.stop_samples = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("--stop-samples value '{v}' is not a number"))?;
+            }
+            "--grace-s" => {
+                let v = value(&mut i)?;
+                settings.grace_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--grace-s value '{v}' is not a number"))?;
+            }
+            "--stoppable-classes" => {
+                let v = value(&mut i)?;
+                settings.stoppable_classes = v
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+            }
+            "--notify-cmd" => {
+                let v = value(&mut i)?;
+                settings.notify_cmd = Some(v);
+            }
+            "--growth-window-s" => {
+                let v = value(&mut i)?;
+                settings.growth_window_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--growth-window-s value '{v}' is not a number"))?;
+            }
+            "--confirm-interval-ms" => {
+                let v = value(&mut i)?;
+                settings.confirm_interval_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--confirm-interval-ms value '{v}' is not a number"))?;
+            }
+            "--stops-file" => {
+                let v = value(&mut i)?;
+                settings.stops_file = Some(v);
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
@@ -751,16 +967,46 @@ fn print_line(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
-/// `cida admit [--class <name> ...]`: the arguments after the subcommand.
+fn proc_root_of(parsed: &Parsed) -> PathBuf {
+    parsed
+        .proc_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/proc"))
+}
+fn cgroup_root_of(parsed: &Parsed) -> PathBuf {
+    parsed
+        .cgroup_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"))
+}
+
+/// Reserved KiB now, through the one reservations API (lock, load, count, prune pendings).
+fn reserved_now_count(state_dir: &std::path::Path, settings: &Settings, parsed: &Parsed) -> u64 {
+    let boot = reservations::current_boot_id(&proc_root_of(parsed));
+    let now = reservations::now_epoch();
+    let cg_root = cgroup_root_of(parsed);
+    reservations::with_reservations(state_dir, &boot, |res| {
+        reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
+        reservations::count_reserved_kib(res, settings, now, &cg_root)
+    })
+    .unwrap_or(0)
+}
+
+/// `cida admit [--class <name> ...]`: the gate. Exit 0 allow, 1 refuse, 2 usage.
 pub fn admit_main(args: &[String]) -> i32 {
-    if args.first().map(String::as_str) == Some("record") {
-        return record_main(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("record") => return record_main(&args[1..]),
+        Some("run") => return run_main(&args[1..]),
+        Some("enter") => return enter_main(&args[1..]),
+        Some("list") => return list_main(&args[1..]),
+        Some("watch") => return watch_main(&args[1..]),
+        _ => {}
     }
-    let parsed = match parse_args(args, false) {
+    let parsed = match parse_args(args, "admit") {
         Ok(p) => p,
         Err(e) => return usage_err(&e),
     };
-    let Some(class) = parsed.class.filter(|c| !c.trim().is_empty()) else {
+    let Some(class) = parsed.class.clone().filter(|c| !c.trim().is_empty()) else {
         return usage_err("--class <name> is required");
     };
     if parsed.want == 0 {
@@ -771,6 +1017,7 @@ pub fn admit_main(args: &[String]) -> i32 {
     }
     let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let reserved_kib = reserved_now_count(&state_dir, &settings, &parsed);
     let request = Request {
         class: class.clone(),
         peak_mib: parsed.peak_mib,
@@ -778,52 +1025,28 @@ pub fn admit_main(args: &[String]) -> i32 {
         cgroup: parsed.cgroup.clone(),
         state_dir: state_dir.clone(),
         json: parsed.json,
+        reserved_kib,
     };
     let state = peaks::load(&state_dir);
     let peak = resolve_peak(&request, &settings, &state);
-
-    let mut probe_impl = ProcProbe::new(
-        parsed
-            .proc_root
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/proc")),
-        parsed
-            .cgroup_root
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup")),
-    );
+    let mut probe_impl = ProcProbe::new(proc_root_of(&parsed), cgroup_root_of(&parsed));
     probe_impl.cgroup_path = parsed.cgroup.clone();
-
     match probe_impl.snapshot(settings.window()) {
         Err(reason) => {
-            // Fail closed: an unreadable gate input is a refusal, exit 1.
             if parsed.json {
                 let doc = serde_json::json!({
-                    "verdict": "refuse",
-                    "granted": 0,
-                    "want": request.want,
-                    "reasons": [reason],
-                    "class": class,
-                    "peak_source": peak.kind(),
-                    "peak_runs": serde_json::Value::Null,
-                    "peak_kib": peak.kib(),
-                    "mem_available_kib": serde_json::Value::Null,
-                    "arc_available": false,
-                    "arc_size_kib": serde_json::Value::Null,
-                    "arc_c_min_kib": serde_json::Value::Null,
-                    "arc_reclaimable_kib": 0,
-                    "arc_credit_kib": 0,
-                    "reserve_kib": settings.reserve_kib(),
-                    "budget_kib": serde_json::Value::Null,
-                    "slots": 0,
-                    "psi_some_avg10": serde_json::Value::Null,
-                    "psi_some_avg60": serde_json::Value::Null,
-                    "refaults_per_s": serde_json::Value::Null,
-                    "caller_cgroup_path": serde_json::Value::Null,
-                    "caller_current_kib": serde_json::Value::Null,
-                    "caller_limit_kib": serde_json::Value::Null,
-                    "caller_room_kib": serde_json::Value::Null,
-                    "caller_slots": serde_json::Value::Null,
+                    "verdict": "refuse", "granted": 0, "want": request.want,
+                    "reasons": [reason], "class": class, "peak_source": peak.kind(),
+                    "peak_runs": serde_json::Value::Null, "peak_kib": peak.kib(),
+                    "mem_available_kib": serde_json::Value::Null, "arc_available": false,
+                    "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
+                    "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
+                    "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
+                    "slots": 0, "psi_some_avg10": serde_json::Value::Null,
+                    "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null,
+                    "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
+                    "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
+                    "caller_slots": serde_json::Value::Null, "reserved_kib": reserved_kib,
                     "settings": settings_value(&settings),
                 });
                 print_line(&doc.to_string());
@@ -836,7 +1059,7 @@ pub fn admit_main(args: &[String]) -> i32 {
             1
         }
         Ok(snapshot) => {
-            let decision = decide(&snapshot, &settings, &request, peak);
+            let decision = decide_with_reserved(&snapshot, &settings, &request, peak, reserved_kib);
             if parsed.json {
                 print_line(&format_json(&snapshot, &settings, &request, &decision).to_string());
             } else {
@@ -851,12 +1074,169 @@ pub fn admit_main(args: &[String]) -> i32 {
     }
 }
 
-fn record_main(args: &[String]) -> i32 {
-    let parsed = match parse_args(args, true) {
+fn split_double_dash(args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let expanded = expand_equals(args);
+    match expanded.iter().position(|a| a == "--") {
+        Some(idx) => Ok((expanded[..idx].to_vec(), expanded[idx + 1..].to_vec())),
+        None => Err("needs `-- <command> [args...]`".to_string()),
+    }
+}
+
+fn run_main(args: &[String]) -> i32 {
+    let (head, command) = match split_double_dash(args) {
+        Ok(v) => v,
+        Err(e) => return usage_err(&e),
+    };
+    if command.is_empty() {
+        return usage_err("run needs a command after --");
+    }
+    let parsed = match parse_args(&head, "run") {
         Ok(p) => p,
         Err(e) => return usage_err(&e),
     };
-    let Some(class) = parsed.class.filter(|c| !c.trim().is_empty()) else {
+    let Some(class) = parsed.class.clone().filter(|c| !c.trim().is_empty()) else {
+        return usage_err("--class <name> is required");
+    };
+    if parsed.peak_mib == Some(0) {
+        return usage_err("--peak-mib needs a positive number");
+    }
+    let settings = parsed.settings.clone();
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let request = Request {
+        class,
+        peak_mib: parsed.peak_mib,
+        want: 1,
+        cgroup: parsed.cgroup.clone(),
+        state_dir: state_dir.clone(),
+        json: parsed.json,
+        reserved_kib: 0,
+    };
+    let mut probe_impl = ProcProbe::new(proc_root_of(&parsed), cgroup_root_of(&parsed));
+    probe_impl.cgroup_path = parsed.cgroup.clone();
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cida"));
+    // Hidden roots for `enter` ride along when given, so tests can fake cgroup//proc.
+    let mut enter_extra: Vec<String> = Vec::new();
+    if let Some(pr) = &parsed.proc_root {
+        enter_extra.push("--proc-root".to_string());
+        enter_extra.push(pr.to_string_lossy().into_owned());
+    }
+    if let Some(cr) = &parsed.cgroup_root {
+        enter_extra.push("--cgroup-root".to_string());
+        enter_extra.push(cr.to_string_lossy().into_owned());
+    }
+    if let Some(sc) = &parsed.systemctl {
+        enter_extra.push("--systemctl".to_string());
+        enter_extra.push(sc.clone());
+    }
+    let opts = run::RunToEnter {
+        state_dir: state_dir.clone(),
+        proc_root: proc_root_of(&parsed),
+        cgroup_root: cgroup_root_of(&parsed),
+        systemd_run: parsed
+            .systemd_run
+            .clone()
+            .unwrap_or_else(|| "systemd-run".to_string()),
+        systemctl: parsed
+            .systemctl
+            .clone()
+            .unwrap_or_else(|| "systemctl".to_string()),
+        current_exe,
+        command,
+        enter_extra,
+    };
+    let mut id_out: Option<String> = None;
+    run::run_scope(&settings, &request, &probe_impl, &opts, &mut id_out)
+}
+
+fn enter_main(args: &[String]) -> i32 {
+    let (head, command) = match split_double_dash(args) {
+        Ok(v) => v,
+        Err(e) => return usage_err(&e),
+    };
+    if command.is_empty() {
+        return usage_err("enter needs a command after --");
+    }
+    // enter: --id <id> --state-dir <dir> [--proc-root] [--cgroup-root] [--systemctl] + settings flags
+    let expanded = expand_equals(&head);
+    let mut id: Option<String> = None;
+    let mut state_flag: Option<PathBuf> = None;
+    let mut proc_root: Option<PathBuf> = None;
+    let mut cgroup_root: Option<PathBuf> = None;
+    let mut systemctl: Option<String> = None;
+    let mut settings = match Settings::from_env() {
+        Ok(s) => s,
+        Err(e) => return usage_err(&e),
+    };
+    let mut i = 0;
+    while i < expanded.len() {
+        let flag = expanded[i].clone();
+        let take = |i: &mut usize| -> Result<String, String> {
+            let v = expanded
+                .get(*i + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))?;
+            *i += 1;
+            Ok(v)
+        };
+        match flag.as_str() {
+            "--id" => match take(&mut i) {
+                Ok(v) => id = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--state-dir" => match take(&mut i) {
+                Ok(v) => state_flag = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--proc-root" => match take(&mut i) {
+                Ok(v) => proc_root = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--cgroup-root" => match take(&mut i) {
+                Ok(v) => cgroup_root = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--systemctl" => match take(&mut i) {
+                Ok(v) => systemctl = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--peak-window" => match take(&mut i) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) => settings.peak_window = n,
+                    Err(_) => return usage_err("--peak-window value is not a number"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            other => return usage_err(&format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(id) = id.filter(|c| !c.trim().is_empty()) else {
+        return usage_err("--id <id> is required");
+    };
+    if let Err(e) = settings.validate() {
+        return usage_err(&e);
+    }
+    let state_dir = state_dir_from(state_flag.as_ref());
+    let proc_root = proc_root.unwrap_or_else(|| PathBuf::from("/proc"));
+    let cgroup_root = cgroup_root.unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+    let systemctl = systemctl.unwrap_or_else(|| "systemctl".to_string());
+    run::enter_scope(
+        &id,
+        &state_dir,
+        &proc_root,
+        &cgroup_root,
+        &systemctl,
+        &settings,
+        &command,
+    )
+}
+
+fn record_main(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, "record") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let Some(class) = parsed.class.clone().filter(|c| !c.trim().is_empty()) else {
         return usage_err("--class <name> is required");
     };
     if parsed.peak_mib == Some(0) || parsed.peak_kib == Some(0) {
@@ -896,6 +1276,121 @@ fn record_main(args: &[String]) -> i32 {
     }
 }
 
+fn list_main(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, "list") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let boot = reservations::current_boot_id(&proc_root_of(&parsed));
+    let now = reservations::now_epoch();
+    let cg_root = cgroup_root_of(&parsed);
+    // Lock-free read: the file is replaced by atomic rename, so this is consistent.
+    let current = reservations::peek_reservations(&state_dir, &boot).items;
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for r in &current {
+        let (state, usage) = match r.state {
+            reservations::ResState::Pending => {
+                if now.saturating_sub(r.granted_at) > parsed.settings.reservation_ttl_s as i64 {
+                    ("expired", None)
+                } else {
+                    ("pending", None)
+                }
+            }
+            reservations::ResState::Armed => {
+                let usage = r.cgroup.as_deref().and_then(|cg| {
+                    reservations::anon_shmem_kib(&reservations::cgroup_dir(&cg_root, cg))
+                });
+                match usage {
+                    Some(u) => ("armed", Some(u)),
+                    None => ("armed-gone", None),
+                }
+            }
+        };
+        rows.push(serde_json::json!({
+            "id": r.id, "class": r.class, "peak_kib": r.peak_kib, "stop_kib": r.stop_kib, "stoppable": r.stop_kib > 0,
+            "granted_at": r.granted_at, "owner_uid": r.owner_uid, "boot_id": r.boot_id,
+            "unit": r.unit, "invocation_id": r.invocation_id, "cgroup": r.cgroup,
+            "cgroup_inode": r.cgroup_inode, "armed_at": r.armed_at,
+            "state": state,
+            "usage_kib": match usage { Some(u) => serde_json::json!(u), None => serde_json::Value::Null },
+        }));
+        if !parsed.json {
+            let usage_text = match usage {
+                Some(u) => format!(", usage {}", format_gib(u)),
+                None => String::new(),
+            };
+            let stop_text = if r.stop_kib > 0 {
+                ""
+            } else {
+                ", not stoppable"
+            };
+            print_line(&format!(
+                "{} {} {} {}{}{}",
+                r.id,
+                r.class,
+                state,
+                format_gib(r.peak_kib),
+                usage_text,
+                stop_text
+            ));
+        }
+    }
+    if parsed.json {
+        print_line(&serde_json::json!({ "reservations": rows }).to_string());
+    }
+    0
+}
+
+fn watch_main(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, "watch") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let settings = parsed.settings.clone();
+    if let Err(e) = settings.validate() {
+        return usage_err(&e);
+    }
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let proc_root = proc_root_of(&parsed);
+    let watcher = watch::Watcher {
+        settings: settings.clone(),
+        state_dir: state_dir.clone(),
+        cgroup_root: cgroup_root_of(&parsed),
+        proc_root: proc_root.clone(),
+        boot_id: reservations::current_boot_id(&proc_root),
+        dry_run: parsed.dry_run,
+        extra_log: parsed.log_path.clone(),
+    };
+    let units = units::SystemctlUnits::new(
+        parsed
+            .systemctl
+            .clone()
+            .unwrap_or_else(|| "systemctl".to_string()),
+    );
+    let mut waiter = match events::InotifyWaiter::new() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cida admit: {e}");
+            return 1;
+        }
+    };
+    let mut out = std::io::stderr();
+    let mut engine = watch::Engine::new(&watcher, &units, &mut out);
+    if parsed.once {
+        engine.run_once(&mut waiter, parsed.confirm_now);
+        0
+    } else {
+        match engine.run_loop_inner(&mut waiter, None) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("cida admit watch: {e}");
+                1
+            }
+        }
+    }
+}
+
 /// The entry point wired into `main.rs`: `cida admit ...`.
 pub fn main_entry(args: &[String]) -> i32 {
     admit_main(args)
@@ -931,6 +1426,7 @@ mod tests {
             cgroup: None,
             state_dir: PathBuf::from("/nonexistent-state"),
             json: false,
+            reserved_kib: 0,
         }
     }
 
@@ -954,18 +1450,41 @@ mod tests {
         assert_eq!(s.unmeasured_peak_mib, 8192);
         assert_eq!(s.peak_margin_percent, 120);
         assert_eq!(s.peak_window, 10);
+        assert_eq!(s.reservation_ttl_s, 300);
+        assert_eq!(s.stop_factor_percent, 150);
+        assert_eq!(s.stop_samples, 2);
+        assert_eq!(s.growth_window_s, 900);
+        assert_eq!(s.confirm_interval_ms, 1000);
+        assert_eq!(s.stops_file, None);
+        assert_eq!(s.grace_s, 10);
+        assert_eq!(
+            s.stoppable_classes,
+            vec![
+                "agent".to_string(),
+                "builder".to_string(),
+                "reviewer".to_string()
+            ]
+        );
+        assert_eq!(s.notify_cmd, None);
     }
 
     #[test]
     fn hand_rule_example() {
         // avail 54 GiB, arc 3 GiB above its floor, pressure 0.08:
-        // budget 39.5 GiB, 13 slots by the hand rule, granted is min(want, slots) = 3.
+        // budget 39.5 GiB, 13 slots by the hand rule; granted is min(want, slots).
         let d = decide(&snapshot(), &settings(), &request(3), measured());
         assert_eq!(d.budget_kib, (39.5 * 1048576.0) as i128);
         assert_eq!(d.slots, 13);
         assert_eq!(d.granted, 3);
         assert!(d.allow);
         assert!(d.reasons.is_empty());
+    }
+
+    #[test]
+    fn want_below_slots_is_honoured() {
+        let d = decide(&snapshot(), &settings(), &request(1), measured());
+        assert_eq!(d.granted, 1);
+        assert!(d.allow);
     }
 
     #[test]
@@ -982,19 +1501,12 @@ mod tests {
         s.psi_some_avg10 = 5.0;
         let d = decide(&s, &settings(), &request(1), measured());
         assert_eq!(d.reasons, vec!["pressure"]);
-        // refaults never alone: 1650/s with psi 0.00 allows
+        // refaults at the gate, but with no pressure: allowed (never alone)
         let mut s = snapshot();
         s.refaults_per_s = Some(1650.0);
-        s.psi_some_avg10 = 0.00;
         let d = decide(&s, &settings(), &request(1), measured());
         assert!(d.allow, "{d:?}");
         assert!(d.reasons.is_empty());
-        // refaults at the gate together with pressure avg10 at its gate
-        let mut s = snapshot();
-        s.refaults_per_s = Some(1650.0);
-        s.psi_some_avg10 = 5.0;
-        let d = decide(&s, &settings(), &request(1), measured());
-        assert_eq!(d.reasons, vec!["pressure", "refaults"]);
         // memory: less than one peak of budget
         let mut s = snapshot();
         s.mem_available = 16 * 1024 * 1024; // exactly the reserve, arc credit 1.5 GiB < 3 GiB peak
@@ -1013,7 +1525,7 @@ mod tests {
     fn several_reasons_at_once_all_collected() {
         let mut s = snapshot();
         s.psi_some_avg60 = 3.0;
-        s.psi_some_avg10 = 5.0;
+        s.psi_some_avg10 = 5.0; // real pressure: refaults accompany pressure
         s.refaults_per_s = Some(900.0);
         s.mem_available = 1024;
         s.arc_size = None;
@@ -1053,14 +1565,30 @@ mod tests {
         let d = decide(&s, &settings(), &request(1), measured());
         assert_eq!(d.slots, 0);
         assert_eq!(d.reasons, vec!["memory"]);
-        // exactly at the refault gate without pressure: allowed (refaults never alone)
+        // exactly at the refault gate without pressure: allowed
         let mut s = snapshot();
         s.refaults_per_s = Some(500.0);
         assert!(decide(&s, &settings(), &request(1), measured()).allow);
+        // at/above the refault gate WITH psi avg10 at its gate: pressure + refaults
+        s.psi_some_avg10 = 5.0;
+        s.refaults_per_s = Some(500.0);
+        assert_eq!(
+            decide(&s, &settings(), &request(1), measured()).reasons,
+            vec!["pressure", "refaults"]
+        );
         s.refaults_per_s = Some(499.9);
-        assert!(decide(&s, &settings(), &request(1), measured()).allow);
-        // refaults absent: never a refault refusal
+        assert_eq!(
+            decide(&s, &settings(), &request(1), measured()).reasons,
+            vec!["pressure"]
+        );
+        // refaults absent: never a refault reason (pressure still refuses alone here)
         s.refaults_per_s = None;
+        assert_eq!(
+            decide(&s, &settings(), &request(1), measured()).reasons,
+            vec!["pressure"]
+        );
+        // and with no pressure either, absent refaults allow
+        s.psi_some_avg10 = 0.0;
         assert!(decide(&s, &settings(), &request(1), measured()).allow);
     }
 
@@ -1137,16 +1665,16 @@ mod tests {
 
     #[test]
     fn want_capped_by_slots() {
-        // want 5 with budget for 3 peaks grants 3
+        // want 5 with budget for 3 peaks grants 3 (peak 3 GiB, budget 9 GiB here)
         let mut s = snapshot();
-        // budget = avail - 16 GiB reserve + 1.5 GiB arc credit; aim for exactly 9 GiB
         s.arc_size = None;
         s.arc_c_min = None;
-        s.mem_available = 25 * 1024 * 1024;
+        s.mem_available = 25 * 1024 * 1024; // budget 9 GiB after the 16 GiB reserve
         let d = decide(&s, &settings(), &request(5), measured());
         assert_eq!(d.slots, 3);
         assert_eq!(d.granted, 3);
         assert!(d.allow);
+        // and the text says "3 of 5"
         let text = format_text(&s, &settings(), &request(5), &d);
         assert!(
             text.starts_with("allow 3 of 5 (class builder, peak 3.0 GiB measured over 4 runs):"),
@@ -1155,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn want_below_slots_is_honoured() {
+    fn want_below_cap_is_honoured() {
         let d = decide(&snapshot(), &settings(), &request(1), measured());
         assert_eq!(d.granted, 1);
         assert!(d.allow);
@@ -1331,6 +1859,144 @@ mod tests {
                 "--want".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn reserved_kib_changes_the_budget_decision() {
+        // budget 39.5 GiB would give 13 slots; a 3 GiB reservation over a smaller budget
+        // turns "allow 2" into "allow 1": avail such that budget is 7 GiB (2 peaks of 3 GiB),
+        // minus a 3 GiB reservation leaves 4 GiB, one peak.
+        let mut s = snapshot();
+        s.mem_available = 23 * 1024 * 1024; // budget 7 GiB (arc credit 1.5 GiB included in snapshot? arc 3 GiB -> credit 1.5; 23-16+1.5 = 8.5)
+        s.arc_size = None;
+        s.arc_c_min = None; // budget = 23 - 16 = 7 GiB
+        let d0 = decide(&s, &settings(), &request(2), measured());
+        assert_eq!(d0.granted, 2);
+        let d = decide_with_reserved(&s, &settings(), &request(2), measured(), 3 * 1024 * 1024);
+        assert_eq!(d.reserved_kib, 3 * 1024 * 1024);
+        assert_eq!(d.granted, 1);
+        assert!(d.allow);
+        let text = format_text(&s, &settings(), &request(2), &d);
+        assert!(text.contains("- reserved 3.0 GiB"), "{text}");
+        let doc = format_json(&s, &settings(), &request(2), &d);
+        assert_eq!(doc["reserved_kib"], serde_json::json!(3 * 1024 * 1024));
+    }
+
+    #[test]
+    fn armed_reservation_counts_only_the_unused_remainder() {
+        let dir =
+            std::env::temp_dir().join(format!("cida-admit-reserved-{}-armed", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cg_root = dir.join("cgroup");
+        let id = "a".repeat(32);
+        let unit = reservations::unit_for(&id);
+        let cg = format!("/user.slice/u/{unit}");
+        let cg_dir = cg_root.join("user.slice/u").join(&unit);
+        std::fs::create_dir_all(&cg_dir).expect("dir");
+        std::fs::write(
+            cg_dir.join("memory.stat"),
+            format!("anon {}\nshmem 0\n", 2560u64 * 1024 * 1024),
+        )
+        .expect("w");
+        let res = reservations::Reservations {
+            boot_id: "b".to_string(),
+            items: vec![reservations::Reservation {
+                id: id.clone(),
+                class: "builder".to_string(),
+                peak_kib: 3 * 1024 * 1024,
+                stop_kib: 0,
+                owner_uid: 1000,
+                boot_id: "b".to_string(),
+                unit: unit.clone(),
+                granted_at: 990,
+                state: reservations::ResState::Armed,
+                invocation_id: Some("inv".to_string()),
+                cgroup: Some(cg),
+                cgroup_inode: None,
+                armed_at: Some(1000),
+            }],
+        };
+        // inside the growth window: peak - used = 0.5 GiB
+        assert_eq!(
+            reservations::count_reserved_kib(&res, &settings(), 1100, &cg_root),
+            (0.5 * 1048576.0) as u64
+        );
+        // a pending reservation counts in full
+        let mut res2 = res.clone();
+        res2.items[0].state = reservations::ResState::Pending;
+        res2.items[0].granted_at = 1000;
+        assert_eq!(
+            reservations::count_reserved_kib(&res2, &settings(), 1100, &cg_root),
+            3 * 1024 * 1024
+        );
+        // expired pending counts 0 and is pruned
+        assert_eq!(
+            reservations::count_reserved_kib(&res2, &settings(), 2000, &cg_root),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_starts_admit_exactly_three() {
+        // 8 threads each doing (load, decide, add) as ONE critical section under the
+        // reservations lock, on a budget with room for exactly 3 peaks, admit exactly 3.
+        let dir = std::env::temp_dir().join(format!("cida-admit-conc-{}-lock", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cg_root = dir.join("cgroup");
+        std::fs::create_dir_all(&cg_root).expect("dir");
+        let admitted = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir2 = dir.clone();
+            let cg2 = cg_root.clone();
+            let admitted2 = admitted.clone();
+            handles.push(std::thread::spawn(move || {
+                let settings = Settings::default();
+                let mut snap = snapshot();
+                snap.arc_size = None;
+                snap.arc_c_min = None;
+                // budget = exactly 3 peaks of 1 MiB after the reserve
+                snap.mem_available = settings.reserve_kib() + 3 * 1024;
+                snap.psi_some_avg60 = 0.0;
+                snap.psi_some_avg10 = 0.0;
+                snap.refaults_per_s = None;
+                snap.caller_current = None;
+                snap.caller_limit = None;
+                let peak = PeakSource::Measured { kib: 1024, runs: 1 };
+                let req = request(1);
+                let now = reservations::now_epoch();
+                let _ = reservations::with_reservations(&dir2, "boot-x", |res| {
+                    let reserved = reservations::count_reserved_kib(res, &settings, now, &cg2);
+                    let decision = decide_with_reserved(&snap, &settings, &req, peak, reserved);
+                    if decision.allow {
+                        let id = reservations::new_id();
+                        res.items.push(reservations::Reservation {
+                            id: id.clone(),
+                            class: "builder".to_string(),
+                            peak_kib: decision.peak_kib,
+                            stop_kib: 0,
+                            owner_uid: 1000,
+                            boot_id: "boot-x".to_string(),
+                            unit: reservations::unit_for(&id),
+                            granted_at: now,
+                            state: reservations::ResState::Pending,
+                            invocation_id: None,
+                            cgroup: None,
+                            cgroup_inode: None,
+                            armed_at: None,
+                        });
+                        *admitted2.lock().expect("lock") += 1;
+                    }
+                });
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread");
+        }
+        assert_eq!(*admitted.lock().expect("lock"), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

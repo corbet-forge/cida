@@ -48,13 +48,25 @@ calls `cida admit` before starting a worker; it answers allow or refuse, with th
 number it read (available memory, the credited ARC, the reserve, the budget, the pressure, the
 refault rate and the caller's cgroup usage and limit).
 
-Exit codes: 0 allow (the granted number of starts may begin), 1 refuse (the reasons are printed;
-unreadable `MemAvailable` or memory pressure also refuse, fail closed), 2 usage error.
+Exit codes (the gate): 0 allow, 1 refuse (unreadable `MemAvailable` or memory pressure also
+refuse, fail closed), 2 usage error. `admit run` refuses with exit 3 (nothing started), exits 2
+for usage errors and 1 for other errors, and otherwise exits with the started command's status
+(128+signal when signalled). One more: exit **5** when the scope could not be started at all —
+`systemd-run` exited without `enter` ever arming the reservation (`cida admit: the scope could
+not be started (systemd-run exited <n>)` on stderr, no reservation left) — so a failed
+`systemd-run` is never mistaken for a failing command.
 
 ```text
 cida admit --class <name> [--peak-mib <n>] [--want <n>] [--cgroup <path>] [--state-dir <dir>] [--json]
 cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]
+cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]
+cida admit list [--json] [--state-dir <dir>]
+cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>]
+(internal) cida admit enter --id <id> --state-dir <dir> -- <command...>
 ```
+
+Leads should start workers through `cida admit run` (below): it is the only way a worker gets a
+reservation the watcher may ever act on.
 
 `--class` is required (e.g. `builder`, `reviewer`, `agent`). `--peak-mib` declares the peak of one
 worker of the class and wins over the state file. `--want` is how many starts are wanted (default
@@ -78,11 +90,13 @@ declared (`--peak-mib`), measured from the state file (largest of the last `peak
 times the margin), the default for a class the state file knows, or the unmeasured assumption
 for a class nobody has seen — such a class is only ever admitted alone.
 
-Until slice 2 (reservations and `cida admit run`) is live, the gate answers from what
-`MemAvailable` shows now, and workers that were just started have not yet taken their memory. So
-the rule of use for a lead is: start at most two workers per reading, then read again after they
-have begun to grow, and never start a second batch on the same reading. The code carries no
-per-reading cap on purpose; this paragraph is the rule.
+A worker that is not started through `cida admit run` has no reservation and nothing
+watches it: the plain gate answers from what `MemAvailable` shows now, and workers that were just
+started have not yet taken their memory. Until a lead starts its workers through `admit run`, the
+rule of use stands: start at most two workers per reading, then read again after they have
+begun to grow, and never start a second batch on the same reading. The code carries no
+per-reading cap on purpose, because with reservations the limit is what the reservations leave;
+for workers that bypass `admit run`, this paragraph is the rule.
 
 Example:
 
@@ -112,6 +126,15 @@ Units are in the name.
 | `unmeasured_peak_mib` | `--unmeasured-peak-mib` | `CIDA_ADMIT_UNMEASURED_PEAK_MIB` | 8192 | Peak assumed for a class with neither a measurement nor `--peak-mib`; such a class is only ever admitted alone (one start). |
 | `peak_margin_percent` | `--peak-margin-percent` | `CIDA_ADMIT_PEAK_MARGIN_PERCENT` | 120 | A measured peak is multiplied by this before it is used; a later run can be larger than the earlier ones. |
 | `peak_window` | `--peak-window` | `CIDA_ADMIT_PEAK_WINDOW` | 10 | The measured peak of a class is the largest of its last N recorded runs. |
+| `reservation_ttl_s` | `--reservation-ttl-s` | `CIDA_ADMIT_RESERVATION_TTL_S` | 300 | How long, in seconds, a pending reservation (admitted, scope not yet armed) counts its full peak against the budget. It only cleans up a start that never armed; arming replaces this timer with the growth window. Older than this it is dropped. |
+| `stop_factor_percent` | `--stop-factor-percent` | `CIDA_ADMIT_STOP_FACTOR_PERCENT` | 150 | A worker may exceed its declared peak by this percent before it is stopped. A declared peak is an estimate, so the stop is for runaways, not for small overruns: half again. |
+| `stop_samples` | `--stop-samples` | `CIDA_ADMIT_STOP_SAMPLES` | 2 | Consecutive over-threshold evaluations before a scope is stopped, so one spike of a link step does not kill a worker. |
+| `grace_s` | `--grace-s` | `CIDA_ADMIT_GRACE_S` | 10 | Seconds between TERM and KILL: time for TERM to let a process write what it holds. One shared grace for every scope stopped in the same wake-up. |
+| `growth_window_s` | `--growth-window-s` | `CIDA_ADMIT_GROWTH_WINDOW_S` | 900 | How long, in seconds, after arming an armed reservation keeps counting the unused part of its peak (`max(0, peak − anon+shmem)`) against the budget. A slow-starting worker is thus never un-reserved by a timer inside its window; after it, its real use is already in MemAvailable and it counts 0. |
+| `confirm_interval_ms` | `--confirm-interval-ms` | `CIDA_ADMIT_CONFIRM_INTERVAL_MS` | 1000 | Milliseconds later the watcher re-checks a scope that is over its threshold but has not yet reached `stop_samples`. This is the watcher's only timer besides pending expiry, and it exists only while a scope is over its threshold — there is no periodic re-check and no cron. |
+| `stops_file` | `--stops-file` | `CIDA_ADMIT_STOPS_FILE` | `<state_dir>/stops.log` | Where the watcher appends one line per stop, with an ISO-8601 UTC timestamp in front. |
+| `stoppable_classes` | `--stoppable-classes` | `CIDA_ADMIT_STOPPABLE_CLASSES` | `agent,builder,reviewer` | The classes whose scopes the watcher may stop at all, and the only ones that get a stop threshold (`MemoryHigh`) at scope creation. Classes not listed are reserved and run in a scope, but get no `MemoryHigh` and no stop. |
+| `notify_cmd` | `--notify-cmd` | `CIDA_ADMIT_NOTIFY_CMD` | none | The program run once per stop with the stop line as its single argument. Default none (no `notify-send` default any more); a failing or missing notifier is reported and never fails the stop. |
 
 ### State file
 
@@ -148,3 +171,181 @@ a line that is not an assignment is refused). An invented example is [`config.ex
 The receiver writes `converged-<plane>.json` mode 0644 in a 0755 directory, so the converged revision is read with an ordinary login
 (`ssh <user>@<host> jq ...`). The tool refuses an ssh destination that logs in as root: `converged` for a named host and `trained` for any train host refuse it at the start (exit 2, one line), never after waiting. Besides that it reads the release pointer over HTTPS, the forge
 API, and fetches the local checkout. Facts come from the processes `git`, `ssh` and `curl`.
+
+### Reservations
+
+`reservations.json` (version 2) in the same state directory holds what `cida admit run` admitted
+and started: one reservation per scope admit itself created, with the class, the peak admitted
+against, the stop threshold (`stop_kib*1024` bytes as `MemoryHigh`, 0 when the class is not in
+`stoppable_classes` — no stop is armed for it), the owner uid, the boot id, the unit name
+`cida-admit-<id>.scope`, `granted_at`, and once armed the scope's InvocationID, ControlGroup,
+the cgroup directory's inode and `armed_at`. The file also carries the boot id at top level;
+on every load, reservations of another boot are dropped (and the file rewritten) — a reboot
+never leaves a stale stop target. A corrupt file is moved aside to `reservations.json.bad`.
+
+Every read-modify-write holds one exclusive lock (`reservations.lock`, `File::lock()`, released
+by dropping the file) and goes through one API; the decision + reservation of a start is one
+critical section inside it (the sleeping refault snapshot is taken *before* the lock, so the
+critical section contains no sleep and no process spawn), so two concurrent starts cannot both
+be admitted on the same free memory. Read-only uses never take the lock: the watcher's loads
+and `cida admit list` read lock-free (`peek_reservations` — the file is replaced by atomic
+rename, so the read is consistent, and other-boot entries are dropped in memory only, never
+rewritten); only writes (a stopped or vanished reservation removed, a pending expiry) take
+the lock, briefly. While a reservation is live it counts against the budget (`- reserved N` /
+`reserved_kib`): pending it counts its full peak until it arms or `reservation_ttl_s` passes
+since `granted_at` (then it is dropped); armed it counts only `max(0, peak − used)`, where
+`used` is `anon + shmem` of the scope's cgroup, and only for `growth_window_s` after
+`armed_at` — after the window it counts 0, because its real use is already in MemAvailable.
+A reservation whose cgroup directory no longer exists counts 0 and is removed (by the watcher,
+and by `admit run` when its scope ends). `cida admit list [--json]` prints the live ones (a reservation whose stop is not armed shows `not stoppable`, JSON `stoppable: false`) with
+their state and usage.
+
+### run and enter: only what admit itself started
+
+Eligibility by exclusion is the wrong principle: a watcher that stops “anything that looks
+like a runaway” can be handed a desktop login scope (`session-c1.scope`, the compositor) and
+stop the compositor. So the watcher may stop **only what admit itself started**. There is no
+attach to a scope or a pid admit did not create: pid mode, `attach`, `--reserve` (a reservation
+without a process) and `release` do not exist any more, and neither do session scopes, app
+scopes or services — no reservation can name them.
+
+`cida admit run --class <c> [--peak-mib <n>] [--state-dir <d>] [settings flags] [--json] --
+<command...>` is the gate plus the start: it takes its snapshot first (the refault reading
+sleeps between two counter reads, outside any lock), then under the lock loads, counts live
+reservations, decides with want 1 (an unmeasured class is admitted alone, as the gate does),
+and when admitted adds a `pending` reservation — the decision + reservation is one critical
+section with no sleep and no process spawn inside it. Refused, it prints the gate's reasons
+exactly and exits 3, starting nothing. Admitted, it creates a transient systemd user scope
+itself and runs the command inside it:
+
+```text
+systemd-run --user --scope --quiet --collect --unit=cida-admit-<id>.scope \
+  --description="cida admit <id> (<class>)" [--property=MemoryHigh=<stop_kib*1024>] -- \
+  cida admit enter --id <id> --state-dir <dir> -- <command...>
+```
+
+with inherited stdio (the decision text and the `scope:` line go to stderr, so stdout stays the command's); `run` waits and exits with the command's status (128+signal when
+signalled). `MemoryHigh` is set at the stop threshold for stoppable classes, so the kernel
+reports `high` in the scope's `memory.events` when it crosses. The `systemd-run`/`systemctl`
+program paths are overridable by the hidden `--systemd-run`/`--systemctl` flags (for tests);
+if `systemd-run` cannot be spawned, the pending reservation is removed and `run` exits 1 —
+fail closed: the command is NOT started outside a scope. When the child has ended, `run`
+checks the reservation under the lock: still `pending` means `enter` never ran, the scope
+could not be started — it prints `cida admit: the scope could not be started (systemd-run
+exited <n>)`, removes the reservation and exits **5**; armed or gone (the normal case) keeps
+the command's status (and any leftover is removed as cleanup of last resort).
+
+`cida admit enter --id <id> --state-dir <dir> -- <command...>` is internal (run inside the
+scope; it is marked internal in the usage). It refuses with exit 4 — and does not start the
+command — unless its own cgroup (from `/proc/self/cgroup`) ends in `cida-admit-<id>.scope` for
+a `pending` reservation of this boot and uid; then it asks `systemctl --user show` for the
+InvocationID and ControlGroup, stats the cgroup directory for its inode, turns the reservation
+`armed` under the lock with those fields, spawns the command (inherited stdio), and afterwards
+records the scope's peak with the peak recorder and removes the reservation. The recorded peak
+is `max(memory.peak + memory.swap.peak, committed)`: the scope's two high-water marks read
+at the end (an upper bound of its committed size, since the peaks need not coincide), because
+under `memory.high` the rest of a throttled worker is swapped and `memory.peak` alone — RAM
+only — would record far too little; at the end the live sizes are already ~0, so they cannot be
+used alone.
+
+For a reservation with a stop threshold (`stop_kib > 0`), `enter` also checks that
+`memory.high` was actually applied: the file must hold `stop_kib*1024` rounded to the page
+size (any value within 4096 bytes). If it does not — file absent, `max`, or another number —
+the memory controller is not delegated to the user scope, systemd has silently ignored
+`--property=MemoryHigh=`, no `memory.events` will ever fire and the watcher cannot stop this
+worker. `enter` then prints one line to stderr, `cida admit enter: warning: memory.high is not
+applied to <unit> (memory controller not delegated?); the watcher cannot stop this worker`,
+sets the reservation's `stop_kib` to 0 under the lock (the watcher does not treat it as
+stoppable and `list` shows it as not stoppable), and starts the command anyway. The delegation
+needed is the **memory controller for user scopes** — default on systemd user managers with
+cgroup v2 delegation (`Delegate=memory` on `user-<uid>.slice` / the user manager). Without it,
+a worker still runs scoped and reserved, but nothing can stop it.
+
+### watch: stopping a runaway of our own, event-driven
+
+`cida admit watch [--dry-run] [--state-dir <d>] [--log <file>]` is the one long-running watcher:
+ship it as the user unit below (`Restart=always`); there is no cron and no periodic re-check
+job. It is event-driven: inotify on the state directory (create/moved-to/delete/close-write of
+`reservations.json`) and, per armed scope, on `<cgroup>/memory.events`, with a blocking `poll`
+whose timeout is the next real **deadline** — a pending-reservation expiry, or a confirm
+re-check while a scope is over its threshold. When nothing is armed and nothing is pending it
+blocks without timeout. Those two deadlines are the only timers; `confirm_interval_ms` exists
+only while a scope is over its threshold.
+
+On a wake for an armed reservation with `stop_kib > 0` it re-verifies identity (below), reads
+`memory.stat` (`anon + shmem`) and `memory.swap.current`, and counts a sample when this
+committed size is at or over `stop_kib`, resetting to 0 below it. Swap is included because
+under `memory.high` the kernel swaps anonymous pages out instead of letting them stay resident:
+a runaway tree would otherwise sit at its threshold in RAM while its real size keeps growing. Samples are kept only in memory; nothing about
+them is persisted. Below `stop_samples` over-threshold samples it sets a confirm re-check
+deadline `confirm_interval_ms` later. Every armed scope is also evaluated once at watcher start
+and whenever the reservation file changes (a new arming). A reservation whose cgroup directory
+is gone is removed; pending reservations older than `reservation_ttl_s` are removed at their
+deadline. `--once` evaluates every armed reservation once and exits (for tests and a manual
+look; one evaluation = one sample, unless combined with `--confirm-now`, which takes the
+confirm samples back to back). `--dry-run` changes NO state at all — no reservation write, no
+stops file, no notify, no peak recording, no signal — and prints `would stop` lines.
+
+The stop (`stop_group`): every scope that reached the stop condition in this wake-up is
+TERM-ed through its unit (`systemctl --user kill --signal=SIGTERM --kill-whom=all <unit>`,
+identity re-verified immediately before the signal), then ONE shared grace of `grace_s` for all
+of them (a deadline of the same event loop, not a sleep per scope), then KILL for each scope
+still existing with its identity still matching. Signals go through the unit abstraction only,
+never by pid. Per stopped scope it logs exactly one line to stdout (the journal), e.g.
+`cida-admit: stopped builder <id> at 4.0 GiB committed of declared 2.0 GiB (factor 150 %, 2
+samples), TERM then KILL after 10 s`, appends the same line with an ISO-8601 UTC timestamp to
+the stops file, runs the optional `notify_cmd` (default none) with the line as its single
+argument, records the observed peak (`memory.peak` just before the TERM) and removes the
+reservation. A failure of any one step never prevents the others.
+
+**Identity check at the moment of every signal** (`verify_identity`): all must hold or nothing
+is sent for that reservation (one `cida-admit: not stopping <id>: <what differs>` line is
+logged, and the reservation dropped if the unit is gone): the reservation is `armed`; its boot
+id equals the current boot id; its unit is `cida-admit-<id>.scope` for its own id;
+`systemctl --user show <unit> -p InvocationID -p ControlGroup -p Description -p ActiveState`
+returns the recorded invocation id, a ControlGroup whose last component is the unit name and
+equal to the recorded cgroup, the description `cida admit <id> (<class>)`, and `active`; the
+cgroup directory inode equals the recorded one; the owner uid equals the watcher's uid; and
+the watcher's own cgroup is not that cgroup (and not inside it).
+
+**What `memory.high` does to the worker.** The scope's `MemoryHigh` is the stop threshold
+(declared peak times `stop_factor_percent`), so from that point the kernel also throttles the
+worker: it reclaims and swaps its pages and slows its allocations. This is wanted: it slows a
+runaway down while the watcher confirms it over `stop_samples` readings, and it is why the stop
+is judged on anon + shmem + swap.
+
+**What a lead sees when its worker was stopped.** The watcher sends TERM, and after the grace
+KILL, to the whole scope, so the command ends by signal and `cida admit run` exits with 128 plus
+that signal (143 after TERM, 137 after KILL). The reason is the one line in the stops file
+(default `<state_dir>/stops.log`, setting `stops_file`, one line per stop with a UTC timestamp):
+`cida-admit: stopped <class> <id> at X GiB committed ... of declared Y GiB`, the same line the
+journal holds. The worker's observed size is recorded as its class peak, so the next declared
+or measured peak is larger. A lead that gets 143 or 137 from `admit run` reads that file.
+
+Ship [`systemd/cida-admit-watch.service`](systemd/cida-admit-watch.service) as a user unit
+(`ExecStart=/usr/bin/env cida admit watch`, `Restart=always`, `RestartSec=2`, `Nice=10`, no
+resource limits); nothing is installed or enabled by the program. The unit sets
+`Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin` so `/usr/bin/env cida`
+finds the binary: `cida` must be on one of those paths (or edit `ExecStart` to a full path).
+At startup the watcher creates the state directory if needed and arms its inotify watch
+before its first read; a watch that cannot be armed makes it exit 1 (the unit restarts it)
+rather than block forever unwatched, and in loop mode it exits only on error (a failed
+`poll` is an exit-1 error, an interrupted one is retried). Leads should start workers
+through `cida admit run`.
+
+### For leads: starting a worker through `cida admit run`
+
+```sh
+cida admit run --class agent --peak-mib 4096 -- claude-go --name w1 -- -p "task"
+```
+
+| What | How it works |
+|---|---|
+| Class | `agent`, `builder` or `reviewer` (the stoppable classes). A class admit has measured needs no `--peak-mib`; a class it has never seen is declared with `--peak-mib` or admitted alone with the unmeasured assumption. |
+| Output | The decision text (or `--json` document) goes to stderr. Stdout, stdin and the exit status belong to the command, so a worker that prints JSON stays parseable. |
+| Refused | Exit 3, nothing started, the reasons on stderr. Start the worker later, after memory has been released; do not retry in a loop. |
+| Scope not started | Exit 5 (`the scope could not be started (systemd-run exited <n>)`): `systemd-run` failed before `enter` armed anything; not the command's status, and no reservation is left. |
+| Started | The command runs in its own scope `cida-admit-<id>.scope` and holds a reservation until it ends. Other leads' decisions count what is still unused of its declared peak. |
+| Stopped by the watcher | Exit 143 (TERM) or 137 (KILL); the reason is the line in the stops file (`<state_dir>/stops.log`). |
+| Needs | `cida` on PATH, a systemd user manager (`systemctl --user`), and for stops the watcher unit running (`systemd/cida-admit-watch.service`, enabled by whoever owns the host). Without the watcher a worker is still scoped and reserved, but nothing stops it. |
+| Not for | Anything admit did not start. The watcher cannot be pointed at another process, a service or a session scope. |
