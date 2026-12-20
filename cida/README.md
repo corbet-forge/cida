@@ -382,3 +382,16 @@ cida admit run --class agent --peak-mib 4096 -- claude-go --name w1 -- -p "task"
 | Stopped by the watcher | Exit 143 (TERM) or 137 (KILL); the reason is the line in the stops file (`<state_dir>/stops.log`). |
 | Needs | `cida` on PATH, a systemd user manager (`systemctl --user`), and for stops the watcher unit running (`systemd/cida-admit-watch.service`, enabled by whoever owns the host). Without the watcher a worker is still scoped and reserved, but nothing stops it. |
 | Not for | Anything admit did not start. The watcher cannot be pointed at another process, a service or a session scope. |
+
+## order
+
+The job order of the runner dispatcher, as a library (`cida::order`): a pure function of the waiting jobs, the policy and the time each scope was last served. No I/O, no clock reads.
+
+| Class | What |
+|---|---|
+| 0 | every job of an infrastructure repository (the caller names them) |
+| 1 | a landing waits on it: a push to the default branch, a queue batch (`queue-batch/...`), a release (a tag, or a `release.yml` / `release.yaml` workflow) |
+| 2 | any other push of a priority organisation (the caller names them), and a `workflow_dispatch` run in such an organisation |
+| 3 | everything else: other dispatches (first runs, census runs), schedules, pushes of other organisations, the update bot's `renovate/` branches and pull requests |
+
+Within a class the scopes take turns, each oldest job first; the scope served longest ago goes first. Pull requests stay at the bottom of class 3. With a promotion age, a class-3 job that waited longer than it ranks as class 2 (never higher); `promotion_age_from` derives that age from the longest class-1 wait of a recorded window of at least six hours.

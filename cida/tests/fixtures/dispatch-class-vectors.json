@@ -1,0 +1,174 @@
+{
+ "rule": "A workflow_dispatch run is class 3; a dispatch of the release workflow (release.yml or release.yaml) is class 1; a dispatch in a repository of a priority organisation is class 2; a dispatch in an infra repository stays class 0. Everything else is unchanged.",
+ "policy": {
+  "infra_repos": [
+   "corbet-infra/infra-corbet-ch",
+   "corbet-infra/workloads",
+   "corbet-infra/instances"
+  ],
+  "priority_orgs": [
+   "corbet-infra",
+   "corbet-forge",
+   "corbet-telemetry",
+   "corbet-nix"
+  ]
+ },
+ "cases": [
+  {
+   "name": "dispatch outside the priority organisations (a first run, a census run): class 3",
+   "repo": "corbet-libre/clnk",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "ci.yml",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 3,
+   "old_class": 1
+  },
+  {
+   "name": "dispatch on another branch outside the priority organisations: class 3",
+   "repo": "corbet-fsl/cfrm",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/heads/wip\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 3,
+   "old_class": 1
+  },
+  {
+   "name": "dispatch in a priority organisation on main: class 2",
+   "repo": "corbet-forge/cidr",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "ci.yml",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 2,
+   "old_class": 1
+  },
+  {
+   "name": "dispatch in a priority organisation on a probe branch (a landing can wait on it): class 2",
+   "repo": "corbet-forge/chqk",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/heads/probe/verify\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 2,
+   "old_class": 1
+  },
+  {
+   "name": "dispatch of the release workflow outside the priority organisations: class 1",
+   "repo": "corbet-libre/clnk",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "release.yml",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 1,
+   "old_class": 1
+  },
+  {
+   "name": "dispatch of the release workflow in a priority organisation: class 1",
+   "repo": "corbet-forge/cidr",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "release.yml",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 1,
+   "old_class": 1
+  },
+  {
+   "name": "dispatch in an infra repository: delivery, class 0 as today",
+   "repo": "corbet-infra/infra-corbet-ch",
+   "run": {
+    "event": "workflow_dispatch",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 0,
+   "old_class": 0
+  },
+  {
+   "name": "push to main outside the priority organisations: unchanged, class 1",
+   "repo": "corbet-libre/clnk",
+   "run": {
+    "event": "push",
+    "workflow_id": "ci.yml",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 1,
+   "old_class": 1
+  },
+  {
+   "name": "push to a queue batch: unchanged, class 1",
+   "repo": "corbet-forge/ccid",
+   "run": {
+    "event": "push",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/heads/queue-batch/7\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 1,
+   "old_class": 1
+  },
+  {
+   "name": "push to another branch: unchanged, class 2",
+   "repo": "corbet-libre/clnk",
+   "run": {
+    "event": "push",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/heads/wip\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 2,
+   "old_class": 2
+  },
+  {
+   "name": "schedule: unchanged, class 2",
+   "repo": "corbet-libre/clnk",
+   "run": {
+    "event": "schedule",
+    "workflow_id": "ci.yml",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "event_payload": "{\"ref\": \"refs/heads/main\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 2,
+   "old_class": 2
+  },
+  {
+   "name": "pull request: unchanged, class 3",
+   "repo": "corbet-libre/clnk",
+   "run": {
+    "event": "pull_request",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/pull/3/head\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 3,
+   "old_class": 3
+  },
+  {
+   "name": "the update bot's branch: unchanged, class 3",
+   "repo": "corbet-forge/ccid",
+   "run": {
+    "event": "push",
+    "workflow_id": "ci.yml",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_payload": "{\"ref\": \"refs/heads/renovate/first-party-pins\", \"repository\": {\"default_branch\": \"main\"}}"
+   },
+   "want_class": 3,
+   "old_class": 3
+  }
+ ]
+}
