@@ -57,7 +57,7 @@ not be started (systemd-run exited <n>)` on stderr, no reservation left) — so 
 `systemd-run` is never mistaken for a failing command.
 
 ```text
-cida admit --class <name> [--peak-mib <n>] [--want <n>] [--cgroup <path>] [--state-dir <dir>] [--json]
+cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json]
 cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]
 cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]
 cida admit list [--json] [--state-dir <dir>]
@@ -70,7 +70,8 @@ reservation the watcher may ever act on.
 
 `--class` is required (e.g. `builder`, `reviewer`, `agent`). `--peak-mib` declares the peak of one
 worker of the class and wins over the state file. `--want` is how many starts are wanted (default
-1). `--cgroup` names the caller's cgroup (a cgroup directory or a cgroupfs path); without it the
+1). `--floor-slots` and `--running-slots` name a floor of slots a caller may claim under
+pressure (see below; both default to 0). `--cgroup` names the caller's cgroup (a cgroup directory or a cgroupfs path); without it the
 caller's own cgroup from `/proc/self/cgroup` is read. `--json` prints one JSON object with
 `verdict`, `granted`, `reasons`, `peak_source`, `peak_kib` and every input and derived number —
 the same numbers as the text output.
@@ -89,6 +90,15 @@ slots, the caller slots (when limited), and 1 for an unmeasured class. The peak 
 declared (`--peak-mib`), measured from the state file (largest of the last `peak_window` runs,
 times the margin), the default for a class the state file knows, or the unmeasured assumption
 for a class nobody has seen — such a class is only ever admitted alone.
+
+A caller that must never be starved asks with a floor of a few slots (`--floor-slots`, with
+`--running-slots` for how many of that kind of work already run): when the grant would fall
+below `min(want, floor_slots − running_slots)` and every refusal reason is `pressure`,
+`memory`, `refaults` or `swapping`, the grant becomes that minimum and the decision is
+`floored` (text: `(floored)`; JSON: `"floored": true`). The reasons stay listed and every
+number stays printed. A refusal for any other reason — a caller limit, an unreadable
+signal, anything else — is never floored. cida does not know classes: the caller decides
+the floor, passing a few slots for work that must never be starved and 0 for all other work.
 
 A worker that is not started through `cida admit run` has no reservation and nothing
 watches it: the plain gate answers from what `MemAvailable` shows now, and workers that were just

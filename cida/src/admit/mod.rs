@@ -268,10 +268,22 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub class: String,
-    /// The declared peak of one worker in MiB (`--peak-mib`); wins over the state file.
+    /// The declared peak of one worker in MiB (`--peak-mib` wins over the state file).
     pub peak_mib: Option<u64>,
     /// How many starts the lead wants.
     pub want: u64,
+    /// Slots of this kind of work a caller may always claim under pressure: when the
+    /// normal grant falls below `min(want, floor_slots - running_slots)` and every
+    /// refusal reason is pressure, memory, refaults or swapping, the grant is raised
+    /// to that minimum (`Decision::floored`). cida does not know classes, so the
+    /// caller decides the floor: a caller that must never be starved asks with a
+    /// floor of a few slots, and every other caller passes 0. A refusal for any
+    /// other reason (a caller limit, an unreadable signal, anything else) is never
+    /// floored.
+    pub floor_slots: u64,
+    /// How many of the floored kind of work are already running; the floor still
+    /// owed is `floor_slots.saturating_sub(running_slots)`.
+    pub running_slots: u64,
     /// The caller's cgroup (`--cgroup`): a cgroup directory or a cgroupfs path.
     pub cgroup: Option<PathBuf>,
     pub state_dir: PathBuf,
@@ -335,9 +347,13 @@ impl PeakSource {
 pub struct Decision {
     pub allow: bool,
     pub granted: u64,
-    /// Why admission is refused: `pressure`, `refaults`, `memory`, `caller-limit`
-    /// (several at once are all listed). Empty when allowed.
+    /// Why admission is refused: `pressure`, `refaults`, `swapping`, `memory`,
+    /// `caller-limit` (several at once are all listed). Empty when allowed without
+    /// using the floor; listed reasons stay listed even when floored.
     pub reasons: Vec<String>,
+    /// Whether the floor raised the grant above the normal grant (see
+    /// [`Request::floor_slots`]). A floored grant is allowed, with its reasons kept.
+    pub floored: bool,
     pub peak_source: PeakSource,
     pub peak_kib: u64,
     pub reserve_kib: u64,
@@ -425,12 +441,27 @@ pub fn decide_with_reserved(
     if !reasons.is_empty() {
         granted = 0;
     }
-    let allow = reasons.is_empty() && granted >= 1;
+    // The floor: under pressure, memory, refaults or swapping alone, a caller that
+    // must never be starved still claims its floor. Any other reason (a caller
+    // limit, an unreadable signal, anything else) is never floored. The reasons
+    // stay listed and every number stays printed.
+    let floor_due = request
+        .want
+        .min(request.floor_slots.saturating_sub(request.running_slots));
+    let floored = granted < floor_due
+        && reasons
+            .iter()
+            .all(|r| matches!(r.as_str(), "pressure" | "memory" | "refaults" | "swapping"));
+    if floored {
+        granted = floor_due;
+    }
+    let allow = granted >= 1 && (reasons.is_empty() || floored);
 
     Decision {
         allow,
         granted,
         reasons,
+        floored,
         peak_source: peak,
         peak_kib,
         reserve_kib,
@@ -603,6 +634,11 @@ pub fn format_text(
     } else {
         format!("refuse ({})", d.reasons.join(", "))
     };
+    let head = if d.floored {
+        format!("{head} (floored)")
+    } else {
+        head
+    };
     let refaults = match snapshot.refaults_per_s {
         Some(rate) => format!("refaults {}/s", format_rate(rate)),
         None => "refaults: not available".to_string(),
@@ -672,6 +708,7 @@ pub fn format_json(
         "verdict": if d.allow { "allow" } else { "refuse" },
         "granted": d.granted,
         "want": request.want,
+        "floored": d.floored,
         "reasons": d.reasons,
         "class": request.class,
         "peak_source": d.peak_source.kind(),
@@ -713,7 +750,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--cgroup <path>] [--state-dir <dir>] [--json]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
 fn usage_err(msg: &str) -> i32 {
     eprintln!("cida admit: {msg}");
@@ -743,6 +780,8 @@ struct Parsed {
     peak_kib: Option<u64>,
     from_cgroup: Option<PathBuf>,
     want: u64,
+    floor_slots: u64,
+    running_slots: u64,
     cgroup: Option<PathBuf>,
     state_dir_flag: Option<PathBuf>,
     json: bool,
@@ -767,6 +806,8 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
         peak_kib: None,
         from_cgroup: None,
         want: 1,
+        floor_slots: 0,
+        running_slots: 0,
         cgroup: None,
         state_dir_flag: None,
         json: false,
@@ -815,6 +856,18 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
                 p.want = v
                     .parse::<u64>()
                     .map_err(|_| format!("--want value '{v}' is not a number"))?;
+            }
+            "--floor-slots" if !record => {
+                let v = value(&mut i)?;
+                p.floor_slots = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--floor-slots value '{v}' is not a number"))?;
+            }
+            "--running-slots" if !record => {
+                let v = value(&mut i)?;
+                p.running_slots = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--running-slots value '{v}' is not a number"))?;
             }
             "--cgroup" if !record => p.cgroup = Some(PathBuf::from(value(&mut i)?)),
             "--state-dir" => p.state_dir_flag = Some(PathBuf::from(value(&mut i)?)),
@@ -1022,6 +1075,8 @@ pub fn admit_main(args: &[String]) -> i32 {
         class: class.clone(),
         peak_mib: parsed.peak_mib,
         want: parsed.want,
+        floor_slots: parsed.floor_slots,
+        running_slots: parsed.running_slots,
         cgroup: parsed.cgroup.clone(),
         state_dir: state_dir.clone(),
         json: parsed.json,
@@ -1035,7 +1090,7 @@ pub fn admit_main(args: &[String]) -> i32 {
         Err(reason) => {
             if parsed.json {
                 let doc = serde_json::json!({
-                    "verdict": "refuse", "granted": 0, "want": request.want,
+                    "verdict": "refuse", "granted": 0, "want": request.want, "floored": false,
                     "reasons": [reason], "class": class, "peak_source": peak.kind(),
                     "peak_runs": serde_json::Value::Null, "peak_kib": peak.kib(),
                     "mem_available_kib": serde_json::Value::Null, "arc_available": false,
@@ -1106,6 +1161,8 @@ fn run_main(args: &[String]) -> i32 {
         class,
         peak_mib: parsed.peak_mib,
         want: 1,
+        floor_slots: parsed.floor_slots,
+        running_slots: parsed.running_slots,
         cgroup: parsed.cgroup.clone(),
         state_dir: state_dir.clone(),
         json: parsed.json,
@@ -1423,6 +1480,8 @@ mod tests {
             class: "builder".to_string(),
             peak_mib: None,
             want,
+            floor_slots: 0,
+            running_slots: 0,
             cgroup: None,
             state_dir: PathBuf::from("/nonexistent-state"),
             json: false,
@@ -1476,6 +1535,7 @@ mod tests {
         assert_eq!(d.budget_kib, (39.5 * 1048576.0) as i128);
         assert_eq!(d.slots, 13);
         assert_eq!(d.granted, 3);
+        assert!(!d.floored);
         assert!(d.allow);
         assert!(d.reasons.is_empty());
     }
@@ -1590,6 +1650,86 @@ mod tests {
         // and with no pressure either, absent refaults allow
         s.psi_some_avg10 = 0.0;
         assert!(decide(&s, &settings(), &request(1), measured()).allow);
+    }
+
+    #[test]
+    fn floor_grants_two_under_pressure() {
+        let mut s = snapshot();
+        s.psi_some_avg60 = 2.0;
+        let mut r = request(4);
+        r.floor_slots = 2;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 2);
+        assert!(d.floored);
+        assert!(d.allow);
+        assert_eq!(d.reasons, vec!["pressure"]);
+        let text = format_text(&s, &settings(), &r, &d);
+        assert!(text.contains("floored"), "{text}");
+        let doc = format_json(&s, &settings(), &r, &d);
+        assert_eq!(doc["floored"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn floor_minus_running_grants_the_rest() {
+        let mut s = snapshot();
+        s.psi_some_avg60 = 2.0;
+        let mut r = request(4);
+        r.floor_slots = 2;
+        r.running_slots = 1;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 1);
+        assert!(d.floored);
+        assert!(d.allow);
+    }
+
+    #[test]
+    fn floor_already_met_grants_zero_not_floored() {
+        let mut s = snapshot();
+        s.psi_some_avg60 = 2.0;
+        let mut r = request(4);
+        r.floor_slots = 2;
+        r.running_slots = 2;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 0);
+        assert!(!d.floored);
+        assert!(!d.allow);
+    }
+
+    #[test]
+    fn caller_limit_is_never_floored() {
+        let mut s = snapshot();
+        s.caller_current = Some(7 * 1024 * 1024);
+        s.caller_limit = Some(8 * 1024 * 1024);
+        let mut r = request(4);
+        r.floor_slots = 2;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 0);
+        assert!(!d.floored);
+        assert!(!d.allow);
+        assert_eq!(d.reasons, vec!["caller-limit"]);
+    }
+
+    #[test]
+    fn floor_zero_changes_nothing() {
+        let mut s = snapshot();
+        s.psi_some_avg60 = 2.0;
+        let r = request(4);
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 0);
+        assert!(!d.floored);
+        assert!(!d.allow);
+    }
+
+    #[test]
+    fn floor_capped_by_want() {
+        let mut s = snapshot();
+        s.psi_some_avg60 = 2.0;
+        let mut r = request(1);
+        r.floor_slots = 2;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 1);
+        assert!(d.floored);
+        assert!(d.allow);
     }
 
     #[test]
