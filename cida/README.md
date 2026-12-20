@@ -214,6 +214,19 @@ A reservation whose cgroup directory no longer exists counts 0 and is removed (b
 and by `admit run` when its scope ends). `cida admit list [--json]` prints the live ones (a reservation whose stop is not armed shows `not stoppable`, JSON `stoppable: false`) with
 their state and usage.
 
+A library caller that owns its cgroup (rather than starting through `admit run`) uses the
+same reservation API the CLI uses: `reserved_now_count(state_dir, settings, proc_root,
+cgroup_root)` counts what
+live reservations already count against the budget; `reserve(state_dir, boot_id, owner_uid,
+class, peak_kib, stop_kib, now)` pushes a `pending` reservation and returns its id (it counts
+its full peak at once); `arm(state_dir, boot_id, id, cgroup_path)` turns it armed against the
+caller's own cgroup (it then counts `max(0, peak − anon − shmem)` for the growth window);
+and `release(state_dir, boot_id, id)` removes it when the work ends. Two interface points
+matter: a caller passing `Request.cgroup = Some(<a slice path>)` gets the room of THAT cgroup,
+not of its own process cgroup; and an unmeasured class asked with `want = 1` per call is
+limited only by its reservation (the “alone” cap is per call) — a caller wanting “alone” for
+an unmeasured class asks once with `want = n`.
+
 ### run and enter: only what admit itself started
 
 Eligibility by exclusion is the wrong principle: a watcher that stops “anything that looks

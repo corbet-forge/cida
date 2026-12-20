@@ -284,7 +284,10 @@ pub struct Request {
     pub class: String,
     /// The declared peak of one worker in MiB (`--peak-mib` wins over the state file).
     pub peak_mib: Option<u64>,
-    /// How many starts the lead wants.
+    /// How many starts the lead wants. A caller that wants an unmeasured class
+    /// admitted alone asks once with `want = n` (the unmeasured cap applies per
+    /// call, so asking with `want = 1` per start never sees "alone"; only the
+    /// reservation then limits it).
     pub want: u64,
     /// Slots of this kind of work a caller may always claim under pressure: when the
     /// normal grant falls below `min(want, floor_slots - running_slots)` and every
@@ -1073,16 +1076,115 @@ fn cgroup_root_of(parsed: &Parsed) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"))
 }
 
-/// Reserved KiB now, through the one reservations API (lock, load, count, prune pendings).
-fn reserved_now_count(state_dir: &std::path::Path, settings: &Settings, parsed: &Parsed) -> u64 {
-    let boot = reservations::current_boot_id(&proc_root_of(parsed));
+/// Reserved KiB now, through the one reservations API (lock, load, count, prune
+/// pendings). `proc_root` and `cgroup_root` are the roots the boot id and the armed
+/// cgroups are read from (the CLI's hidden test roots; a library caller passes the
+/// real `/proc` and cgroup roots, or `None` for the defaults).
+///
+/// Part of the library interface for a caller that owns its cgroup: count what live
+/// reservations already count against the budget, so the next decision sees earlier
+/// grants at once (see [`reserve`], [`arm`] and [`release`]).
+pub fn reserved_now_count(
+    state_dir: &std::path::Path,
+    settings: &Settings,
+    proc_root: Option<&std::path::Path>,
+    cgroup_root: Option<&std::path::Path>,
+) -> u64 {
+    let proc_root = proc_root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/proc"));
+    let boot = reservations::current_boot_id(&proc_root);
     let now = reservations::now_epoch();
-    let cg_root = cgroup_root_of(parsed);
+    let cg_root = cgroup_root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
     reservations::with_reservations(state_dir, &boot, |res| {
         reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
         reservations::count_reserved_kib(res, settings, now, &cg_root)
     })
     .unwrap_or(0)
+}
+
+/// The CLI's form of [`reserved_now_count`], with its parsed roots.
+fn reserved_now_count_parsed(
+    state_dir: &std::path::Path,
+    settings: &Settings,
+    parsed: &Parsed,
+) -> u64 {
+    reserved_now_count(
+        state_dir,
+        settings,
+        Some(&proc_root_of(parsed)),
+        Some(&cgroup_root_of(parsed)),
+    )
+}
+
+/// Push a `pending` reservation for an admitted start and return its id: the start
+/// counts its full peak against the budget from now until it is armed or released
+/// (see [`arm`] and [`release`]). This is the one implementation `admit run` uses.
+///
+/// Library interface for a caller that owns its cgroup: decide with [`decide`] or
+/// [`decide_with_reserved`], then reserve the peak of each granted start, so the
+/// next decision sees earlier grants at once. A pending reservation older than
+/// `Settings::reservation_ttl_s` is dropped.
+pub fn reserve(
+    state_dir: &std::path::Path,
+    boot_id: &str,
+    owner_uid: u32,
+    class: &str,
+    peak_kib: u64,
+    stop_kib: u64,
+    now: i64,
+) -> Result<String, String> {
+    let id = reservations::new_id();
+    reservations::with_reservations(state_dir, boot_id, |res| {
+        res.items.push(reservations::Reservation {
+            id: id.clone(),
+            class: class.to_string(),
+            peak_kib,
+            stop_kib,
+            owner_uid,
+            boot_id: boot_id.to_string(),
+            unit: reservations::unit_for(&id),
+            granted_at: now,
+            state: reservations::ResState::Pending,
+            invocation_id: None,
+            cgroup: None,
+            cgroup_inode: None,
+            armed_at: None,
+        });
+    })?;
+    Ok(id)
+}
+
+/// Arm a pending reservation with no invocation id (`enter`/scope: the caller owns
+/// its cgroup, so there is no unit to ask): the reservation now counts only
+/// `max(0, peak − anon − shmem)` of its cgroup for the growth window, and the full
+/// peak when the cgroup cannot be read. Returns `false` when the reservation is
+/// gone, of another boot, or not pending.
+pub fn arm(
+    state_dir: &std::path::Path,
+    boot_id: &str,
+    id: &str,
+    cgroup_path: &str,
+) -> Result<bool, String> {
+    reservations::with_reservations(state_dir, boot_id, |res| {
+        match res.items.iter_mut().find(|r| r.id == id) {
+            Some(r) if r.state == reservations::ResState::Pending => {
+                r.state = reservations::ResState::Armed;
+                r.cgroup = Some(cgroup_path.to_string());
+                r.armed_at = Some(reservations::now_epoch());
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Release one reservation by id (the scope-end removal): from now on it counts
+/// nothing against the budget. Returns whether it was there.
+pub fn release(state_dir: &std::path::Path, boot_id: &str, id: &str) -> Result<bool, String> {
+    reservations::remove_id(state_dir, boot_id, id)
 }
 
 /// `cida admit [--class <name> ...]`: the gate. Exit 0 allow, 1 refuse, 2 usage.
@@ -1110,7 +1212,7 @@ pub fn admit_main(args: &[String]) -> i32 {
     }
     let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
-    let reserved_kib = reserved_now_count(&state_dir, &settings, &parsed);
+    let reserved_kib = reserved_now_count_parsed(&state_dir, &settings, &parsed);
     let request = Request {
         class: class.clone(),
         peak_mib: parsed.peak_mib,
@@ -2223,6 +2325,171 @@ mod tests {
             h.join().expect("thread");
         }
         assert_eq!(*admitted.lock().expect("lock"), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn library_state(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("cida-admit-lib-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let cg_root = dir.join("cgroup");
+        let proc_root = dir.join("proc");
+        std::fs::create_dir_all(proc_root.join("sys/kernel/random")).expect("mkdir");
+        std::fs::create_dir_all(&cg_root).expect("mkdir");
+        std::fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-lib\n").expect("w");
+        (dir, state, cg_root)
+    }
+
+    #[test]
+    fn reserve_then_reserved_now_count_counts_the_full_peak() {
+        let (dir, state, _cg) = library_state("reserve");
+        let settings = Settings::default();
+        let now = reservations::now_epoch();
+        let id =
+            reserve(&state, "boot-lib", 1000, "builder", 8 * 1024 * 1024, 0, now).expect("reserve");
+        assert_eq!(
+            reserved_now_count(
+                &state,
+                &settings,
+                Some(&dir.join("proc")),
+                Some(&dir.join("cgroup"))
+            ),
+            8 * 1024 * 1024
+        );
+        assert!(release(&state, "boot-lib", &id).expect("release"));
+        assert_eq!(
+            reserved_now_count(
+                &state,
+                &settings,
+                Some(&dir.join("proc")),
+                Some(&dir.join("cgroup"))
+            ),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arm_counts_peak_minus_used_and_release_drops_it() {
+        let (dir, state, cg_root) = library_state("arm");
+        let settings = Settings::default();
+        let now = reservations::now_epoch();
+        let id =
+            reserve(&state, "boot-lib", 1000, "builder", 8 * 1024 * 1024, 0, now).expect("reserve");
+        // Fake cgroup of the started work: 3 GiB anon, 1 GiB shmem.
+        let cg_dir = cg_root.join("job1");
+        std::fs::create_dir_all(&cg_dir).expect("mkdir");
+        std::fs::write(
+            cg_dir.join("memory.stat"),
+            format!(
+                "anon {}\nshmem {}\n",
+                3u64 * 1024 * 1024 * 1024,
+                1024 * 1024 * 1024
+            ),
+        )
+        .expect("w");
+        assert!(arm(&state, "boot-lib", &id, "/job1").expect("arm"));
+        let now2 = reservations::now_epoch();
+        let counted = reservations::with_reservations(&state, "boot-lib", |res| {
+            reservations::count_reserved_kib(res, &settings, now2, &cg_root)
+        })
+        .expect("count");
+        assert_eq!(counted, (8 - 4) * 1024 * 1024);
+        assert!(release(&state, "boot-lib", &id).expect("release"));
+        let counted = reservations::with_reservations(&state, "boot-lib", |res| {
+            reservations::count_reserved_kib(res, &settings, now2, &cg_root)
+        })
+        .expect("count");
+        assert_eq!(counted, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reservation_from_another_boot_is_dropped() {
+        let (dir, state, _cg) = library_state("otherboot");
+        let now = reservations::now_epoch();
+        let id = reserve(&state, "boot-other", 1000, "builder", 1024, 0, now).expect("reserve");
+        // Loading under a different boot drops it (and rewrites the file).
+        let left = reservations::peek_reservations(&state, "boot-lib");
+        assert!(left.items.iter().all(|r| r.id != id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn given_cgroup_path_is_the_callers_room_not_its_own() {
+        // The process cgroup (worker1, from /proc/self/cgroup) has no limit; the
+        // given slice path has a tight memory.max. A caller passing that path gets
+        // the room of THAT cgroup: caller-limit.
+        let (dir, _state, cg_root) = library_state("givencg");
+        let proc_root = dir.join("proc");
+        std::fs::create_dir_all(proc_root.join("self")).expect("mkdir");
+        std::fs::create_dir_all(proc_root.join("pressure")).expect("mkdir");
+        std::fs::write(proc_root.join("meminfo"), "MemAvailable: 56623104 kB\n").expect("w");
+        std::fs::write(
+            proc_root.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\n",
+        )
+        .expect("w");
+        std::fs::write(proc_root.join("self/cgroup"), "0::/worker1\n").expect("w");
+        std::fs::write(proc_root.join("vmstat"), "workingset_refault_file 1\n").expect("w");
+        let ours = cg_root.join("worker1");
+        std::fs::create_dir_all(&ours).expect("mkdir");
+        std::fs::write(ours.join("memory.current"), "1048576\n").expect("w");
+        std::fs::write(ours.join("memory.max"), "max\n").expect("w");
+        let slice = cg_root.join("ci.slice");
+        std::fs::create_dir_all(&slice).expect("mkdir");
+        std::fs::write(slice.join("memory.current"), "1048576\n").expect("w");
+        // room for less than one 3 GiB peak
+        std::fs::write(slice.join("memory.max"), "2097152\n").expect("w");
+        let mut probe_impl = crate::admit::probe::ProcProbe::new(&proc_root, &cg_root);
+        probe_impl.cgroup_path = Some(PathBuf::from("/ci.slice"));
+        let snap = probe_impl.snapshot(Duration::ZERO).expect("snapshot");
+        assert_eq!(snap.caller_cgroup_path.as_deref(), Some("/ci.slice"));
+        let mut r = request(1);
+        r.cgroup = Some(PathBuf::from("/ci.slice"));
+        let d = decide(&snap, &settings(), &r, measured());
+        assert_eq!(d.reasons, vec!["caller-limit"]);
+        assert!(!d.allow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unmeasured_want_one_per_call_is_limited_only_by_its_reservation() {
+        // An unmeasured class asked with want = 1 per call is limited only by its
+        // reservation: after one grant and its reserve, a second want = 1 call for
+        // the same unmeasured class sees the first 8 GiB counted. To get "alone", a
+        // caller asks once with want = n.
+        let (dir, state, cg_root) = library_state("unmeasured");
+        let settings = Settings {
+            reserve_mib: 0,
+            ..Settings::default()
+        };
+        let mut s = snapshot();
+        s.arc_size = None;
+        s.arc_c_min = None;
+        s.mem_available = 10 * 1024 * 1024; // 10 GiB of budget, no reserve
+        s.caller_limit = None;
+        s.caller_current = None;
+        let peak = PeakSource::Unmeasured(8192 * 1024);
+        let first = decide_with_reserved(&s, &settings, &request(1), peak, 0);
+        assert_eq!(first.granted, 1);
+        assert!(first.allow);
+        let now = reservations::now_epoch();
+        let _id =
+            reserve(&state, "boot-lib", 1000, "stranger", first.peak_kib, 0, now).expect("reserve");
+        let counted = reservations::with_reservations(&state, "boot-lib", |res| {
+            reservations::count_reserved_kib(res, &settings, now, &cg_root)
+        })
+        .expect("count");
+        assert_eq!(counted, 8 * 1024 * 1024);
+        let second = decide_with_reserved(&s, &settings, &request(1), peak, counted);
+        // 10 GiB - 8 GiB reserved leaves less than one 8 GiB peak.
+        assert_eq!(second.granted, 0);
+        assert_eq!(second.reasons, vec!["memory"]);
+        // And asking once with want = n caps the unmeasured class at alone (1).
+        let batched = decide_with_reserved(&s, &settings, &request(2), peak, 0);
+        assert_eq!(batched.granted, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

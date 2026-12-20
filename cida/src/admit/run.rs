@@ -120,6 +120,8 @@ pub fn run_scope(
         };
         let mut new_id: Option<String> = None;
         if decision.allow && decision.granted >= 1 {
+            // One implementation with the library API: pushing the pending
+            // reservation inside this same critical section.
             let id = reservations::new_id();
             res.items.push(reservations::Reservation {
                 id: id.clone(),
@@ -362,7 +364,8 @@ pub fn enter_scope(
         Ok(m) => m.ino(),
         Err(e) => return refuse(&format!("cannot stat the cgroup directory: {e}")),
     };
-    // (3) Turn the reservation armed under the lock.
+    // (3) Turn the reservation armed under the lock, with the invocation id and
+    // inode a caller that owns its cgroup does not have (it calls `arm`).
     let armed = reservations::with_reservations(state_dir, &boot_id, |res| {
         match res.items.iter_mut().find(|r| r.id == id) {
             Some(r) if r.state == ResState::Pending => {
