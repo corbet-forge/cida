@@ -22,7 +22,7 @@ path = "src/bin/fleet-wait.rs"
 
 [dependencies]
 serde_json = "1"
-base64 = "0.22"
+base64 = "0.23"
 rustix = { version = "1", features = ["fs", "event"] }
 
 [lints.rust]
