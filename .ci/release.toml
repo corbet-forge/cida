@@ -1,0 +1,11 @@
+schema = 1
+
+[[program]]
+name = "cida"
+kind = "binary"
+version = "cida/Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "release-build"]
+
+[program.artifacts]
+linux-x86_64 = ["cida-v{version}-x86_64-unknown-linux-musl", "fleet-wait-v{version}-x86_64-unknown-linux-musl"]

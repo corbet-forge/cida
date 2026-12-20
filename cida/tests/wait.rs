@@ -208,3 +208,28 @@ fn the_config_file_supplies_the_settings() {
     );
     assert_eq!(rc, 2, "{out}");
 }
+
+#[test]
+fn both_binaries_answer_their_version() {
+    for (exe, name) in [
+        (env!("CARGO_BIN_EXE_cida"), "cida"),
+        (env!("CARGO_BIN_EXE_fleet-wait"), "fleet-wait"),
+    ] {
+        let out = Command::new(exe)
+            .args(["--version"])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name} --version exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("{name} {}", env!("CARGO_PKG_VERSION")),
+            "{name} --version prints its name and the package version"
+        );
+    }
+}

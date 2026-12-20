@@ -3,6 +3,10 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("cida {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         Some("push") => cida::push::push_main(&args[1..]),
         Some("main-push") => cida::push::main_push_main(&args[1..]),
         Some("wait") => cida::wait::main_with(&args[1..]),
