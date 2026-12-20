@@ -456,11 +456,18 @@ impl Probe for ProcProbe {
 /// `swapout_per_s` are `None`, as when a counter is absent); a counter reset (a smaller
 /// value) also gives no rate instead of a negative one. Rates are per counter: each is
 /// `None` until both readings exist.
+/// Calls closer together than [`RollingProbe::min_interval`] do not recompute a rate
+/// over a few milliseconds: the previous counters are kept and the last rate is
+/// returned, so the next call at or after the interval measures over the whole span
+/// since the kept reading. The default interval is one second, the default refault
+/// window; set `min_interval` to [`Duration::ZERO`] for the raw behaviour.
 /// The `now` seam injects the clock; the production constructor uses [`Instant::now`].
 struct PreviousReading {
     refaults: Option<u64>,
     pswpout: Option<u64>,
     at: Instant,
+    refaults_per_s: Option<f64>,
+    swapout_per_s: Option<f64>,
 }
 
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
@@ -469,6 +476,9 @@ pub struct RollingProbe {
     pub proc_root: PathBuf,
     pub cgroup_root: PathBuf,
     pub cgroup_path: Option<PathBuf>,
+    /// The shortest span a new rate is computed over; below it the last rate is
+    /// returned and the previous counters are kept (see the type docs).
+    pub min_interval: Duration,
     previous: Mutex<Option<PreviousReading>>,
     now: Clock,
 }
@@ -479,6 +489,7 @@ impl RollingProbe {
             proc_root: proc_root.into(),
             cgroup_root: cgroup_root.into(),
             cgroup_path: None,
+            min_interval: Duration::from_secs(1),
             previous: Mutex::new(None),
             now: Box::new(Instant::now),
         }
@@ -494,6 +505,7 @@ impl RollingProbe {
             proc_root: proc_root.into(),
             cgroup_root: cgroup_root.into(),
             cgroup_path: None,
+            min_interval: Duration::from_secs(1),
             previous: Mutex::new(None),
             now,
         }
@@ -509,6 +521,21 @@ impl Probe for RollingProbe {
         )?;
         let at = (self.now)();
         let mut guard = self.previous.lock().expect("rolling probe state");
+        let too_soon = guard.is_some()
+            && !matches!(
+                at.checked_duration_since(guard.as_ref().expect("checked above").at),
+                Some(elapsed) if elapsed >= self.min_interval
+            );
+        if too_soon {
+            // Keep the previous counters and hand back the last rate; the next
+            // call at or after the interval measures over the whole span.
+            let prev = guard.as_ref().expect("checked above");
+            return Ok(base_snapshot(
+                &base,
+                prev.refaults_per_s,
+                prev.swapout_per_s,
+            ));
+        }
         let (refaults_per_s, swapout_per_s) = match guard.as_ref() {
             Some(prev) => {
                 let elapsed = at.duration_since(prev.at);
@@ -523,6 +550,8 @@ impl Probe for RollingProbe {
             refaults: base.refaults,
             pswpout: base.pswpout,
             at,
+            refaults_per_s,
+            swapout_per_s,
         });
         Ok(base_snapshot(&base, refaults_per_s, swapout_per_s))
     }
@@ -890,6 +919,47 @@ mod tests {
         let s = rolling.snapshot(Duration::ZERO).expect("second");
         assert_eq!(s.refaults_per_s, None);
         assert_eq!(s.swapout_per_s, None);
+    }
+
+    #[test]
+    fn rolling_probe_too_soon_keeps_counters_and_last_rate() {
+        let t = TempDir::new("rolling-mininterval");
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", PRESSURE);
+        t.write("proc/vmstat", "workingset_refault_file 100\npswpout 1000\n");
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1048576\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        let start = Instant::now();
+        let (clock, set) = fake_clock(start);
+        let rolling =
+            RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
+        // default min_interval is 1 s
+        assert_eq!(rolling.min_interval, Duration::from_secs(1));
+        let _ = rolling.snapshot(Duration::ZERO).expect("first");
+        // 2 s later the rate is computed over the whole span: 400/2 = 200/s.
+        t.write("proc/vmstat", "workingset_refault_file 500\npswpout 3000\n");
+        *set.lock().expect("clock") = start + Duration::from_secs(2);
+        let s = rolling.snapshot(Duration::ZERO).expect("second");
+        assert_eq!(s.refaults_per_s, Some(200.0));
+        assert_eq!(s.swapout_per_s, Some(1000.0));
+        // A few milliseconds later: no new rate over a tiny span; the last rate
+        // is returned and the counters from the 2 s reading are kept.
+        t.write("proc/vmstat", "workingset_refault_file 501\npswpout 3001\n");
+        *set.lock().expect("clock") = start + Duration::from_secs(2) + Duration::from_millis(5);
+        let s = rolling.snapshot(Duration::ZERO).expect("too soon");
+        assert_eq!(s.refaults_per_s, Some(200.0));
+        assert_eq!(s.swapout_per_s, Some(1000.0));
+        // At the interval the rate measures from the kept 2 s reading, not
+        // from the too-soon one: (1100 - 500) = 600 over 3 s = 200/s.
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 1100\npswpout 6000\n",
+        );
+        *set.lock().expect("clock") = start + Duration::from_secs(5);
+        let s = rolling.snapshot(Duration::ZERO).expect("third");
+        assert_eq!(s.refaults_per_s, Some(200.0));
+        assert_eq!(s.swapout_per_s, Some(1000.0));
     }
 
     #[test]
