@@ -13,3 +13,7 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 | `cida` | library and two binaries (`cida`, `fleet-wait`) | Put commits into a repository's push queue (`cida push`, `cida main-push`), and wait for a fact of a deployment (`fleet-wait`) | [`cida/`](cida/README.md) |
 
 CI is declared once, in `.ci/ccid.toml`.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception (see `LICENSE` and `LICENSES/`).
