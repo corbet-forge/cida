@@ -45,8 +45,15 @@
 //! (round-robin); each scope serves its jobs oldest first by job id; the scopes are ranked by the
 //! time they were last served (a scope never served first), ties by their oldest job.
 //!
+//! # Preemption
+//!
+//! The second decision is [`preempt::preempt`]: when a job of class 0, 1 or 2 waits and no slot is
+//! free, the class-3 run that started most recently is cancelled and its job goes back to the head
+//! of class 3 ([`order_requeued`]). The rule and its limits are in the docs of [`preempt`].
+//!
 //! [`replay`] reads recorded queue snapshots and puts the old order next to the new one.
 
+pub mod preempt;
 pub mod replay;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -96,7 +103,9 @@ pub struct Job {
     pub head_sha: String,
     /// Seconds the job has waited so far.
     pub waited: u64,
-    /// The name of the repository's default branch.
+    /// The name of the repository's default branch. The caller fills it in: an empty name means
+    /// no branch is the default, so a push to `main` then gets neither class 1 nor class 0; there is
+    /// no fallback to `main` or `master` here.
     pub default_branch: String,
 }
 
@@ -256,14 +265,41 @@ pub fn fair_order(jobs: &[&Job], served: &HashMap<Scope, f64>) -> Vec<String> {
 /// each of those groups [`fair_order`]. `served` maps a scope to the time it was last served
 /// (any monotone number: only the comparison counts).
 pub fn order(jobs: &[Job], policy: &Policy, served: &HashMap<Scope, f64>) -> Vec<String> {
+    order_requeued(jobs, policy, served, &[])
+}
+
+/// [`order`] with the runs a preemption cancelled put back: the jobs of `requeued` that are
+/// waiting in class 3 (and are not pull requests) are served first within class 3, in the order
+/// of `requeued` ([`preempt::Preemption::requeue`]); everything else is as in [`order`].
+pub fn order_requeued(
+    jobs: &[Job],
+    policy: &Policy,
+    served: &HashMap<Scope, f64>,
+    requeued: &[String],
+) -> Vec<String> {
     let mut groups: BTreeMap<(u8, u8), Vec<&Job>> = BTreeMap::new();
     for job in jobs {
         let class = effective_class(job, policy);
         let bottom = u8::from(class == 3 && job.is_pull_request());
         groups.entry((class, bottom)).or_default().push(job);
     }
-    groups
-        .values()
-        .flat_map(|group| fair_order(group, served))
-        .collect()
+    let mut out = Vec::with_capacity(jobs.len());
+    for ((class, bottom), group) in &groups {
+        if (*class, *bottom) != (3, 0) {
+            out.extend(fair_order(group, served));
+            continue;
+        }
+        let head: Vec<&String> = requeued
+            .iter()
+            .filter(|handle| group.iter().any(|job| &job.handle == *handle))
+            .collect();
+        out.extend(head.iter().map(|handle| (*handle).clone()));
+        let rest: Vec<&Job> = group
+            .iter()
+            .copied()
+            .filter(|job| !head.contains(&&job.handle))
+            .collect();
+        out.extend(fair_order(&rest, served));
+    }
+    out
 }

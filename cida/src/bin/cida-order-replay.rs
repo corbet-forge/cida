@@ -5,6 +5,7 @@
 //! ```
 //!
 //! `FILE` is the JSONL described in [`cida::order::replay`]; `-` reads standard input.
+//! A line that carries `slots` and `running` also gets the preemption turn of that cycle.
 
 use cida::order::{replay, Policy};
 use std::io::Read;

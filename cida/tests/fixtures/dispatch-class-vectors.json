@@ -1,22 +1,22 @@
 {
- "rule": "A workflow_dispatch run is class 3; a dispatch of the release workflow (release.yml or release.yaml) is class 1; a dispatch in a repository of a priority organisation is class 2; a dispatch in an infra repository stays class 0. Everything else is unchanged.",
+ "rule": "A workflow_dispatch run is class 3; a dispatch of the release workflow (release.yml or release.yaml) is class 1; a dispatch in a repository of a priority organisation is class 2; a dispatch in an infrastructure repository stays class 0. Everything else is unchanged.",
  "policy": {
   "infra_repos": [
-   "corbet-infra/infra-corbet-ch",
-   "corbet-infra/workloads",
-   "corbet-infra/instances"
+   "infra-org/main-infra",
+   "infra-org/infra-a",
+   "infra-org/infra-b"
   ],
   "priority_orgs": [
-   "corbet-infra",
-   "corbet-forge",
-   "corbet-telemetry",
-   "corbet-nix"
+   "infra-org",
+   "forge-org",
+   "telemetry-org",
+   "nix-org"
   ]
  },
  "cases": [
   {
    "name": "dispatch outside the priority organisations (a first run, a census run): class 3",
-   "repo": "corbet-libre/clnk",
+   "repo": "other-org-b/app-b",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "ci.yml",
@@ -28,7 +28,7 @@
   },
   {
    "name": "dispatch on another branch outside the priority organisations: class 3",
-   "repo": "corbet-fsl/cfrm",
+   "repo": "other-org-a/app-a",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "ci.yml",
@@ -40,7 +40,7 @@
   },
   {
    "name": "dispatch in a priority organisation on main: class 2",
-   "repo": "corbet-forge/cidr",
+   "repo": "forge-org/tool-b",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "ci.yml",
@@ -52,7 +52,7 @@
   },
   {
    "name": "dispatch in a priority organisation on a probe branch (a landing can wait on it): class 2",
-   "repo": "corbet-forge/chqk",
+   "repo": "forge-org/tool-c",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "ci.yml",
@@ -64,7 +64,7 @@
   },
   {
    "name": "dispatch of the release workflow outside the priority organisations: class 1",
-   "repo": "corbet-libre/clnk",
+   "repo": "other-org-b/app-b",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "release.yml",
@@ -76,7 +76,7 @@
   },
   {
    "name": "dispatch of the release workflow in a priority organisation: class 1",
-   "repo": "corbet-forge/cidr",
+   "repo": "forge-org/tool-b",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "release.yml",
@@ -87,8 +87,8 @@
    "old_class": 1
   },
   {
-   "name": "dispatch in an infra repository: delivery, class 0 as today",
-   "repo": "corbet-infra/infra-corbet-ch",
+   "name": "dispatch in an infrastructure repository: delivery, class 0 as today",
+   "repo": "infra-org/main-infra",
    "run": {
     "event": "workflow_dispatch",
     "workflow_id": "ci.yml",
@@ -100,7 +100,7 @@
   },
   {
    "name": "push to main outside the priority organisations: unchanged, class 1",
-   "repo": "corbet-libre/clnk",
+   "repo": "other-org-b/app-b",
    "run": {
     "event": "push",
     "workflow_id": "ci.yml",
@@ -112,7 +112,7 @@
   },
   {
    "name": "push to a queue batch: unchanged, class 1",
-   "repo": "corbet-forge/ccid",
+   "repo": "forge-org/tool-a",
    "run": {
     "event": "push",
     "workflow_id": "ci.yml",
@@ -124,7 +124,7 @@
   },
   {
    "name": "push to another branch: unchanged, class 2",
-   "repo": "corbet-libre/clnk",
+   "repo": "other-org-b/app-b",
    "run": {
     "event": "push",
     "workflow_id": "ci.yml",
@@ -136,7 +136,7 @@
   },
   {
    "name": "schedule: unchanged, class 2",
-   "repo": "corbet-libre/clnk",
+   "repo": "other-org-b/app-b",
    "run": {
     "event": "schedule",
     "workflow_id": "ci.yml",
@@ -148,7 +148,7 @@
   },
   {
    "name": "pull request: unchanged, class 3",
-   "repo": "corbet-libre/clnk",
+   "repo": "other-org-b/app-b",
    "run": {
     "event": "pull_request",
     "workflow_id": "ci.yml",
@@ -160,7 +160,7 @@
   },
   {
    "name": "the update bot's branch: unchanged, class 3",
-   "repo": "corbet-forge/ccid",
+   "repo": "forge-org/tool-a",
    "run": {
     "event": "push",
     "workflow_id": "ci.yml",

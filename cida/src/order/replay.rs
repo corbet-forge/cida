@@ -13,6 +13,13 @@
 //! * `time` (optional, a label printed as is): when the snapshot was taken.
 //! * `served` (optional): the time each scope was last served, keyed `<kind>:<name>`; any number,
 //!   only the comparison counts. A scope that is absent was never served.
+//! * `slots` and `running` (optional, together): the pool at that cycle, for the preemption
+//!   report. `slots` (integer) is the number of slots; `running` lists the runs that hold one,
+//!   each an object with `handle` (string), `class` (integer 0..3, the class it was started
+//!   with), `started` (number, any monotone number; larger is younger), and the optional booleans
+//!   `release` (a tag or a release workflow), `preempted` (it was preempted before) and
+//!   `cancelling` (it is being cancelled; its slot is owed). The free slots are `slots` minus the
+//!   runs listed. A line without them gets no preemption report.
 //! * `jobs`: the waiting jobs of that cycle, each an object with
 //!   * `handle` (string): any id the report prints; unique within the snapshot.
 //!   * `scope_kind`, `scope_name` (strings): the scope the job is served under (`organization`
@@ -33,8 +40,17 @@
 //! the new order ([`super::order`]), and every job whose position changed with its old and new
 //! class. At the end: the longest class-3 wait seen under the new classes and under the old
 //! ones, so the starvation risk is measured.
+//!
+//! For a line with a pool the report adds one dispatcher turn of preemption
+//! ([`super::preempt::preempt`]): the runs cancelled and put back at the head of class 3, and
+//! the jobs that start in this turn. The replay assumes a cancelled run frees its slot within the
+//! turn, so a job that is owed a slot starts in the turn that cancels for it (a dispatcher that
+//! sees the slot free only one turn later starts it one turn later; a run that is still being
+//! cancelled when the next turn begins is `cancelling`, and no second run is cancelled for the
+//! same job). The end of the report counts the runs preempted over all lines.
 
-use super::{classify, effective_class, fair_order, order, Job, Policy, Scope};
+use super::preempt::{preempt, Preemption, Running, Waiting};
+use super::{classify, effective_class, fair_order, order, order_requeued, Job, Policy, Scope};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
@@ -48,6 +64,24 @@ pub struct Snapshot {
     /// The class the old dispatcher gave each job, by position in `jobs`.
     pub class_old: Vec<u8>,
     pub served: HashMap<Scope, f64>,
+    /// The pool of that cycle, when the line has one.
+    pub pool: Option<Pool>,
+}
+
+/// The slots of a cycle and the runs that hold them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pool {
+    pub slots: usize,
+    pub running: Vec<Running>,
+}
+
+/// One dispatcher turn of preemption over a snapshot with a pool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    /// The cancellations and the requeue order.
+    pub preemption: Preemption,
+    /// The waiting jobs that start in this turn, in the order they take the slots.
+    pub started: Vec<String>,
 }
 
 /// A job whose position differs between the two orders.
@@ -71,6 +105,8 @@ pub struct Comparison {
     /// under the old rule (seconds; 0 when there is none).
     pub longest_class3_new: u64,
     pub longest_class3_old: u64,
+    /// The preemption turn, when the snapshot has a pool.
+    pub turn: Option<Turn>,
 }
 
 fn string(v: &Value, key: &str) -> Result<String, String> {
@@ -115,6 +151,49 @@ fn parse_job(v: &Value) -> Result<(Job, u8), String> {
     Ok((job, class_old as u8))
 }
 
+fn parse_running(v: &Value) -> Result<Running, String> {
+    let class = number(v, "class")?;
+    if class > 3 {
+        return Err(format!("run field `class` is {class}, not 0..3"));
+    }
+    let flag = |key: &str| match v.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("run field `{key}` is not a boolean")),
+    };
+    Ok(Running {
+        handle: string(v, "handle")?,
+        class: class as u8,
+        started: v
+            .get("started")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "run field `started` is missing or not a number".to_string())?,
+        release: flag("release")?,
+        preempted: flag("preempted")?,
+        cancelling: flag("cancelling")?,
+    })
+}
+
+fn parse_pool(value: &Value) -> Result<Option<Pool>, String> {
+    let (slots, running) = (value.get("slots"), value.get("running"));
+    if slots.is_none() && running.is_none() {
+        return Ok(None);
+    }
+    let slots = slots
+        .and_then(Value::as_u64)
+        .ok_or("`slots` is missing or not a non-negative integer (it comes with `running`)")?;
+    let running = running
+        .and_then(Value::as_array)
+        .ok_or("`running` is missing or not a list (it comes with `slots`)")?
+        .iter()
+        .map(parse_running)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(Pool {
+        slots: slots as usize,
+        running,
+    }))
+}
+
 /// Parse the JSONL input described in the module documentation.
 pub fn parse(input: &str) -> Result<Vec<Snapshot>, String> {
     let mut out = Vec::new();
@@ -151,11 +230,13 @@ pub fn parse(input: &str) -> Result<Vec<Snapshot>, String> {
                 served.insert(Scope::new(kind, name), time);
             }
         }
+        let pool = parse_pool(&value).map_err(&at)?;
         out.push(Snapshot {
             label,
             jobs,
             class_old,
             served,
+            pool,
         });
     }
     Ok(out)
@@ -203,12 +284,52 @@ pub fn compare(snapshot: &Snapshot, policy: &Policy) -> Comparison {
         }
     }
     changes.sort_by_key(|c| c.new_position);
+    let turn = snapshot
+        .pool
+        .as_ref()
+        .map(|pool| turn(snapshot, pool, policy));
     Comparison {
         old,
         new,
         changes,
         longest_class3_new,
         longest_class3_old,
+        turn,
+    }
+}
+
+/// One dispatcher turn: the preemption, then the waiting jobs take the free slots in the new
+/// order (the slots of the cancelled runs and of the runs already being cancelled included).
+fn turn(snapshot: &Snapshot, pool: &Pool, policy: &Policy) -> Turn {
+    let first = order(&snapshot.jobs, policy, &snapshot.served);
+    let class_of: HashMap<&str, u8> = snapshot
+        .jobs
+        .iter()
+        .map(|job| (job.handle.as_str(), effective_class(job, policy)))
+        .collect();
+    let waiting: Vec<Waiting> = first
+        .iter()
+        .map(|handle| Waiting {
+            handle: handle.clone(),
+            class: class_of[handle.as_str()],
+        })
+        .collect();
+    let free = pool.slots.saturating_sub(pool.running.len());
+    let preemption = preempt(&waiting, &pool.running, free);
+    let owed = pool.running.iter().filter(|run| run.cancelling).count();
+    let slots = free + owed + preemption.cancel.len();
+    let started = order_requeued(
+        &snapshot.jobs,
+        policy,
+        &snapshot.served,
+        &preemption.requeue,
+    )
+    .into_iter()
+    .take(slots)
+    .collect();
+    Turn {
+        preemption,
+        started,
     }
 }
 
@@ -218,6 +339,8 @@ pub fn run(input: &str, policy: &Policy) -> Result<String, String> {
     let mut text = String::new();
     let mut longest_new = (0, String::new());
     let mut longest_old = (0, String::new());
+    let mut preempted_total = 0;
+    let mut turns = 0;
     for (index, snapshot) in snapshots.iter().enumerate() {
         let cmp = compare(snapshot, policy);
         let _ = writeln!(
@@ -239,6 +362,21 @@ pub fn run(input: &str, policy: &Policy) -> Result<String, String> {
                 c.handle, c.old_position, c.new_position, c.old_class, c.new_class
             );
         }
+        if let Some(turn) = &cmp.turn {
+            turns += 1;
+            preempted_total += turn.preemption.cancel.len();
+            let _ = writeln!(
+                text,
+                "  preempted: {}",
+                list_or_none(&turn.preemption.cancel)
+            );
+            let _ = writeln!(
+                text,
+                "  put back at the head of class 3: {}",
+                list_or_none(&turn.preemption.requeue)
+            );
+            let _ = writeln!(text, "  started this turn: {}", list_or_none(&turn.started));
+        }
         if cmp.longest_class3_new > longest_new.0 {
             longest_new = (cmp.longest_class3_new, snapshot.label.clone());
         }
@@ -258,7 +396,21 @@ pub fn run(input: &str, policy: &Policy) -> Result<String, String> {
         longest_old.0,
         or_none(&longest_old.1)
     );
+    if turns > 0 {
+        let _ = writeln!(
+            text,
+            "preempted runs: {preempted_total} (over {turns} snapshots with a pool)"
+        );
+    }
     Ok(text)
+}
+
+fn list_or_none(list: &[String]) -> String {
+    if list.is_empty() {
+        "none".to_string()
+    } else {
+        list.join(" ")
+    }
 }
 
 fn or_none(label: &str) -> &str {

@@ -1,0 +1,709 @@
+{
+ "rule": "When a job of class 0, 1 or 2 waits and no slot is free, the class-3 run that started most recently is cancelled and its job is put back at the head of class 3; one cancellation per waiting job (a run already being cancelled owes its slot to one); never a run of class 0, 1 or 2 and never a release; a run preempted before is chosen again only when every other run that may be preempted was preempted before too. Free slots, and the slots of runs already being cancelled, go to the waiting jobs in class order first.",
+ "cases": [
+  {
+   "name": "a class-1 job waits and no slot is free: the run that started most recently is cancelled",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "a free slot exists: nothing is cancelled",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    }
+   ],
+   "free_slots": 1,
+   "want_cancel": [],
+   "want_requeue": []
+  },
+  {
+   "name": "two class-1 jobs wait and one slot is free: one run is cancelled",
+   "waiting": [
+    {
+     "handle": "l1",
+     "class": 1
+    },
+    {
+     "handle": "l2",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 1,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "two class-1 jobs wait and no slot is free: two runs, the youngest first, put back oldest first",
+   "waiting": [
+    {
+     "handle": "l1",
+     "class": 1
+    },
+    {
+     "handle": "l2",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b",
+    "c"
+   ],
+   "want_requeue": [
+    "c",
+    "b"
+   ]
+  },
+  {
+   "name": "class 1 is served first: with one free slot a class-1 and a class-2 job cost one cancellation, for the class-2 job",
+   "waiting": [
+    {
+     "handle": "two",
+     "class": 2
+    },
+    {
+     "handle": "one",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    }
+   ],
+   "free_slots": 1,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "class 1 before class 2: with no free slot both cancel, one run each",
+   "waiting": [
+    {
+     "handle": "two",
+     "class": 2
+    },
+    {
+     "handle": "one",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b",
+    "c"
+   ],
+   "want_requeue": [
+    "c",
+    "b"
+   ]
+  },
+  {
+   "name": "a class-2 job waits and no slot is free: a class-3 run is cancelled",
+   "waiting": [
+    {
+     "handle": "two",
+     "class": 2
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "a class-0 job waits and no slot is free: a class-3 run is cancelled",
+   "waiting": [
+    {
+     "handle": "zero",
+     "class": 0
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "only class-3 jobs wait: nothing is cancelled",
+   "waiting": [
+    {
+     "handle": "x",
+     "class": 3
+    },
+    {
+     "handle": "y",
+     "class": 3
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [],
+   "want_requeue": []
+  },
+  {
+   "name": "a waiting job owed a slot by an earlier cancellation causes no second cancellation",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30,
+     "cancelling": true
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [],
+   "want_requeue": []
+  },
+  {
+   "name": "one cancellation is under way, two class-1 jobs wait: one more cancellation",
+   "waiting": [
+    {
+     "handle": "l1",
+     "class": 1
+    },
+    {
+     "handle": "l2",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 30,
+     "cancelling": true
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "c"
+   ],
+   "want_requeue": [
+    "c"
+   ]
+  },
+  {
+   "name": "never a class-0, class-1 or class-2 run",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "z",
+     "class": 0,
+     "started": 90
+    },
+    {
+     "handle": "o",
+     "class": 1,
+     "started": 80
+    },
+    {
+     "handle": "t",
+     "class": 2,
+     "started": 70
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [],
+   "want_requeue": []
+  },
+  {
+   "name": "a class-3 run is chosen although younger runs of better classes exist",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "z",
+     "class": 0,
+     "started": 90
+    },
+    {
+     "handle": "o",
+     "class": 1,
+     "started": 80
+    },
+    {
+     "handle": "t",
+     "class": 2,
+     "started": 70
+    },
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "a"
+   ],
+   "want_requeue": [
+    "a"
+   ]
+  },
+  {
+   "name": "never a release, whatever its class",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "rel",
+     "class": 3,
+     "started": 90,
+     "release": true
+    },
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "a"
+   ],
+   "want_requeue": [
+    "a"
+   ]
+  },
+  {
+   "name": "only releases run in class 3: nothing is cancelled",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "rel",
+     "class": 3,
+     "started": 90,
+     "release": true
+    },
+    {
+     "handle": "rel2",
+     "class": 3,
+     "started": 80,
+     "release": true
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [],
+   "want_requeue": []
+  },
+  {
+   "name": "a run preempted before is not chosen again while another class-3 run is running",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 90,
+     "preempted": true
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "c"
+   ],
+   "want_requeue": [
+    "c"
+   ]
+  },
+  {
+   "name": "every class-3 run was preempted before: the youngest of them",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10,
+     "preempted": true
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 90,
+     "preempted": true
+    },
+    {
+     "handle": "c",
+     "class": 3,
+     "started": 20,
+     "preempted": true
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "fresh runs are used up before a preempted run is chosen again",
+   "waiting": [
+    {
+     "handle": "l1",
+     "class": 1
+    },
+    {
+     "handle": "l2",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 90,
+     "preempted": true
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "a",
+    "b"
+   ],
+   "want_requeue": [
+    "b",
+    "a"
+   ]
+  },
+  {
+   "name": "a release does not count as another class-3 run for the preempted-before rule",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "rel",
+     "class": 3,
+     "started": 95,
+     "release": true
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 90,
+     "preempted": true
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "more waiting jobs than runs that may be preempted: the cancellations stop with the runs",
+   "waiting": [
+    {
+     "handle": "l1",
+     "class": 1
+    },
+    {
+     "handle": "l2",
+     "class": 1
+    },
+    {
+     "handle": "l3",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "z",
+     "class": 1,
+     "started": 50
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "a"
+   ],
+   "want_requeue": [
+    "a"
+   ]
+  },
+  {
+   "name": "a run that started at the same time as another: the larger handle is chosen",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    },
+    {
+     "handle": "b",
+     "class": 3,
+     "started": 10
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [
+    "b"
+   ],
+   "want_requeue": [
+    "b"
+   ]
+  },
+  {
+   "name": "no running run: nothing to cancel",
+   "waiting": [
+    {
+     "handle": "land",
+     "class": 1
+    }
+   ],
+   "running": [],
+   "free_slots": 0,
+   "want_cancel": [],
+   "want_requeue": []
+  },
+  {
+   "name": "nothing waits: nothing is cancelled",
+   "waiting": [],
+   "running": [
+    {
+     "handle": "a",
+     "class": 3,
+     "started": 10
+    }
+   ],
+   "free_slots": 0,
+   "want_cancel": [],
+   "want_requeue": []
+  }
+ ]
+}

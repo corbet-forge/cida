@@ -396,4 +396,17 @@ The job order of the runner dispatcher, as a library (`cida::order`): a pure fun
 
 Within a class the scopes take turns, each oldest job first; the scope served longest ago goes first. Pull requests stay at the bottom of class 3. With a promotion age, a class-3 job that waited longer than it ranks as class 2 (never higher); `promotion_age_from` derives that age from the longest class-1 wait of a recorded window of at least six hours.
 
+### The second decision: preemption
+
+`cida::order::preempt::preempt(waiting, running, free_slots)` says which runs to cancel so that a better job does not wait for a slot to fall free by itself. There is no concurrency cap for class 3: the pool stays full of class-3 runs when nothing better waits.
+
+- A waiting job of class 0, 1 or 2 with no slot free cancels the class-3 run that started most recently (the least work lost); the cancelled run's job goes back to the head of class 3 (`order_requeued`). Class 1 is served first: free slots go to the waiting jobs in class order, and only the jobs left without a slot cancel a run.
+- One cancellation per waiting job: a run that is being cancelled already (`cancelling`) owes its slot to a waiting job, which then causes no second cancellation.
+- Never a run of class 0, 1 or 2, and never a release (a tag or a release workflow), whatever its class.
+- A run that was preempted before is not chosen again while another run that may be preempted is running; if every such run was preempted once, the youngest of them is chosen.
+
+The result is the runs to cancel (the most recently started first) and the requeue order (the reverse: the run that started first goes first). The vectors are in `tests/fixtures/preemption-vectors.json`.
+
+A replay line that carries `slots` and `running` also gets one dispatcher turn of preemption: the runs cancelled, the jobs put back at the head of class 3, the jobs that start in the turn, and at the end the count of preempted runs. `tests/fixtures/order-preempt.jsonl` is the full-pool case of the first-run pass: a pool of six slots, all running first runs, then a landing push arrives (it starts in the turn that cancels the youngest run), then a probe dispatch of a priority organisation (class 2) the same way.
+
 `cida-order-replay [--infra-repo OWNER/NAME]... [--priority-org ORG]... [--promotion-age SECONDS] FILE` reads recorded queue snapshots (JSONL, one line per dispatcher cycle; the format is in the docs of `cida::order::replay`) and prints, per snapshot, the old order next to the new one, every job whose position changed with its old and new class, and the longest class-3 wait seen.
