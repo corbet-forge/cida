@@ -290,9 +290,11 @@ pub struct Request {
     /// reservation then limits it).
     pub want: u64,
     /// Slots of this kind of work a caller may always claim under pressure: when the
-    /// normal grant falls below `min(want, floor_slots - running_slots)` and every
-    /// refusal reason is pressure, memory, refaults or swapping, the grant is raised
-    /// to that minimum (`Decision::floored`). cida does not know classes, so the
+    /// normal grant falls below `min(want, floor_slots - running_slots)`, at least one
+    /// refusal reason is listed, and every listed reason is pressure, memory, refaults
+    /// or swapping, the grant is raised to that minimum (`Decision::floored`). An empty
+    /// reason list is not a refusal, so a partial grant with no reason is never raised.
+    /// cida does not know classes, so the
     /// caller decides the floor: a caller that must never be starved asks with a
     /// floor of a few slots, and every other caller passes 0. A refusal for any
     /// other reason (a caller limit, an unreadable signal, anything else) is never
@@ -471,11 +473,15 @@ pub fn decide_with_reserved(
     // The floor: under pressure, memory, refaults or swapping alone, a caller that
     // must never be starved still claims its floor. Any other reason (a caller
     // limit, an unreadable signal, anything else) is never floored. The reasons
-    // stay listed and every number stays printed.
+    // stay listed and every number stays printed. The floor applies only to a
+    // refusal: an empty reason list means nothing was refused, so a partial
+    // grant (for example one slot of budget, or the unmeasured cap of 1) is
+    // never raised by the floor.
     let floor_due = request
         .want
         .min(request.floor_slots.saturating_sub(request.running_slots));
     let floored = granted < floor_due
+        && !reasons.is_empty()
         && reasons
             .iter()
             .all(|r| matches!(r.as_str(), "pressure" | "memory" | "refaults" | "swapping"));
@@ -1917,6 +1923,45 @@ mod tests {
         assert_eq!(d.granted, 1);
         assert!(d.floored);
         assert!(d.allow);
+    }
+
+    #[test]
+    fn rv_floor_raises_a_partial_grant_without_any_reason() {
+        // memory for exactly one peak, no pressure: grant 1 < floor_due 2 and NO
+        // reason listed. The floor applies only to a refusal, so the grant stays 1.
+        let mut s = snapshot();
+        let st = settings();
+        let peak = measured();
+        let one = peak.kib();
+        s.mem_available = st.reserve_kib() + one + one / 2; // budget: 1.5 peaks => 1 slot
+        s.arc_size = None;
+        s.arc_c_min = None;
+        let mut r = request(4);
+        r.floor_slots = 2;
+        let d = decide(&s, &st, &r, peak);
+        assert_eq!(d.slots, 1);
+        assert!(d.reasons.is_empty());
+        assert_eq!(
+            d.granted, 1,
+            "a floor must not raise a grant that was not refused"
+        );
+        assert!(!d.floored);
+    }
+
+    #[test]
+    fn floor_does_not_raise_unmeasured_cap_without_refusal() {
+        // An unmeasured class is capped at 1 per call; with no refusal the floor
+        // must not lift that cap.
+        let mut s = snapshot();
+        s.caller_limit = None;
+        s.caller_current = None;
+        let mut r = request(4);
+        r.floor_slots = 2;
+        let d = decide(&s, &settings(), &r, PeakSource::Unmeasured(8192 * 1024));
+        assert_eq!(d.granted, 1);
+        assert!(!d.floored);
+        assert!(d.allow);
+        assert!(d.reasons.is_empty());
     }
 
     #[test]
