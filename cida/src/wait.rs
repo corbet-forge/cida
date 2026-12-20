@@ -48,6 +48,7 @@ fn usage_text(timeout: &str, ctx: &str) -> String {
   lock-free <name>         the lock directory FLEET_LOCK_ROOT/<name> is gone
   gate <sha> [context]     forge status is success (context: the argument, else the setting FLEET_GATE_CONTEXT{ctx})
   status                   one-shot summary
+  --version                print `fleet-wait <version>`
 "
     )
 }

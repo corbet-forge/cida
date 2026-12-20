@@ -233,3 +233,20 @@ fn both_binaries_answer_their_version() {
         );
     }
 }
+
+#[test]
+fn both_usage_texts_list_the_version_flag() {
+    for (exe, name) in [
+        (env!("CARGO_BIN_EXE_cida"), "cida"),
+        (env!("CARGO_BIN_EXE_fleet-wait"), "fleet-wait"),
+    ] {
+        // No command: the usage goes to stderr with exit 2.
+        let out = Command::new(exe).env_clear().output().unwrap();
+        let usage = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {usage}");
+        assert!(
+            usage.contains("--version"),
+            "{name} lists --version: {usage}"
+        );
+    }
+}
