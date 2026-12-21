@@ -920,9 +920,14 @@ pub struct Decision {
 /// Space is `mem_available + arc_credit - reserved` (no reserve is subtracted);
 /// swap is quiet unless swap-ins are at or above `swapin_gate_per_s` together
 /// with a confirming half (anonymous refaults above zero, or PSI `full` avg10 at
-/// or above `pressure_full_gate`). PSI `some`, file refaults, swap-outs and swap
-/// fullness are printed as measurements, never gates; swap fullness is not read
-/// at all, and the kernel's out-of-memory handling stays the final anchor.
+/// or above `pressure_full_gate`). An unmeasured swap-in rate (a zero probe
+/// window, a counter reset, an absent counter) is not quiet swap: while PSI
+/// `full` avg10 is at or above `pressure_full_gate` it refuses as `swapin`
+/// too, so a blocking `--wait` caller re-measures instead of being waved
+/// through on no reading; below the gate it allows on space. PSI `some`, file
+/// refaults, swap-outs and swap fullness are printed as measurements, never
+/// gates; swap fullness is not read at all, and the kernel's out-of-memory
+/// handling stays the final anchor.
 pub fn decide_with_reserved(
     snapshot: &Snapshot,
     settings: &Settings,
@@ -934,12 +939,24 @@ pub fn decide_with_reserved(
     let mut reasons: Vec<String> = Vec::new();
 
     // Active swap: swap-ins at/above the quiet bound together with anon
-    // refaults or full stalls. One noisy counter alone never refuses.
-    if let Some(rate) = snapshot.swapin_per_s {
-        let anon_confirms = matches!(snapshot.refault_anon_per_s, Some(r) if r > 0.0);
-        let full_confirms = snapshot.psi_full_avg10 >= settings.pressure_full_gate;
-        if rate >= settings.swapin_gate_per_s && (anon_confirms || full_confirms) {
-            reasons.push("swapin".to_string());
+    // refaults or full stalls. One noisy counter alone never refuses. An
+    // unmeasured swap-in rate is unknown, not quiet: admit on space only when
+    // PSI `full` avg10 is below its gate (no full stalls on the evidence
+    // available); at/above the gate, refuse as `swapin` (transient, so a
+    // `--wait` caller re-measures over its retry window). An unmeasured anon
+    // rate confirms nothing in the measured arm — PSI `full` alone confirms.
+    let full_confirms = snapshot.psi_full_avg10 >= settings.pressure_full_gate;
+    match snapshot.swapin_per_s {
+        Some(rate) => {
+            let anon_confirms = matches!(snapshot.refault_anon_per_s, Some(r) if r > 0.0);
+            if rate >= settings.swapin_gate_per_s && (anon_confirms || full_confirms) {
+                reasons.push("swapin".to_string());
+            }
+        }
+        None => {
+            if full_confirms {
+                reasons.push("swapin".to_string());
+            }
         }
     }
 
@@ -1241,13 +1258,17 @@ pub fn format_text(
         Some(rate) => format!("swapping {}/s", format_rate(rate)),
         None => "swapping: not available".to_string(),
     };
+    // PSI `full` is shown too, so a refusal as `swapin` on an unmeasured
+    // swap-in rate is explainable from the line alone (JSON already carries
+    // `pressure_full_avg10`); `full` is a measurement, never a gate on `some`.
     format!(
-        "{head} (class {}, peak {}): {}; pressure avg10 {:.2} % avg60 {:.2} %; {}; {}; {}",
+        "{head} (class {}, peak {}): {}; pressure avg10 {:.2} % avg60 {:.2} % full {:.2} %; {}; {}; {}",
         request.class,
         d.peak_source.describe(),
         budget_text(snapshot, settings, d),
         snapshot.psi_some_avg10,
         snapshot.psi_some_avg60,
+        snapshot.psi_full_avg10,
         refaults,
         swapping,
         caller_text(snapshot, d)
@@ -3268,7 +3289,7 @@ mod tests {
         // every number is still printed as a measurement
         let text = format_text(&s, &settings(), &request(1), &d);
         assert!(
-            text.contains("pressure avg10 25.00 % avg60 10.00 %"),
+            text.contains("pressure avg10 25.00 % avg60 10.00 % full 5.00 %"),
             "{text}"
         );
         assert!(text.contains("refaults 9000/s"), "{text}");
@@ -3304,13 +3325,65 @@ mod tests {
         s.psi_some_avg60 = 99.0;
         let d = decide(&s, &settings(), &request(1), measured());
         assert!(d.allow, "{d:?}");
-        // swap-in rate absent: no swapin reason however loud the rest is
+        // swap-in rate unmeasured and PSI `full` stalling at/above its gate:
+        // swap quietness is unknown on a stalling machine, so refuse `swapin`.
+        // An unmeasured anon counter neither confirms nor vetoes this arm.
         let mut s = snapshot();
+        assert_eq!(s.swapin_per_s, None);
         s.refault_anon_per_s = Some(999.0);
         s.psi_full_avg10 = 99.0;
         let d = decide(&s, &settings(), &request(1), measured());
+        assert!(!d.allow, "{d:?}");
+        assert_eq!(d.granted, 0);
+        assert_eq!(d.reasons, vec!["swapin"]);
+        // swap-in unmeasured but PSI `full` below its gate: allow on space.
+        let mut s = snapshot();
+        s.psi_full_avg10 = 0.99;
+        let d = decide(&s, &settings(), &request(1), measured());
         assert!(d.allow, "{d:?}");
         assert!(d.reasons.is_empty());
+    }
+
+    #[test]
+    fn unmeasured_swapin_stalling_full_refuses_and_is_never_floored() {
+        // Ample space, swap-in unmeasured (zero window / counter reset / absent)
+        // and PSI `full` avg10 at the gate: refuse exactly `swapin`, and the
+        // floor never overrides it.
+        let mut s = snapshot();
+        assert_eq!(s.swapin_per_s, None);
+        s.psi_full_avg10 = 5.0;
+        let mut r = request(4);
+        r.floor_slots = 2;
+        let d = decide(&s, &settings(), &r, measured());
+        assert!(!d.allow, "{d:?}");
+        assert_eq!(d.granted, 0);
+        assert!(!d.floored);
+        assert_eq!(d.reasons, vec!["swapin"]);
+        // Exactly at the gate refuses; just below allows on space.
+        s.psi_full_avg10 = 1.0;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.reasons, vec!["swapin"]);
+        assert!(!d.floored);
+        s.psi_full_avg10 = 0.999;
+        let d = decide(&s, &settings(), &r, measured());
+        assert!(d.allow, "{d:?}");
+        assert!(d.reasons.is_empty());
+        // The refusal is explainable from the JSON document alone: the rate is
+        // honestly unmeasured and the stalling full pressure is carried.
+        let mut s = snapshot();
+        s.psi_full_avg10 = 5.0;
+        let d = decide(&s, &settings(), &request(1), measured());
+        let doc = format_json(&s, &settings(), &request(1), &d);
+        assert_eq!(doc["verdict"], serde_json::json!("refuse"));
+        assert_eq!(doc["swapin"], serde_json::json!("not available"));
+        assert_eq!(doc["swapin_per_s"], serde_json::Value::Null);
+        assert_eq!(doc["pressure_full_avg10"], serde_json::json!(5.0));
+        assert_eq!(
+            doc["settings"]["pressure_full_gate"],
+            serde_json::json!(1.0)
+        );
+        // `swapin` stays transient for `--wait`: a blocking caller re-measures.
+        assert!(is_transient_reason("swapin"));
     }
 
     #[test]
@@ -3626,7 +3699,7 @@ mod tests {
         let text = format_text(&snapshot(), &settings(), &request(3), &d);
         assert_eq!(
             text,
-            "allow 3 of 3 (class builder, peak 3.0 GiB measured over 4 runs): budget 55.5 GiB = available 54.0 GiB + 50 % of 3.0 GiB arc above its floor; pressure avg10 0.00 % avg60 0.08 %; refaults 12/s; swapping: not available; caller cgroup 1.2 GiB used, no limit"
+            "allow 3 of 3 (class builder, peak 3.0 GiB measured over 4 runs): budget 55.5 GiB = available 54.0 GiB + 50 % of 3.0 GiB arc above its floor; pressure avg10 0.00 % avg60 0.08 % full 0.00 %; refaults 12/s; swapping: not available; caller cgroup 1.2 GiB used, no limit"
         );
         assert!(!text.contains("reserve"), "{text}");
         // refusal carries the same numbers
@@ -3637,9 +3710,17 @@ mod tests {
         let text = format_text(&s, &settings(), &request(3), &d);
         assert!(text.starts_with("refuse (swapin) (class builder, peak 3.0 GiB measured over 4 runs): budget 55.5 GiB"), "{text}");
         assert!(
-            text.contains("pressure avg10 0.00 % avg60 0.08 %"),
+            text.contains("pressure avg10 0.00 % avg60 0.08 % full 0.00 %"),
             "{text}"
         );
+        // An unmeasured swap-in refusal on a stalling machine is readable from
+        // the text line alone: full stalls shown, swap-in rate not available.
+        let mut s = snapshot();
+        s.psi_full_avg10 = 5.0;
+        let d = decide(&s, &settings(), &request(1), measured());
+        let text = format_text(&s, &settings(), &request(1), &d);
+        assert!(text.starts_with("refuse (swapin)"), "{text}");
+        assert!(text.contains("full 5.00 %"), "{text}");
     }
 
     #[test]
@@ -4923,6 +5004,112 @@ mod tests {
         .expect("wait");
         assert!(!out.decision.allow, "{out:?}");
         assert!(!waiter.wait_calls.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_loop_unmeasured_stalling_retries_then_admits_when_measured_quiet() {
+        // First reading: swap-in unmeasured (None) while PSI `full` stalls
+        // at/above its gate — a transient `swapin` refusal, never an allow on
+        // no reading. The loop retries; the second reading is measured-quiet
+        // (swap-in below the gate) and admits.
+        let (dir, state, proc) = wait_fixture("unmeasuredstall");
+        let cg = dir.join("cgroup");
+        let st = Settings {
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        struct SequenceProbe {
+            snaps: Vec<Snapshot>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl Probe for SequenceProbe {
+            fn snapshot(&self, _w: Duration) -> Result<Snapshot, String> {
+                let i = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let idx = i.min(self.snaps.len() - 1);
+                Ok(self.snaps[idx].clone())
+            }
+        }
+        let mut first = snapshot();
+        first.psi_full_avg10 = 5.0;
+        assert_eq!(first.swapin_per_s, None);
+        let mut second = snapshot();
+        second.swapin_per_s = Some(0.0);
+        second.refault_anon_per_s = Some(0.0);
+        second.psi_full_avg10 = 0.0;
+        let probe = SequenceProbe {
+            snaps: vec![first, second],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let req = request(1);
+        let mut waiter = events::FakeWaiter::new();
+        waiter.push(vec![events::Event {
+            path: state.join("reservations.json"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: true,
+            delete: false,
+            close_write: true,
+            pressure: false,
+        }]);
+        let now_fn = || reservations::now_epoch();
+        let out = wait_until_admitted(
+            &st,
+            &req,
+            &probe,
+            &mut waiter,
+            &state,
+            &proc,
+            &cg,
+            Some(30),
+            &now_fn,
+        )
+        .expect("wait");
+        assert!(out.decision.allow, "{out:?}");
+        assert_eq!(
+            waiter.wait_calls.len(),
+            1,
+            "one transient wait between the unmeasured refusal and the allow"
+        );
+        assert_eq!(out.snapshot.swapin_per_s, Some(0.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_loop_unmeasured_quiet_full_admits_on_first_pass() {
+        // Swap-in unmeasured but PSI `full` below its gate: admitted on the
+        // first pass, no spurious wait.
+        let (dir, state, proc) = wait_fixture("unmeasuredquiet");
+        let cg = dir.join("cgroup");
+        let st = Settings {
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        let mut snap = snapshot();
+        snap.psi_full_avg10 = 0.5;
+        assert_eq!(snap.swapin_per_s, None);
+        let probe = crate::admit::probe::FixedProbe { snapshot: snap };
+        let req = request(1);
+        let mut waiter = events::FakeWaiter::new();
+        let now_fn = || reservations::now_epoch();
+        let out = wait_until_admitted(
+            &st,
+            &req,
+            &probe,
+            &mut waiter,
+            &state,
+            &proc,
+            &cg,
+            Some(30),
+            &now_fn,
+        )
+        .expect("wait");
+        assert!(out.decision.allow, "{out:?}");
+        assert!(
+            waiter.wait_calls.is_empty(),
+            "quiet full admits at once, no wait"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

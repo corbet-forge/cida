@@ -99,11 +99,10 @@ fn cli_binary_against_fake_roots_allow_and_refuse() {
     assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
     assert_eq!(doc["reasons"], serde_json::json!([]));
 
-    // Active swap: anon refaults present but the swap-in rate is None at a zero
-    // window, so swap-in alone cannot refuse; a nonzero window with advancing
-    // counters is exercised by the proof script. Here psi `full` at its gate
-    // plus a swap-in rate cannot occur at window 0, so this tree still allows
-    // (one noisy counter alone never refuses).
+    // Unmeasured swap-in at a zero window with PSI `full` stalling at/above
+    // its gate: swap quietness is unknown, so admission refuses as `swapin`
+    // (exit 1) instead of waving the worker through on no reading. The
+    // refusal must be explainable from the document alone.
     std::fs::write(
         proc.join("pressure/memory"),
         "some avg10=9.00 avg60=9.00 avg300=0.00 total=1\nfull avg10=9.00 avg60=9.00 avg300=0.00 total=0\n",
@@ -112,12 +111,16 @@ fn cli_binary_against_fake_roots_allow_and_refuse() {
     let out = run(&[]);
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(1),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+    assert_eq!(doc["verdict"], serde_json::json!("refuse"), "{doc}");
+    assert_eq!(doc["reasons"], serde_json::json!(["swapin"]), "{doc}");
+    assert_eq!(doc["swapin"], serde_json::json!("not available"), "{doc}");
+    assert_eq!(doc["swapin_per_s"], serde_json::Value::Null, "{doc}");
+    assert_eq!(doc["pressure_full_avg10"], serde_json::json!(9.0), "{doc}");
 
     // And unreadable MemAvailable fails closed with exit 1.
     std::fs::remove_file(proc.join("meminfo")).expect("rm");

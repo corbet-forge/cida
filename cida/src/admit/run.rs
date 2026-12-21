@@ -888,6 +888,30 @@ mod tests {
     }
 
     #[test]
+    fn run_unmeasured_swapin_stalling_full_refuses_exit_3() {
+        // Unmeasured swap-in (None) with PSI `full` stalling: `admit run`
+        // refuses before any scope is started — exit 3, no reservation left,
+        // nothing started. Setup note: the run probe snapshot below is the
+        // measured-quiet twin with the reading then removed, so the refusal
+        // can only come from the unmeasured arm.
+        let w = World::new("unmeasuredstall");
+        let mut s = snap();
+        s.psi_full_avg10 = 5.0;
+        assert_eq!(s.swapin_per_s, None);
+        let probe = crate::admit::probe::FixedProbe { snapshot: s };
+        let settings = Settings::default();
+        let req = w.request();
+        let opts = w.opts("/nonexistent-systemd-run-binary-xyz");
+        let mut id_out: Option<String> = None;
+        let code = run_scope(&settings, &req, &probe, &opts, &mut id_out);
+        assert_eq!(code, 3, "gate refusal is exit 3 for admit run");
+        assert!(id_out.is_none(), "nothing was reserved");
+        let boot = w.boot();
+        let res = reservations::peek_reservations(&w.state, &boot);
+        assert!(res.items.is_empty(), "no reservation left: {res:?}");
+    }
+
+    #[test]
     fn run_scope_takes_snapshot_before_the_lock() {
         let w = World::new("snaplock");
         let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
