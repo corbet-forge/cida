@@ -1,0 +1,1855 @@
+//! Durable work-item ledger (`cida ledger`) where no piece of work can be lost.
+//!
+//! Storage is a CRC32-framed append-only WAL (`ledger.log`) paired with an atomic
+//! compacted snapshot (`ledger.snap.json`) under an exclusive writer lock (`ledger.lock`).
+//! Reads (`show`, `list`, `why`, `snapshot`) are lock-free.
+
+pub mod cli;
+pub mod model;
+pub mod rules;
+pub mod store;
+
+use crate::admit::reservations::{current_boot_id, now_epoch};
+use model::{
+    AttemptDetails, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError, NewSliceSpec,
+    OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport, SliceDetails, SourceTier,
+    WhyReason, WhyReport, WorkItem,
+};
+use rules::{
+    build_single_successor, classify_outcome, lookup_rule, SuccessorAction, SUCCESSOR_TABLE,
+};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use store::{
+    acquire_write_lock, append_patch_locked, apply_patch, compact_locked, load_store, LedgerState,
+    StatePatch, DEFAULT_COMPACT_THRESHOLD,
+};
+
+/// Result returned by [`Ledger::record_outcome`] and [`Ledger::supersede_slice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeResult {
+    pub item: WorkItem,
+    pub rule_id: &'static str,
+    pub created: Vec<WorkItem>,
+    pub released: Vec<String>,
+    pub landed_slice: Option<String>,
+}
+
+/// Handle to a file-backed work-item ledger directory.
+#[derive(Debug, Clone)]
+pub struct Ledger {
+    dir: PathBuf,
+    proc_root: PathBuf,
+    compact_threshold: usize,
+}
+
+impl Ledger {
+    pub fn open(dir: impl Into<PathBuf>) -> Ledger {
+        Ledger {
+            dir: dir.into(),
+            proc_root: PathBuf::from("/proc"),
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        }
+    }
+
+    pub fn with_proc_root(dir: impl Into<PathBuf>, proc_root: impl Into<PathBuf>) -> Ledger {
+        Ledger {
+            dir: dir.into(),
+            proc_root: proc_root.into(),
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        }
+    }
+
+    pub fn with_compact_threshold(mut self, threshold: usize) -> Self {
+        self.compact_threshold = threshold.max(1);
+        self
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Lock-free read of the full ledger state.
+    pub fn snapshot(&self) -> Result<LedgerState, LedgerError> {
+        Ok(load_store(&self.dir)?.state)
+    }
+
+    /// Lock-free lookup of one work item by id.
+    pub fn get(&self, id: &str) -> Result<Option<WorkItem>, LedgerError> {
+        let state = self.snapshot()?;
+        Ok(state.items.get(id).cloned())
+    }
+
+    /// Lock-free filtered listing of work items (deterministic ID order).
+    pub fn list(
+        &self,
+        state_filter: Option<ItemState>,
+        kind_filter: Option<ItemKind>,
+        repo_filter: Option<&str>,
+        order_filter: Option<&str>,
+    ) -> Result<Vec<WorkItem>, LedgerError> {
+        let state = self.snapshot()?;
+        Ok(state
+            .items
+            .into_values()
+            .filter(|it| state_filter.is_none_or(|s| it.state == s))
+            .filter(|it| kind_filter.is_none_or(|k| it.kind == k))
+            .filter(|it| repo_filter.is_none_or(|r| it.repo == r))
+            .filter(|it| order_filter.is_none_or(|o| it.order_id.as_deref() == Some(o)))
+            .collect())
+    }
+
+    /// Explain why an item is not running (or who holds its lease if running). Lock-free.
+    pub fn why(&self, id: &str, now: i64) -> Result<WhyReport, LedgerError> {
+        let state = self.snapshot()?;
+        let item = state
+            .items
+            .get(id)
+            .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
+
+        let (reason, summary) = match item.state {
+            ItemState::Terminal => {
+                let label = item
+                    .outcome
+                    .as_ref()
+                    .map(Outcome::label)
+                    .unwrap_or("terminal")
+                    .to_string();
+                let summary = if item.successor_ids.is_empty() {
+                    format!("terminal ({label}); no successor")
+                } else {
+                    format!(
+                        "terminal ({label}); successors: {}",
+                        item.successor_ids.join(", ")
+                    )
+                };
+                (
+                    WhyReason::Terminal {
+                        outcome: label,
+                        successor_ids: item.successor_ids.clone(),
+                    },
+                    summary,
+                )
+            }
+            ItemState::Held => {
+                let hold = item.hold.clone().unwrap_or(HoldRecord {
+                    reason: "held (no reason recorded)".to_string(),
+                    owner: None,
+                    detail: None,
+                    since: item.updated_at,
+                });
+                let owner_part = hold
+                    .owner
+                    .as_deref()
+                    .map(|o| format!(" by {o}"))
+                    .unwrap_or_default();
+                let summary = format!("held{owner_part} since {}: {}", hold.since, hold.reason);
+                (WhyReason::Held { hold }, summary)
+            }
+            ItemState::Running => {
+                let lease = item.lease.clone().unwrap_or(Lease {
+                    holder: "unknown".to_string(),
+                    pid: 0,
+                    boot_id: String::new(),
+                    pid_starttime: None,
+                    acquired_at: item.updated_at,
+                    renewed_at: item.updated_at,
+                    expires_at: item.updated_at,
+                });
+                let expired = lease.expires_at <= now;
+                let boot = current_boot_id(&self.proc_root);
+                let alive = lease_process_alive(&self.proc_root, &boot, &lease);
+                let note = if expired {
+                    " [lease expired; pending reconcile]"
+                } else if !alive {
+                    " [process gone; pending reconcile]"
+                } else {
+                    ""
+                };
+                let summary = format!(
+                    "running: lease held by {} (pid {}, expires at {}){note}",
+                    lease.holder, lease.pid, lease.expires_at
+                );
+                (
+                    WhyReason::Running {
+                        lease,
+                        expired,
+                        process_alive: alive,
+                    },
+                    summary,
+                )
+            }
+            ItemState::Waiting => {
+                let unmet = unmet_prerequisites(&state, item);
+                if !unmet.is_empty() {
+                    let parts: Vec<String> = unmet
+                        .iter()
+                        .map(|p| format!("{} ({}, state={})", p.id, p.repo, p.state))
+                        .collect();
+                    let summary = format!("waiting on prerequisites: {}", parts.join(", "));
+                    (WhyReason::WaitingOnPrerequisites { unmet }, summary)
+                } else if let ItemDetails::Slice(s) = &item.details {
+                    if let Some(child_id) = &s.active_work_id {
+                        if let Some(child) = state.items.get(child_id) {
+                            let detail = match (&child.state, &child.lease, &child.hold) {
+                                (ItemState::Running, Some(l), _) => {
+                                    format!(
+                                        "lease held by {} (pid {}, expires at {})",
+                                        l.holder, l.pid, l.expires_at
+                                    )
+                                }
+                                (ItemState::Held, _, Some(h)) => {
+                                    format!("held: {}", h.reason)
+                                }
+                                _ => format!("state={}", child.state),
+                            };
+                            let summary = format!(
+                                "waiting on active {} {} ({})",
+                                child.kind, child.id, detail
+                            );
+                            (
+                                WhyReason::WaitingOnActiveWork {
+                                    child_id: child.id.clone(),
+                                    child_kind: child.kind,
+                                    child_state: child.state,
+                                    detail,
+                                },
+                                summary,
+                            )
+                        } else {
+                            (
+                                WhyReason::Ready {
+                                    order_blockers: None,
+                                },
+                                "waiting (active child missing; run reconcile)".to_string(),
+                            )
+                        }
+                    } else {
+                        (
+                            WhyReason::Ready {
+                                order_blockers: None,
+                            },
+                            "waiting (all prerequisites landed; run reconcile)".to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        WhyReason::Ready {
+                            order_blockers: None,
+                        },
+                        "waiting (no unmet prerequisites; run reconcile)".to_string(),
+                    )
+                }
+            }
+            ItemState::Ready => {
+                let order_blockers = if item.kind == ItemKind::Order {
+                    Some(compute_order_blockers(&state, item))
+                } else {
+                    None
+                };
+                let summary = match &order_blockers {
+                    Some(b) if !b.plan_empty || !b.unlanded_slices.is_empty() => format!(
+                        "ready (order open: plan_empty={}, unlanded slices: {})",
+                        b.plan_empty,
+                        if b.unlanded_slices.is_empty() {
+                            "none".to_string()
+                        } else {
+                            b.unlanded_slices.join(", ")
+                        }
+                    ),
+                    _ => "ready (eligible to start; no unmet prerequisites, no lease, no hold)"
+                        .to_string(),
+                };
+                (WhyReason::Ready { order_blockers }, summary)
+            }
+        };
+
+        Ok(WhyReport {
+            id: item.id.clone(),
+            kind: item.kind,
+            repo: item.repo.clone(),
+            state: item.state,
+            reason,
+            summary,
+        })
+    }
+
+    /// Create a new `Order` for one repository.
+    pub fn add_order(
+        &self,
+        repo: &str,
+        title: &str,
+        explicit_id: Option<&str>,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if repo.trim().is_empty() {
+            return Err(LedgerError::InvalidInput("repo must not be empty".into()));
+        }
+        if title.trim().is_empty() {
+            return Err(LedgerError::InvalidInput("title must not be empty".into()));
+        }
+        self.mutate(|state| {
+            let id = allocate_id(state, ItemKind::Order, explicit_id)?;
+            let item = WorkItem {
+                id: id.clone(),
+                kind: ItemKind::Order,
+                repo: repo.trim().to_string(),
+                state: ItemState::Ready,
+                parent_id: None,
+                order_id: Some(id),
+                slice_id: None,
+                prerequisites: Vec::new(),
+                lease: None,
+                hold: None,
+                outcome: None,
+                successor_ids: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                details: ItemDetails::Order(OrderDetails {
+                    title: title.trim().to_string(),
+                    plan_empty: false,
+                    commissioned_slices: Vec::new(),
+                    replan_of: None,
+                }),
+            };
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Create a new `Slice`, optionally belonging to an `Order` and waiting on prerequisites
+    /// (which may belong to other repositories).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_slice(
+        &self,
+        repo: &str,
+        title: &str,
+        order_id: Option<&str>,
+        brief: Option<&str>,
+        prerequisites: &[String],
+        base_commit: Option<&str>,
+        explicit_id: Option<&str>,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if repo.trim().is_empty() {
+            return Err(LedgerError::InvalidInput("repo must not be empty".into()));
+        }
+        if title.trim().is_empty() {
+            return Err(LedgerError::InvalidInput("title must not be empty".into()));
+        }
+        self.mutate(|state| {
+            let id = allocate_id(state, ItemKind::Slice, explicit_id)?;
+
+            // Deduplicate and validate prerequisites.
+            let mut dedup_prereqs = Vec::new();
+            let mut seen = HashSet::new();
+            for p in prerequisites {
+                let pt = p.trim();
+                if pt.is_empty() {
+                    continue;
+                }
+                if pt == id {
+                    return Err(LedgerError::CycleDetected(format!(
+                        "slice {id} cannot depend on itself"
+                    )));
+                }
+                if !state.items.contains_key(pt) {
+                    return Err(LedgerError::NotFound(format!("prerequisite {pt}")));
+                }
+                if seen.insert(pt.to_string()) {
+                    dedup_prereqs.push(pt.to_string());
+                }
+            }
+
+            // Validate owning order if provided.
+            let mut updated_order = None;
+            if let Some(oid) = order_id {
+                let ord = state
+                    .items
+                    .get(oid)
+                    .ok_or_else(|| LedgerError::NotFound(format!("order {oid}")))?
+                    .clone();
+                if ord.kind != ItemKind::Order {
+                    return Err(LedgerError::InvalidInput(format!(
+                        "{oid} is a {}, not an order",
+                        ord.kind
+                    )));
+                }
+                if ord.state == ItemState::Terminal {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot add slice to terminal order {oid}"
+                    )));
+                }
+                let mut ord_mut = ord;
+                if let ItemDetails::Order(od) = &mut ord_mut.details {
+                    if !od.commissioned_slices.contains(&id) {
+                        od.commissioned_slices.push(id.clone());
+                    }
+                }
+                ord_mut.updated_at = now;
+                updated_order = Some(ord_mut);
+            }
+
+            let all_met = dedup_prereqs.iter().all(|pid| item_is_landed(state, pid));
+            let initial_state = if all_met {
+                ItemState::Ready
+            } else {
+                ItemState::Waiting
+            };
+
+            let item = WorkItem {
+                id: id.clone(),
+                kind: ItemKind::Slice,
+                repo: repo.trim().to_string(),
+                state: initial_state,
+                parent_id: order_id.map(str::to_string),
+                order_id: order_id.map(str::to_string),
+                slice_id: Some(id),
+                prerequisites: dedup_prereqs,
+                lease: None,
+                hold: None,
+                outcome: None,
+                successor_ids: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                details: ItemDetails::Slice(SliceDetails {
+                    title: title.trim().to_string(),
+                    brief: brief.map(str::to_string),
+                    failure_streak: 0,
+                    current_tier: SourceTier::Standard,
+                    active_work_id: None,
+                    base_commit: base_commit.map(str::to_string),
+                    latest_commit: None,
+                    latest_ref: None,
+                    superseded_by: Vec::new(),
+                }),
+            };
+
+            let mut upserts = vec![item.clone()];
+            if let Some(ord) = updated_order {
+                upserts.push(ord);
+            }
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts,
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Record whether a validated planner run reported an empty plan for `order_id`.
+    pub fn set_order_plan_empty(
+        &self,
+        order_id: &str,
+        plan_empty: bool,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(order_id)
+                .ok_or_else(|| LedgerError::NotFound(order_id.to_string()))?
+                .clone();
+            if item.kind != ItemKind::Order {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{order_id} is a {}, not an order",
+                    item.kind
+                )));
+            }
+            if item.state == ItemState::Terminal {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "order {order_id} is already terminal"
+                )));
+            }
+            if let ItemDetails::Order(od) = &mut item.details {
+                od.plan_empty = plan_empty;
+            }
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Commission the initial `Attempt` for a `Ready` `Slice`, atomically marking the slice
+    /// as waiting on that attempt.
+    pub fn commission_attempt(&self, slice_id: &str, now: i64) -> Result<WorkItem, LedgerError> {
+        self.mutate(|state| {
+            let mut slice = state
+                .items
+                .get(slice_id)
+                .ok_or_else(|| LedgerError::NotFound(slice_id.to_string()))?
+                .clone();
+            if slice.kind != ItemKind::Slice {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{slice_id} is a {}, not a slice",
+                    slice.kind
+                )));
+            }
+            if slice.state != ItemState::Ready {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "slice {slice_id} is {}, not ready",
+                    slice.state
+                )));
+            }
+            let (tier, streak, base_commit) = match &slice.details {
+                ItemDetails::Slice(sd) => {
+                    if let Some(active) = &sd.active_work_id {
+                        return Err(LedgerError::InvalidTransition(format!(
+                            "slice {slice_id} already has active work {active}"
+                        )));
+                    }
+                    (sd.current_tier, sd.failure_streak, sd.base_commit.clone())
+                }
+                _ => unreachable!(),
+            };
+
+            let att_id = allocate_id(state, ItemKind::Attempt, None)?;
+            let attempt = WorkItem {
+                id: att_id.clone(),
+                kind: ItemKind::Attempt,
+                repo: slice.repo.clone(),
+                state: ItemState::Ready,
+                parent_id: Some(slice.id.clone()),
+                order_id: slice.order_id.clone(),
+                slice_id: Some(slice.id.clone()),
+                prerequisites: Vec::new(),
+                lease: None,
+                hold: None,
+                outcome: None,
+                successor_ids: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                details: ItemDetails::Attempt(AttemptDetails {
+                    attempt_number: 1,
+                    failure_streak: streak,
+                    source_tier: tier,
+                    builder: None,
+                    builder_maker: None,
+                    base_commit,
+                    commit_id: None,
+                    commit_ref: None,
+                    attached_review: None,
+                    attached_log: None,
+                    seed_empty_repo: false,
+                    peak_kib: None,
+                }),
+            };
+
+            slice.state = ItemState::Waiting;
+            slice.updated_at = now;
+            if let ItemDetails::Slice(sd) = &mut slice.details {
+                sd.active_work_id = Some(att_id);
+            }
+
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![slice, attempt.clone()],
+                },
+                attempt,
+            ))
+        })
+    }
+
+    /// Acquire a renewable lease on a `Ready` work item, transitioning it to `Running`.
+    pub fn acquire_lease(
+        &self,
+        id: &str,
+        holder: &str,
+        pid: u32,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if holder.trim().is_empty() {
+            return Err(LedgerError::InvalidInput("holder must not be empty".into()));
+        }
+        if ttl_secs <= 0 {
+            return Err(LedgerError::InvalidInput(
+                "lease ttl_secs must be positive".into(),
+            ));
+        }
+        let boot_id = current_boot_id(&self.proc_root);
+        let pid_starttime = if pid > 0 {
+            read_pid_stat(&self.proc_root, pid).and_then(|s| s.starttime)
+        } else {
+            None
+        };
+
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+
+            if item.state == ItemState::Running {
+                if let Some(l) = &item.lease {
+                    return Err(LedgerError::AlreadyLeased {
+                        id: item.id,
+                        holder: l.holder.clone(),
+                        pid: l.pid,
+                        expires_at: l.expires_at,
+                    });
+                }
+            }
+            if item.state != ItemState::Ready {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot lease item {id} in state {}",
+                    item.state
+                )));
+            }
+
+            item.state = ItemState::Running;
+            item.lease = Some(Lease {
+                holder: holder.trim().to_string(),
+                pid,
+                boot_id: boot_id.clone(),
+                pid_starttime,
+                acquired_at: now,
+                renewed_at: now,
+                expires_at: now.saturating_add(ttl_secs),
+            });
+            item.updated_at = now;
+
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Renew an active lease held by `holder`.
+    pub fn renew_lease(
+        &self,
+        id: &str,
+        holder: &str,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if ttl_secs <= 0 {
+            return Err(LedgerError::InvalidInput(
+                "lease ttl_secs must be positive".into(),
+            ));
+        }
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state != ItemState::Running {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} is {}, not running",
+                    item.state
+                )));
+            }
+            let lease = item.lease.as_mut().ok_or_else(|| {
+                LedgerError::InvalidTransition(format!("running item {id} has no lease"))
+            })?;
+            if lease.holder != holder {
+                return Err(LedgerError::LeaseMismatch {
+                    id: item.id.clone(),
+                    expected: lease.holder.clone(),
+                    actual: holder.to_string(),
+                });
+            }
+            lease.renewed_at = now;
+            lease.expires_at = now.saturating_add(ttl_secs);
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Voluntarily release an active lease held by `holder`, returning the item to `Ready`
+    /// (or `Waiting` if prerequisites are unmet).
+    pub fn release_lease(&self, id: &str, holder: &str, now: i64) -> Result<WorkItem, LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state != ItemState::Running {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} is {}, not running",
+                    item.state
+                )));
+            }
+            let lease = item.lease.as_ref().ok_or_else(|| {
+                LedgerError::InvalidTransition(format!("running item {id} has no lease"))
+            })?;
+            if lease.holder != holder {
+                return Err(LedgerError::LeaseMismatch {
+                    id: item.id.clone(),
+                    expected: lease.holder.clone(),
+                    actual: holder.to_string(),
+                });
+            }
+            item.lease = None;
+            item.state = restored_non_held_state(state, &item);
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Put a non-terminal item into `Held` with a recorded reason.
+    pub fn hold(
+        &self,
+        id: &str,
+        reason: &str,
+        owner: Option<&str>,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if reason.trim().is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "hold reason must not be empty".into(),
+            ));
+        }
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state == ItemState::Terminal {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot hold terminal item {id}"
+                )));
+            }
+            item.state = ItemState::Held;
+            item.lease = None;
+            item.hold = Some(HoldRecord {
+                reason: reason.trim().to_string(),
+                owner: owner
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                detail: detail
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                since: now,
+            });
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Remove a hold and return the item to `Ready` or `Waiting`.
+    pub fn unhold(&self, id: &str, now: i64) -> Result<WorkItem, LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state != ItemState::Held {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} is {}, not held",
+                    item.state
+                )));
+            }
+            item.hold = None;
+            item.state = restored_non_held_state(state, &item);
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Supersede a `Slice` atomically with one or more named smaller slices.
+    ///
+    /// Every replacement slice is created in the same transaction, registered in the owning
+    /// order's `commissioned_slices`, and substituted into any waiting dependent's prerequisites.
+    pub fn supersede_slice(
+        &self,
+        slice_id: &str,
+        replacements: &[NewSliceSpec],
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
+        if replacements.is_empty() {
+            return Err(LedgerError::InvalidInput(
+                "supersede_slice requires at least one named replacement slice".into(),
+            ));
+        }
+        self.mutate(|state| {
+            let mut slice = state
+                .items
+                .get(slice_id)
+                .ok_or_else(|| LedgerError::NotFound(slice_id.to_string()))?
+                .clone();
+            if slice.kind != ItemKind::Slice {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{slice_id} is a {}, not a slice",
+                    slice.kind
+                )));
+            }
+            if slice.state == ItemState::Terminal {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "slice {slice_id} is already terminal"
+                )));
+            }
+
+            let mut upserts: BTreeMap<String, WorkItem> = BTreeMap::new();
+            let mut created = Vec::new();
+            let mut created_ids = Vec::new();
+            let mut simulated = state.clone();
+
+            for spec in replacements {
+                if spec.title.trim().is_empty() {
+                    return Err(LedgerError::InvalidInput(
+                        "replacement slice title must not be empty".into(),
+                    ));
+                }
+                let new_id = allocate_id(&mut simulated, ItemKind::Slice, spec.id.as_deref())?;
+                // Combine superseded slice's prerequisites with any spec prerequisites.
+                let mut prereqs = Vec::new();
+                let mut seen = HashSet::new();
+                for p in slice.prerequisites.iter().chain(spec.prerequisites.iter()) {
+                    if p == slice_id || p == &new_id {
+                        return Err(LedgerError::CycleDetected(format!(
+                            "replacement slice {new_id} cannot depend on {p}"
+                        )));
+                    }
+                    if !simulated.items.contains_key(p) {
+                        return Err(LedgerError::NotFound(format!("prerequisite {p}")));
+                    }
+                    if seen.insert(p.clone()) {
+                        prereqs.push(p.clone());
+                    }
+                }
+                let all_met = prereqs.iter().all(|p| item_is_landed(&simulated, p));
+                let child = WorkItem {
+                    id: new_id.clone(),
+                    kind: ItemKind::Slice,
+                    repo: slice.repo.clone(),
+                    state: if all_met {
+                        ItemState::Ready
+                    } else {
+                        ItemState::Waiting
+                    },
+                    parent_id: Some(slice.id.clone()),
+                    order_id: slice.order_id.clone(),
+                    slice_id: Some(new_id.clone()),
+                    prerequisites: prereqs,
+                    lease: None,
+                    hold: None,
+                    outcome: None,
+                    successor_ids: Vec::new(),
+                    created_at: now,
+                    updated_at: now,
+                    details: ItemDetails::Slice(SliceDetails {
+                        title: spec.title.trim().to_string(),
+                        brief: spec.brief.clone(),
+                        failure_streak: 0,
+                        current_tier: SourceTier::Standard,
+                        active_work_id: None,
+                        base_commit: match &slice.details {
+                            ItemDetails::Slice(sd) => sd.base_commit.clone(),
+                            _ => None,
+                        },
+                        latest_commit: None,
+                        latest_ref: None,
+                        superseded_by: Vec::new(),
+                    }),
+                };
+                simulated.items.insert(child.id.clone(), child.clone());
+                upserts.insert(child.id.clone(), child.clone());
+                created_ids.push(child.id.clone());
+                created.push(child);
+            }
+
+            // Register replacement slices in owning order.
+            if let Some(oid) = &slice.order_id {
+                if let Some(ord) = simulated.items.get(oid).cloned() {
+                    let mut ord_mut = ord;
+                    if let ItemDetails::Order(od) = &mut ord_mut.details {
+                        for cid in &created_ids {
+                            if !od.commissioned_slices.contains(cid) {
+                                od.commissioned_slices.push(cid.clone());
+                            }
+                        }
+                    }
+                    ord_mut.updated_at = now;
+                    simulated.items.insert(ord_mut.id.clone(), ord_mut.clone());
+                    upserts.insert(ord_mut.id.clone(), ord_mut);
+                }
+            }
+
+            // Rewrite any dependents waiting on `slice_id` to wait on `created_ids` instead.
+            let dependent_ids: Vec<String> = simulated
+                .items
+                .values()
+                .filter(|it| it.id != slice_id && it.prerequisites.iter().any(|p| p == slice_id))
+                .map(|it| it.id.clone())
+                .collect();
+            for dep_id in dependent_ids {
+                if let Some(mut dep) = simulated.items.get(&dep_id).cloned() {
+                    let mut new_prereqs = Vec::new();
+                    let mut seen = HashSet::new();
+                    for p in &dep.prerequisites {
+                        if p == slice_id {
+                            for cid in &created_ids {
+                                if seen.insert(cid.clone()) {
+                                    new_prereqs.push(cid.clone());
+                                }
+                            }
+                        } else if seen.insert(p.clone()) {
+                            new_prereqs.push(p.clone());
+                        }
+                    }
+                    dep.prerequisites = new_prereqs;
+                    dep.updated_at = now;
+                    simulated.items.insert(dep.id.clone(), dep.clone());
+                    upserts.insert(dep.id.clone(), dep);
+                }
+            }
+
+            // Mark the superseded slice terminal.
+            slice.state = ItemState::Terminal;
+            slice.lease = None;
+            slice.hold = None;
+            slice.outcome = Some(Outcome::Superseded {
+                by: created_ids.clone(),
+            });
+            slice.successor_ids = created_ids.clone();
+            slice.updated_at = now;
+            if let ItemDetails::Slice(sd) = &mut slice.details {
+                sd.active_work_id = None;
+                sd.superseded_by = created_ids;
+            }
+            upserts.insert(slice.id.clone(), slice.clone());
+
+            state.next_id = simulated.next_id;
+            Ok((
+                StatePatch {
+                    next_id: simulated.next_id,
+                    upserts: upserts.into_values().collect(),
+                },
+                OutcomeResult {
+                    item: slice,
+                    rule_id: "slice-superseded",
+                    created,
+                    released: Vec::new(),
+                    landed_slice: None,
+                },
+            ))
+        })
+    }
+
+    /// Record a terminal [`Outcome`] on `id`, atomically creating its successor(s) per
+    /// [`SUCCESSOR_TABLE`] and releasing any waiting dependents on landing.
+    pub fn record_outcome(
+        &self,
+        id: &str,
+        outcome: Outcome,
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
+        self.mutate(|state| apply_outcome_atomic(state, id, outcome, now))
+    }
+
+    /// Test-only helper (used by crash-recovery integration tests) that persists ONLY a
+    /// terminal outcome without its successor, simulating a process killed between recording
+    /// an outcome and creating its successor. Calling [`Ledger::reconcile`] after restart
+    /// must create exactly one successor.
+    #[doc(hidden)]
+    pub fn persist_outcome_only_for_crash_test(
+        &self,
+        id: &str,
+        outcome: Outcome,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state == ItemState::Terminal {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} is already terminal"
+                )));
+            }
+            let _trigger = classify_outcome(&item, &outcome)?;
+            apply_outcome_fields_to_item(&mut item, &outcome, now);
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Reconcile the ledger on startup or periodically:
+    /// 1. Expired leases return to `Ready` (or `Waiting`).
+    /// 2. Running items whose OS process is gone (or from another boot) return to `Ready`.
+    /// 3. Landings with `Outcome::Landed` ensure their owning `Slice` is `Landed`.
+    /// 4. Terminal items missing a required successor get exactly one successor created.
+    /// 5. Waiting items whose prerequisites are all `Landed` are released to `Ready`.
+    pub fn reconcile(&self, now: i64) -> Result<ReconcileReport, LedgerError> {
+        let boot = current_boot_id(&self.proc_root);
+        let proc_root = self.proc_root.clone();
+
+        let _lock = acquire_write_lock(&self.dir)?;
+        let loaded = load_store(&self.dir)?;
+        let mut state = loaded.state;
+        let mut upserts: BTreeMap<String, WorkItem> = BTreeMap::new();
+        let mut report = ReconcileReport::default();
+
+        // 1 & 2: Expired leases and dead processes.
+        let running_ids: Vec<String> = state
+            .items
+            .values()
+            .filter(|it| it.state == ItemState::Running)
+            .map(|it| it.id.clone())
+            .collect();
+        for rid in running_ids {
+            let Some(mut item) = state.items.get(&rid).cloned() else {
+                continue;
+            };
+            let (expired, dead) = match &item.lease {
+                None => (true, false),
+                Some(l) => {
+                    let exp = l.expires_at <= now;
+                    let alive = lease_process_alive(&proc_root, &boot, l);
+                    (exp, !alive)
+                }
+            };
+            if expired || dead {
+                item.lease = None;
+                item.state = restored_non_held_state(&state, &item);
+                item.updated_at = now;
+                if dead && !expired {
+                    report.reclaimed_dead_pid.push(item.id.clone());
+                } else {
+                    report.reclaimed_expired.push(item.id.clone());
+                }
+                state.items.insert(item.id.clone(), item.clone());
+                upserts.insert(item.id.clone(), item);
+            }
+        }
+
+        // 3: Ensure any landed `Landing` has marked its owning `Slice` landed.
+        let landed_landings: Vec<(String, String)> = state
+            .items
+            .values()
+            .filter(|it| it.kind == ItemKind::Landing)
+            .filter_map(|it| match (&it.slice_id, &it.outcome) {
+                (Some(sid), Some(Outcome::Landed { commit_id })) => {
+                    Some((sid.clone(), commit_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (sid, commit_id) in landed_landings {
+            if let Some(mut slice) = state.items.get(&sid).cloned() {
+                if slice.state != ItemState::Terminal {
+                    slice.state = ItemState::Terminal;
+                    slice.lease = None;
+                    slice.hold = None;
+                    slice.outcome = Some(Outcome::Landed {
+                        commit_id: commit_id.clone(),
+                    });
+                    slice.updated_at = now;
+                    if let ItemDetails::Slice(sd) = &mut slice.details {
+                        sd.active_work_id = None;
+                        sd.latest_commit = Some(commit_id);
+                    }
+                    report.landed_slices.push(slice.id.clone());
+                    state.items.insert(slice.id.clone(), slice.clone());
+                    upserts.insert(slice.id.clone(), slice);
+                }
+            }
+        }
+
+        // 4: Repair any terminal item whose outcome requires a successor but has none yet.
+        let terminal_ids: Vec<String> = state
+            .items
+            .values()
+            .filter(|it| it.state == ItemState::Terminal && it.successor_ids.is_empty())
+            .map(|it| it.id.clone())
+            .collect();
+        for tid in terminal_ids {
+            let Some(mut item) = state.items.get(&tid).cloned() else {
+                continue;
+            };
+            let Some(outcome) = item.outcome.clone() else {
+                continue;
+            };
+            let Ok(trigger) = classify_outcome(&item, &outcome) else {
+                continue;
+            };
+            let Some(rule) = lookup_rule(item.kind, trigger) else {
+                continue;
+            };
+            if !rule.action.creates_successor()
+                || rule.action == SuccessorAction::SupersededByNamedSlices
+            {
+                continue;
+            }
+            // Check if a successor pointing to this parent already exists (idempotency!).
+            let existing_children: Vec<String> = state
+                .items
+                .values()
+                .filter(|c| c.parent_id.as_deref() == Some(item.id.as_str()))
+                .map(|c| c.id.clone())
+                .collect();
+            if !existing_children.is_empty() {
+                item.successor_ids = existing_children;
+                item.updated_at = now;
+                state.items.insert(item.id.clone(), item.clone());
+                upserts.insert(item.id.clone(), item);
+                continue;
+            }
+            if let Some(succ_kind) = rule.action.successor_kind() {
+                let new_id = allocate_id(&mut state, succ_kind, None)?;
+                let next_att = next_attempt_number(&state, item.slice_id.as_deref());
+                if let Some(succ) =
+                    build_single_successor(rule, &item, &outcome, new_id, now, next_att)
+                {
+                    item.successor_ids.push(succ.id.clone());
+                    item.updated_at = now;
+                    report.created_missing_successors.push(succ.id.clone());
+                    update_slice_and_order_for_successor(
+                        &mut state,
+                        &mut upserts,
+                        rule.action,
+                        &item,
+                        &succ,
+                        now,
+                    );
+                    state.items.insert(succ.id.clone(), succ.clone());
+                    upserts.insert(succ.id.clone(), succ);
+                    state.items.insert(item.id.clone(), item.clone());
+                    upserts.insert(item.id.clone(), item);
+                }
+            }
+        }
+
+        // 5: Release any `Waiting` item whose prerequisites are all landed and has no active child.
+        let waiting_ids: Vec<String> = state
+            .items
+            .values()
+            .filter(|it| it.state == ItemState::Waiting)
+            .map(|it| it.id.clone())
+            .collect();
+        for wid in waiting_ids {
+            let Some(mut item) = state.items.get(&wid).cloned() else {
+                continue;
+            };
+            let has_active_child = match &item.details {
+                ItemDetails::Slice(sd) => sd.active_work_id.as_ref().is_some_and(|cid| {
+                    state
+                        .items
+                        .get(cid)
+                        .is_some_and(|c| c.state != ItemState::Terminal)
+                }),
+                _ => false,
+            };
+            if !has_active_child
+                && item
+                    .prerequisites
+                    .iter()
+                    .all(|pid| item_is_landed(&state, pid))
+            {
+                item.state = ItemState::Ready;
+                item.updated_at = now;
+                report.released_waiting.push(item.id.clone());
+                state.items.insert(item.id.clone(), item.clone());
+                upserts.insert(item.id.clone(), item);
+            }
+        }
+
+        if !upserts.is_empty() {
+            let patch = StatePatch {
+                next_id: state.next_id,
+                upserts: upserts.into_values().collect(),
+            };
+            let next_seq = state.seq + 1;
+            append_patch_locked(&self.dir, next_seq, &patch, loaded.repair_truncate_to)?;
+            state.seq = next_seq;
+            if loaded.log_entries_applied + 1 >= self.compact_threshold {
+                compact_locked(&self.dir, &state)?;
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Force snapshot compaction and WAL truncation under the writer lock.
+    pub fn compact(&self) -> Result<(), LedgerError> {
+        let _lock = acquire_write_lock(&self.dir)?;
+        let loaded = load_store(&self.dir)?;
+        compact_locked(&self.dir, &loaded.state)
+    }
+
+    /// Helper: execute one atomic read-modify-write under `ledger.lock`.
+    fn mutate<T, F>(&self, f: F) -> Result<T, LedgerError>
+    where
+        F: FnOnce(&mut LedgerState) -> Result<(StatePatch, T), LedgerError>,
+    {
+        let _lock = acquire_write_lock(&self.dir)?;
+        let loaded = load_store(&self.dir)?;
+        let mut state = loaded.state;
+        let (patch, result) = f(&mut state)?;
+        if !patch.upserts.is_empty() {
+            let next_seq = state.seq + 1;
+            append_patch_locked(&self.dir, next_seq, &patch, loaded.repair_truncate_to)?;
+            apply_patch(&mut state, &patch);
+            state.seq = next_seq;
+            if loaded.log_entries_applied + 1 >= self.compact_threshold {
+                compact_locked(&self.dir, &state)?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn apply_outcome_atomic(
+    state: &mut LedgerState,
+    id: &str,
+    outcome: Outcome,
+    now: i64,
+) -> Result<(StatePatch, OutcomeResult), LedgerError> {
+    let existing = state
+        .items
+        .get(id)
+        .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+        .clone();
+
+    let outcome = match outcome {
+        Outcome::Passed {
+            commit_id,
+            commit_ref,
+            builder,
+            builder_maker,
+            peak_kib,
+        } if commit_ref.trim().is_empty() => Outcome::Passed {
+            commit_id,
+            commit_ref: format!("refs/cida/attempts/{}", existing.id),
+            builder,
+            builder_maker,
+            peak_kib,
+        },
+        other => other,
+    };
+
+    let trigger = classify_outcome(&existing, &outcome)?;
+    let rule = lookup_rule(existing.kind, trigger).ok_or_else(|| {
+        LedgerError::InvalidTransition(format!(
+            "no successor rule for ({}, {:?})",
+            existing.kind, trigger
+        ))
+    })?;
+
+    // Idempotent replay of the exact same outcome after a crash returns existing successors.
+    if existing.state == ItemState::Terminal {
+        if existing.outcome.as_ref() == Some(&outcome)
+            && (!rule.action.creates_successor() || !existing.successor_ids.is_empty())
+        {
+            let created: Vec<WorkItem> = existing
+                .successor_ids
+                .iter()
+                .filter_map(|sid| state.items.get(sid).cloned())
+                .collect();
+            return Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: Vec::new(),
+                },
+                OutcomeResult {
+                    item: existing,
+                    rule_id: rule.id,
+                    created,
+                    released: Vec::new(),
+                    landed_slice: None,
+                },
+            ));
+        }
+        return Err(LedgerError::InvalidTransition(format!(
+            "item {id} is already terminal ({})",
+            existing
+                .outcome
+                .as_ref()
+                .map(Outcome::label)
+                .unwrap_or("unknown")
+        )));
+    }
+
+    // Order completion guard: plan must be empty AND every commissioned slice resolved.
+    if existing.kind == ItemKind::Order && matches!(outcome, Outcome::Done) {
+        let blockers = compute_order_blockers(state, &existing);
+        if !blockers.plan_empty || !blockers.unlanded_slices.is_empty() {
+            return Err(LedgerError::OrderNotComplete {
+                order_id: existing.id.clone(),
+                plan_empty: blockers.plan_empty,
+                unlanded_slices: blockers.unlanded_slices,
+            });
+        }
+    }
+
+    // For `Outcome::Superseded`, verify every named replacement slice already exists in the ledger
+    // (callers creating new replacement slices atomically should use `supersede_slice`).
+    if let Outcome::Superseded { by } = &outcome {
+        for sid in by {
+            let Some(rep) = state.items.get(sid) else {
+                return Err(LedgerError::NotFound(format!("replacement slice {sid}")));
+            };
+            if rep.kind != ItemKind::Slice {
+                return Err(LedgerError::InvalidInput(format!(
+                    "replacement {sid} is a {}, not a slice",
+                    rep.kind
+                )));
+            }
+            if sid == id {
+                return Err(LedgerError::CycleDetected(format!(
+                    "slice {id} cannot supersede itself"
+                )));
+            }
+        }
+    }
+
+    let mut simulated = state.clone();
+    let mut upserts: BTreeMap<String, WorkItem> = BTreeMap::new();
+    let mut item = existing;
+    apply_outcome_fields_to_item(&mut item, &outcome, now);
+    let outcome = item.outcome.clone().unwrap_or(outcome);
+
+    let mut created = Vec::new();
+    let mut released = Vec::new();
+    let mut landed_slice = None;
+
+    match rule.action {
+        SuccessorAction::TerminalNoSuccessor => {}
+        SuccessorAction::ReleaseDependents => {
+            simulated.items.insert(item.id.clone(), item.clone());
+            released = release_waiting_dependents(&mut simulated, &mut upserts, &item.id, now);
+        }
+        SuccessorAction::LandSliceAndReleaseDependents => {
+            let commit_id = match &outcome {
+                Outcome::Landed { commit_id } => commit_id.clone(),
+                _ => String::new(),
+            };
+            simulated.items.insert(item.id.clone(), item.clone());
+            if let Some(sid) = item.slice_id.clone() {
+                if let Some(mut slice) = simulated.items.get(&sid).cloned() {
+                    if slice.state != ItemState::Terminal {
+                        slice.state = ItemState::Terminal;
+                        slice.lease = None;
+                        slice.hold = None;
+                        slice.outcome = Some(Outcome::Landed {
+                            commit_id: commit_id.clone(),
+                        });
+                        slice.updated_at = now;
+                        if let ItemDetails::Slice(sd) = &mut slice.details {
+                            sd.active_work_id = None;
+                            sd.latest_commit = Some(commit_id);
+                        }
+                        simulated.items.insert(slice.id.clone(), slice.clone());
+                        upserts.insert(slice.id.clone(), slice);
+                    }
+                    landed_slice = Some(sid.clone());
+                    released = release_waiting_dependents(&mut simulated, &mut upserts, &sid, now);
+                }
+            }
+        }
+        SuccessorAction::SupersededByNamedSlices => {
+            if let Outcome::Superseded { by } = &outcome {
+                item.successor_ids = by.clone();
+                if let ItemDetails::Slice(sd) = &mut item.details {
+                    sd.active_work_id = None;
+                    sd.superseded_by = by.clone();
+                }
+                for sid in by {
+                    if let Some(rep) = simulated.items.get(sid).cloned() {
+                        created.push(rep);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(succ_kind) = rule.action.successor_kind() {
+                let new_id = allocate_id(&mut simulated, succ_kind, None)?;
+                let next_att = next_attempt_number(&simulated, item.slice_id.as_deref());
+                let succ = build_single_successor(rule, &item, &outcome, new_id, now, next_att)
+                    .ok_or_else(|| {
+                        LedgerError::InvalidTransition(format!(
+                            "rule '{}' failed to construct successor for {}",
+                            rule.id, item.id
+                        ))
+                    })?;
+                item.successor_ids.push(succ.id.clone());
+                update_slice_and_order_for_successor(
+                    &mut simulated,
+                    &mut upserts,
+                    rule.action,
+                    &item,
+                    &succ,
+                    now,
+                );
+                simulated.items.insert(succ.id.clone(), succ.clone());
+                upserts.insert(succ.id.clone(), succ.clone());
+                created.push(succ);
+            }
+        }
+    }
+
+    // Persist attempt commit metadata onto its owning slice as well.
+    if item.kind == ItemKind::Attempt {
+        if let Outcome::Passed {
+            commit_id,
+            commit_ref,
+            ..
+        } = &outcome
+        {
+            if let Some(sid) = &item.slice_id {
+                if let Some(mut slice) = simulated.items.get(sid).cloned() {
+                    if let ItemDetails::Slice(sd) = &mut slice.details {
+                        sd.latest_commit = Some(commit_id.clone());
+                        sd.latest_ref = Some(commit_ref.clone());
+                    }
+                    slice.updated_at = now;
+                    simulated.items.insert(slice.id.clone(), slice.clone());
+                    upserts.insert(slice.id.clone(), slice);
+                }
+            }
+        }
+    }
+
+    upserts.insert(item.id.clone(), item.clone());
+    state.next_id = simulated.next_id;
+
+    Ok((
+        StatePatch {
+            next_id: simulated.next_id,
+            upserts: upserts.into_values().collect(),
+        },
+        OutcomeResult {
+            item,
+            rule_id: rule.id,
+            created,
+            released,
+            landed_slice,
+        },
+    ))
+}
+
+fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64) {
+    item.state = ItemState::Terminal;
+    item.lease = None;
+    item.hold = None;
+    item.updated_at = now;
+
+    match (&mut item.details, outcome) {
+        (
+            ItemDetails::Attempt(ad),
+            Outcome::Passed {
+                commit_id,
+                commit_ref,
+                builder,
+                builder_maker,
+                peak_kib,
+            },
+        ) => {
+            ad.commit_id = Some(commit_id.clone());
+            ad.commit_ref = Some(if commit_ref.trim().is_empty() {
+                format!("refs/cida/attempts/{}", item.id)
+            } else {
+                commit_ref.clone()
+            });
+            if builder.is_some() {
+                ad.builder = builder.clone();
+            }
+            if builder_maker.is_some() {
+                ad.builder_maker = builder_maker.clone();
+            }
+            if peak_kib.is_some() {
+                ad.peak_kib = *peak_kib;
+            }
+        }
+        (
+            ItemDetails::Review(rd),
+            Outcome::Land {
+                reviewer,
+                reviewer_maker,
+                ..
+            },
+        )
+        | (
+            ItemDetails::Review(rd),
+            Outcome::Fix {
+                reviewer,
+                reviewer_maker,
+                ..
+            },
+        ) => {
+            rd.reviewer = Some(reviewer.clone());
+            rd.reviewer_maker = Some(reviewer_maker.clone());
+        }
+        _ => {}
+    }
+
+    // Normalize empty commit_ref in stored Outcome::Passed as well so it is always explicit.
+    let normalized = match outcome {
+        Outcome::Passed {
+            commit_id,
+            commit_ref,
+            builder,
+            builder_maker,
+            peak_kib,
+        } if commit_ref.trim().is_empty() => Outcome::Passed {
+            commit_id: commit_id.clone(),
+            commit_ref: format!("refs/cida/attempts/{}", item.id),
+            builder: builder.clone(),
+            builder_maker: builder_maker.clone(),
+            peak_kib: *peak_kib,
+        },
+        other => other.clone(),
+    };
+    item.outcome = Some(normalized);
+}
+
+fn update_slice_and_order_for_successor(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    action: SuccessorAction,
+    parent: &WorkItem,
+    succ: &WorkItem,
+    now: i64,
+) {
+    if let Some(sid) = &parent.slice_id {
+        if let Some(mut slice) = state.items.get(sid).cloned() {
+            if slice.state != ItemState::Terminal {
+                if let ItemDetails::Slice(sd) = &mut slice.details {
+                    sd.active_work_id = Some(succ.id.clone());
+                    if let ItemDetails::Attempt(ad) = &succ.details {
+                        sd.failure_streak = ad.failure_streak;
+                        sd.current_tier = ad.source_tier;
+                    }
+                }
+                slice.updated_at = now;
+                state.items.insert(slice.id.clone(), slice.clone());
+                upserts.insert(slice.id.clone(), slice);
+            }
+        }
+    }
+
+    if action == SuccessorAction::ReplanSliceSmaller {
+        if let Some(oid) = &parent.order_id {
+            if let Some(mut ord) = state.items.get(oid).cloned() {
+                if ord.state != ItemState::Terminal {
+                    if let ItemDetails::Order(od) = &mut ord.details {
+                        od.plan_empty = false;
+                    }
+                    ord.updated_at = now;
+                    state.items.insert(ord.id.clone(), ord.clone());
+                    upserts.insert(ord.id.clone(), ord);
+                }
+            }
+        }
+    }
+}
+
+fn release_waiting_dependents(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    landed_id: &str,
+    now: i64,
+) -> Vec<String> {
+    let candidates: Vec<String> = state
+        .items
+        .values()
+        .filter(|it| {
+            it.state == ItemState::Waiting && it.prerequisites.iter().any(|p| p == landed_id)
+        })
+        .map(|it| it.id.clone())
+        .collect();
+
+    let mut released = Vec::new();
+    for cid in candidates {
+        if let Some(mut dep) = state.items.get(&cid).cloned() {
+            let has_active_child = match &dep.details {
+                ItemDetails::Slice(sd) => sd.active_work_id.as_ref().is_some_and(|aid| {
+                    state
+                        .items
+                        .get(aid)
+                        .is_some_and(|c| c.state != ItemState::Terminal)
+                }),
+                _ => false,
+            };
+            if !has_active_child
+                && dep
+                    .prerequisites
+                    .iter()
+                    .all(|pid| item_is_landed(state, pid))
+            {
+                dep.state = ItemState::Ready;
+                dep.updated_at = now;
+                released.push(dep.id.clone());
+                state.items.insert(dep.id.clone(), dep.clone());
+                upserts.insert(dep.id.clone(), dep);
+            }
+        }
+    }
+    released
+}
+
+fn allocate_id(
+    state: &mut LedgerState,
+    kind: ItemKind,
+    explicit: Option<&str>,
+) -> Result<String, LedgerError> {
+    if let Some(raw) = explicit {
+        let id = raw.trim();
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(LedgerError::InvalidInput(format!(
+                "invalid item id '{raw}': use [A-Za-z0-9._-]"
+            )));
+        }
+        if state.items.contains_key(id) {
+            return Err(LedgerError::DuplicateId(id.to_string()));
+        }
+        return Ok(id.to_string());
+    }
+    loop {
+        let n = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        let candidate = format!("{}-{n:04}", kind.prefix());
+        if !state.items.contains_key(&candidate) {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn next_attempt_number(state: &LedgerState, slice_id: Option<&str>) -> u32 {
+    let Some(sid) = slice_id else {
+        return 1;
+    };
+    state
+        .items
+        .values()
+        .filter(|it| it.kind == ItemKind::Attempt && it.slice_id.as_deref() == Some(sid))
+        .filter_map(|it| match &it.details {
+            ItemDetails::Attempt(a) => Some(a.attempt_number),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+fn item_is_landed(state: &LedgerState, id: &str) -> bool {
+    state
+        .items
+        .get(id)
+        .and_then(|it| it.outcome.as_ref())
+        .is_some_and(Outcome::is_landed)
+}
+
+fn unmet_prerequisites(state: &LedgerState, item: &WorkItem) -> Vec<PrereqStatus> {
+    item.prerequisites
+        .iter()
+        .filter(|pid| !item_is_landed(state, pid))
+        .map(|pid| match state.items.get(pid) {
+            Some(p) => PrereqStatus {
+                id: p.id.clone(),
+                kind: p.kind,
+                repo: p.repo.clone(),
+                state: p.state,
+                outcome: p.outcome.as_ref().map(|o| o.label().to_string()),
+            },
+            None => PrereqStatus {
+                id: pid.clone(),
+                kind: ItemKind::Slice,
+                repo: "unknown".to_string(),
+                state: ItemState::Waiting,
+                outcome: Some("missing".to_string()),
+            },
+        })
+        .collect()
+}
+
+fn restored_non_held_state(state: &LedgerState, item: &WorkItem) -> ItemState {
+    let prereqs_met = item
+        .prerequisites
+        .iter()
+        .all(|pid| item_is_landed(state, pid));
+    if !prereqs_met {
+        return ItemState::Waiting;
+    }
+    if let ItemDetails::Slice(sd) = &item.details {
+        if sd.active_work_id.as_ref().is_some_and(|cid| {
+            state
+                .items
+                .get(cid)
+                .is_some_and(|c| c.state != ItemState::Terminal)
+        }) {
+            return ItemState::Waiting;
+        }
+    }
+    ItemState::Ready
+}
+
+/// Compute why an `Order` cannot yet become `Done`.
+///
+/// An order can finish only when its plan is empty AND every slice it ever commissioned
+/// (transitively across supersessions) is either `Landed` or explicitly `Abandoned`.
+pub fn compute_order_blockers(state: &LedgerState, order: &WorkItem) -> OrderBlockers {
+    let (plan_empty, commissioned) = match &order.details {
+        ItemDetails::Order(od) => (od.plan_empty, od.commissioned_slices.clone()),
+        _ => (false, Vec::new()),
+    };
+
+    let mut to_check: Vec<String> = commissioned;
+    // Also include any slice whose `order_id` points to this order.
+    for it in state.items.values() {
+        if it.kind == ItemKind::Slice
+            && it.order_id.as_deref() == Some(order.id.as_str())
+            && !to_check.contains(&it.id)
+        {
+            to_check.push(it.id.clone());
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut unlanded = BTreeSet::new();
+    while let Some(sid) = to_check.pop() {
+        if !visited.insert(sid.clone()) {
+            continue;
+        }
+        match state.items.get(&sid) {
+            None => {
+                unlanded.insert(sid);
+            }
+            Some(slice) => match &slice.outcome {
+                Some(Outcome::Landed { .. }) | Some(Outcome::Abandoned { .. }) => {}
+                Some(Outcome::Superseded { by }) if !by.is_empty() => {
+                    for rep in by {
+                        to_check.push(rep.clone());
+                    }
+                }
+                _ => {
+                    unlanded.insert(sid);
+                }
+            },
+        }
+    }
+
+    OrderBlockers {
+        plan_empty,
+        unlanded_slices: unlanded.into_iter().collect(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PidStat {
+    state: char,
+    starttime: Option<u64>,
+}
+
+fn read_pid_stat(proc_root: &Path, pid: u32) -> Option<PidStat> {
+    let raw = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let close = raw.rfind(')')?;
+    let after = raw.get(close + 1..)?.trim();
+    let mut parts = after.split_whitespace();
+    let state = parts.next()?.chars().next()?;
+    // Field 3 is `state` (index 0 after `)`), field 22 is `starttime` (index 19).
+    let starttime = parts.nth(18).and_then(|s| s.parse::<u64>().ok());
+    Some(PidStat { state, starttime })
+}
+
+fn lease_process_alive(proc_root: &Path, current_boot: &str, lease: &Lease) -> bool {
+    if !current_boot.is_empty() && !lease.boot_id.is_empty() && lease.boot_id != current_boot {
+        return false;
+    }
+    if lease.pid == 0 {
+        // Synthetic / non-PID lease relies purely on boot_id and expiry.
+        return true;
+    }
+    let Some(stat) = read_pid_stat(proc_root, lease.pid) else {
+        return false;
+    };
+    if stat.state == 'Z' || stat.state == 'X' {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (lease.pid_starttime, stat.starttime) {
+        if expected != actual {
+            return false;
+        }
+    }
+    true
+}
+
+/// Default ledger directory: `$CIDA_LEDGER_DIR`, else `$XDG_STATE_HOME/cida/ledger`,
+/// else `$HOME/.local/state/cida/ledger`.
+pub fn default_ledger_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("CIDA_LEDGER_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("cida/ledger");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".local/state/cida/ledger");
+        }
+    }
+    PathBuf::from(".cida-ledger")
+}
+
+/// Current epoch seconds (re-exported for callers and CLI).
+pub fn current_epoch() -> i64 {
+    now_epoch()
+}
+
+/// Expose [`SUCCESSOR_TABLE`] length & reference directly from `cida::ledger`.
+pub fn successor_rules() -> &'static [rules::SuccessorRule] {
+    SUCCESSOR_TABLE
+}

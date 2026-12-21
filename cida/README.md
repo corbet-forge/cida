@@ -594,3 +594,30 @@ The result is the runs to cancel (the most recently started first) and the reque
 A replay line that carries `slots` and `running` also gets one dispatcher turn of preemption: the runs cancelled, the jobs put back at the head of class 3, the jobs that start in the turn, and at the end the count of preempted runs. `tests/fixtures/order-preempt.jsonl` is the full-pool case of the first-run pass: a pool of six slots, all running first runs, then a landing push arrives (it starts in the turn that cancels the youngest run), then a probe dispatch of a priority organisation (class 2) the same way.
 
 `cida-order-replay [--infra-repo OWNER/NAME]... [--priority-org ORG]... [--promotion-age SECONDS] FILE` reads recorded queue snapshots (JSONL, one line per dispatcher cycle; the format is in the docs of `cida::order::replay`) and prints, per snapshot, the old order next to the new one, every job whose position changed with its old and new class, and the longest class-3 wait seen.
+
+## ledger
+
+A durable work-item ledger (`cida::ledger`, CLI `cida ledger`) where no piece of work can be lost.
+State is stored on disk as a CRC32-framed append-only write-ahead log (`ledger.log`) paired with an
+atomic compacted snapshot (`ledger.snap.json`) under an exclusive writer lock (`ledger.lock`);
+readers (`show`, `list`, `why`) are lock-free. Default directory: `--state-dir`, else
+`$CIDA_LEDGER_DIR`, else `$XDG_STATE_HOME/cida/ledger`, else `$HOME/.local/state/cida/ledger`.
+
+Six item kinds are tracked: `order`, `slice`, `attempt`, `review`, `check`, and `landing`. Every
+terminal outcome of every kind matches a row in the static successor table (`cida::ledger::rules::SUCCESSOR_TABLE`)
+and atomically creates its successor in the same WAL record; no outcome is without a successor
+except `landed` / `done` and `abandoned(reason, by)`. An `order` can become `done` only when its
+plan is empty and every slice it ever commissioned (transitively across supersessions) is landed
+or explicitly abandoned with a reason and actor. Running items hold renewable leases carrying
+holder, PID, boot id, and expiry; `cida ledger reconcile` returns expired or dead-process leases
+to `ready` and repairs any missing successor idempotently.
+
+```text
+cida ledger add-order --repo <org/repo> [--title <text>] [--id <id>] [--state-dir <dir>] [--json]
+cida ledger add-slice --repo <org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--state-dir <dir>] [--json]
+cida ledger show <item-id> [--state-dir <dir>] [--json]
+cida ledger list [--state <waiting|ready|running|held|terminal>] [--kind <kind>] [--repo <org/repo>] [--json]
+cida ledger why <item-id> [--state-dir <dir>] [--json]
+cida ledger reconcile [--state-dir <dir>] [--json]
+cida ledger rules [--json]
+```
