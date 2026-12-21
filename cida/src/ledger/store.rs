@@ -187,6 +187,11 @@ fn keep_damaged_line(dir: &Path) {
     }
 }
 
+/// The one command that shows line `number` of a file.
+fn show_line(number: usize, path: &Path) -> String {
+    format!("sed -n {number}p '{}'", path.display())
+}
+
 fn damaged_path(dir: &Path, offset: usize) -> PathBuf {
     dir.join(format!("ledger.damaged.{offset}"))
 }
@@ -324,9 +329,10 @@ fn read_store(dir: &Path, snapshot: Option<&File>) -> Result<LoadedStore, Ledger
             .and_then(decode_log_line)
             .map_err(|e| {
                 LedgerError::Corrupt(format!(
-                    "damaged WAL record at line {number} (byte {offset}) of {}: {e}; copy in {}; restore the line, or remove it and {} to accept the loss",
+                    "damaged WAL record at line {number} (byte {offset}) of {}: {e}; copy in {}; see it with: {}; restore the line, or remove it and {} to accept the loss",
                     log_p.display(),
                     damaged_path(dir, offset).display(),
+                    show_line(number, &log_p),
                     seq_path(dir).display()
                 ))
             })?;
@@ -334,9 +340,11 @@ fn read_store(dir: &Path, snapshot: Option<&File>) -> Result<LoadedStore, Ledger
         if entry.seq > state.seq {
             if entry.seq != state.seq + 1 {
                 return Err(LedgerError::Corrupt(format!(
-                    "WAL sequence gap at byte {offset}: expected {}, got {}",
+                    "WAL sequence gap at line {number} (byte {offset}) of {}: expected {}, got {}; see it with: {}",
+                    log_p.display(),
                     state.seq + 1,
-                    entry.seq
+                    entry.seq,
+                    show_line(number, &log_p)
                 )));
             }
             apply_patch(&mut state, &entry.patch);

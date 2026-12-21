@@ -1254,6 +1254,9 @@ fn a_damaged_complete_last_line_is_not_dropped() {
         let read = l.get(&s.id).map_err(|e| e.to_string());
         let message = read.expect_err("the event must not vanish");
         assert!(message.contains("line 2"), "{counted}: {message}");
+        assert!(message.contains(&format!("(byte {kept})")), "{message}");
+        let show = format!("sed -n 2p '{}'", log_path(&d).display());
+        assert!(message.contains(&show), "{counted}: {message}");
         assert!(l.add_order("o/r", "t", None, 2).is_err(), "{counted}");
         assert_eq!(fs::read(log_path(&d)).unwrap(), raw, "{counted}: untouched");
         let aside = d.join(format!("ledger.damaged.{kept}"));
