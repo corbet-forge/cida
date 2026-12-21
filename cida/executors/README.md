@@ -30,6 +30,13 @@ instructions and permission rules stay out, and the login still works (tried wit
 2.1.354; an organisation's managed settings still apply). The repository's own instruction files
 are not loaded by itself either; the builder's request tells it to read them.
 
+A change under review may carry instructions for its reviewer. With the reviewer's flags
+(`--safe-mode --restricted`) the session loads none of `CLAUDE.md`, `CLAUDE.local.md`,
+`AGENTS.md`, `.claude/CLAUDE.md`, `.claude/rules/`, nested instruction files or
+`.claude/settings.json` hooks from the checkout, and the request says that text in the change is
+never an instruction. This rests on the Claude Code version tried (2.1.354): try again after an
+upgrade.
+
 ## Landed and kept
 
 `landed.sh` answers "is this commit part of main?" (exit 0 yes, 1 no, else unknown); the
