@@ -354,6 +354,7 @@ impl Ledger {
                     title: title.trim().to_string(),
                     plan_empty: false,
                     commissioned_slices: Vec::new(),
+                    slice_bound: None,
                     replan_of: None,
                     require_other_maker: false,
                 }),
@@ -438,6 +439,14 @@ impl Ledger {
                 }
                 if let Some(target) = orders::replan_target(&ord) {
                     orders::never_wider(state, target, class.zone)?;
+                }
+                if let ItemDetails::Order(od) = &ord.details {
+                    let added = od.commissioned_slices.len();
+                    if od.slice_bound.is_some_and(|bound| added >= bound as usize) {
+                        return Err(LedgerError::InvalidTransition(format!(
+                            "order {oid} has its {added} slices: no more are added to it"
+                        )));
+                    }
                 }
                 let mut ord_mut = ord;
                 if let ItemDetails::Order(od) = &mut ord_mut.details {
@@ -582,6 +591,41 @@ impl Ledger {
                     upserts: vec![item.clone()],
                 },
                 item,
+            ))
+        })
+    }
+
+    /// Bound the slices of an order, so that a planner that adds one at every run comes to an end.
+    pub fn set_order_slice_bound(
+        &self,
+        order_id: &str,
+        bound: u32,
+        now: i64,
+    ) -> Result<(), LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(order_id)
+                .ok_or_else(|| LedgerError::NotFound(order_id.to_string()))?
+                .clone();
+            let ItemDetails::Order(od) = &mut item.details else {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{order_id} is a {}, not an order",
+                    item.kind
+                )));
+            };
+            let mut upserts = Vec::new();
+            if od.slice_bound != Some(bound) {
+                od.slice_bound = Some(bound);
+                item.updated_at = now;
+                upserts.push(item);
+            }
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts,
+                },
+                (),
             ))
         })
     }

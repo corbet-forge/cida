@@ -1030,6 +1030,13 @@ impl Dispatcher {
         let holder = format!("{}:{}", self.opts.holder_prefix, seq);
         let ttl = self.opts.config.defaults.lease_ttl_secs.max(1);
 
+        // The planner adds slices through the ledger, which refuses those beyond the bound.
+        if let (ItemKind::Order, Some(bound)) = (item.kind, exec.max_slices) {
+            self.ledger
+                .set_order_slice_bound(&item.id, bound, now)
+                .map_err(|e| format!("bound the order: {e}"))?;
+        }
+
         // Acquire the durable ledger lease using the dispatcher's own PID (which stays alive for
         // the full duration of the job and dies if the dispatcher crashes).
         self.ledger

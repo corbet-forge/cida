@@ -638,6 +638,8 @@ and starts every ready item that fits until none fits:
   both into the ledger item and `peaks.json`, raising the next allowance for that kind of job.
 - **Executors**: commands live outside `cida` in a small TOML file (`[defaults]` and
   `[executors.<kind>]` with `command`, `timeout_secs`, `allowance_mib`, `exit_codes`, `outcomes`).
+  `[executors.order]` also needs `max_slices`, the most slices its planner may add to one order.
+  `[executors.slice]` is refused: a slice is worked by its attempt, review, check and landing.
 - **Publication**: only `landing` is serialized per repository; attempts, reviews, and checks of
   the same repository run side by side.
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next

@@ -81,6 +81,9 @@ impl H {
             fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
             test_exe::make_executable(&f);
             t += &format!("[executors.{k}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
+            if *k == "order" {
+                t += "max_slices = 3\n";
+            }
         }
         let c = self.p("ex.toml");
         fs::write(&c, t).unwrap();
@@ -898,4 +901,41 @@ fn a_job_that_was_never_started_counts_nothing() {
     let c = h.cfg("", &[("attempt", PASS, 30)]);
     h.run(&c, 40);
     assert_eq!((h.n("runs-attempt"), h.rounds(&s.id)), (1, 0));
+}
+
+/// Each added slice is a change that starts the planner again: the bound ends that.
+#[test]
+fn a_planner_that_adds_a_slice_at_every_run_comes_to_an_end() {
+    let h = H::new("planner-bound");
+    let o = h.l().add_order("o/r", "t", None, 1).unwrap();
+    let add = format!(
+        r#"{} ledger add-slice --repo o/r --title s --order "$CIDA_ITEM_ID" --zone private --work-kind agentic-coding --state-dir "$CIDA_LEDGER_DIR" >/dev/null 2>&1 || echo refused >> $R/refused"#,
+        env!("CARGO_BIN_EXE_cida")
+    );
+    let c = h.cfg("", &[("order", &add, 30)]);
+    h.run(&c, 200);
+    assert_eq!((h.n("runs-order"), h.n("refused")), (4, 1));
+    let state = h.l().snapshot().unwrap();
+    let slices = state.items.values().filter(|i| i.kind == ItemKind::Slice);
+    assert_eq!(slices.count(), 3);
+    assert!(state.items[&o.id].state != ItemState::Terminal);
+}
+
+#[test]
+fn an_executor_that_cannot_be_bounded_is_refused() {
+    let h = H::new("config");
+    for (kind, extra, wanted) in [
+        ("slice", "", "executors.slice"),
+        ("order", "", "max_slices"),
+        ("attempt", "max_slices = 3\n", "max_slices"),
+    ] {
+        let c = h.p("refused.toml");
+        fs::write(
+            &c,
+            format!("[executors.{kind}]\ncommand = [\"true\"]\n{extra}"),
+        )
+        .unwrap();
+        let refused = ExecutorConfig::load(&c).unwrap_err().to_string();
+        assert!(refused.contains(wanted), "{kind}: {refused}");
+    }
 }
