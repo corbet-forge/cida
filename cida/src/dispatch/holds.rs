@@ -52,6 +52,35 @@ pub struct ActiveHoldsSnapshot {
     pub holds: Vec<HoldEntry>,
 }
 
+/// `heartbeat.json`: written about once a second for as long as the dispatcher's loop turns.
+/// A reader that finds it old knows the dispatcher is dead or stuck.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    /// Epoch seconds of the last turn.
+    pub heartbeat_at: i64,
+    pub pid: u32,
+}
+
+pub fn heartbeat_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("heartbeat.json")
+}
+
+/// Best effort: a heartbeat that cannot be written goes stale, which is what it is for.
+pub fn write_heartbeat(state_dir: &Path, now: i64) {
+    let beat = Heartbeat {
+        heartbeat_at: now,
+        pid: std::process::id(),
+    };
+    let tmp = state_dir.join(".heartbeat.json.tmp");
+    let written = serde_json::to_vec(&beat)
+        .map_err(std::io::Error::from)
+        .and_then(|raw| fs::write(&tmp, raw))
+        .and_then(|()| fs::rename(&tmp, heartbeat_path(state_dir)));
+    if let Err(e) = written {
+        eprintln!("cida run: cannot write the heartbeat: {e}");
+    }
+}
+
 /// Event recorded when a fitting ready item stays unstarted for `>= stall_fault_secs` (5 s)
 /// or when a failure/non-landing reason class keeps growing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

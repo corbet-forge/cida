@@ -244,7 +244,12 @@ impl Dispatcher {
         let tick_dur = self.opts.tick_duration();
         let mut next_tick = Instant::now();
 
+        let mut beat: Option<Instant> = None;
         loop {
+            if beat.is_none_or(|b| b.elapsed() >= Duration::from_secs(1)) {
+                crate::dispatch::holds::write_heartbeat(&self.opts.state_dir, now_epoch());
+                beat = Some(Instant::now());
+            }
             if self.stop_flag.load(Ordering::Acquire) {
                 self.draining = true;
                 let wait = Duration::from_secs(self.opts.config.defaults.stop_wait_secs);
@@ -538,7 +543,11 @@ impl Dispatcher {
                     free_bytes: free_b,
                     reservations_bytes: res_b,
                     requested_bytes: 0,
-                    waiting_on: format!("executor:{}", item.kind),
+                    waiting_on: if item.kind == ItemKind::Order {
+                        "a person: no planner is configured (executors.order)".to_string()
+                    } else {
+                        format!("executor:{}", item.kind)
+                    },
                     owner: Some(self.opts.holder_prefix.clone()),
                     psi_full_pct: psi,
                     swapout_mib_per_s: sw_out,
@@ -548,6 +557,15 @@ impl Dispatcher {
                 still_held.insert(item.id.clone());
                 continue;
             };
+
+            let zone = {
+                let owner = item.slice_id.as_ref().and_then(|id| state.items.get(id));
+                crate::dispatch::config::item_zone(&item, owner)
+            };
+            if !exec.takes(zone) {
+                self.refuse_zone(&item, zone, now);
+                continue;
+            }
 
             let not_before = self.memory.not_before(&item.id);
             let signature =
@@ -900,6 +918,39 @@ impl Dispatcher {
             swapout_mib_per_s: sw_out,
             swapin_mib_per_s: sw_in,
             next_wakeup_epoch: next_wakeup,
+        });
+    }
+
+    /// The item's executor may not take its zone: it waits for a person, before any lease.
+    fn refuse_zone(&mut self, item: &WorkItem, zone: Option<crate::ledger::model::Zone>, now: i64) {
+        let why = format!(
+            "zone '{}' is not one executors.{}.zones takes",
+            zone.map_or("unset", crate::ledger::model::Zone::as_str),
+            item.kind
+        );
+        if let Err(e) = self
+            .ledger
+            .hold(&item.id, &why, Some("cida-run"), None, now)
+        {
+            eprintln!("cida run: cannot hold {}: {e}", item.id);
+            return;
+        }
+        self.stats.faults += 1;
+        self.emit_fault(&EngineFaultEvent {
+            ts: peaks::format_iso8601_utc(now),
+            epoch: now,
+            event: "engine_fault".to_string(),
+            code: "zone_refused".to_string(),
+            item: item.id.clone(),
+            kind: item.kind.as_str().to_string(),
+            repo: item.repo.clone(),
+            unstarted_secs: 0,
+            free_bytes: 0,
+            reservations_bytes: 0,
+            allowance_bytes: 0,
+            detail: why,
+            reason_class: None,
+            class_count: None,
         });
     }
 

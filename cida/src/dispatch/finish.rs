@@ -220,6 +220,10 @@ impl Dispatcher {
                     let fault = event("repair_bound", &job.record.item_id, job, &bound.reason, now);
                     self.emit_fault(&fault);
                 }
+                for notice in &result.notices {
+                    let fault = event(notice.event, &notice.slice_id, job, &notice.reason, now);
+                    self.emit_fault(&fault);
+                }
                 self.record_peak(job, peak_kib, cgroup_peak.is_none());
                 if let Some((class, detail)) = classify_failure_reason(job.kind, &outcome) {
                     self.observe_reason(&class, job, &detail, now);

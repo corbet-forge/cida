@@ -80,3 +80,21 @@ that order.
 
 The default reviewer is `claude-opus-5-6` at medium effort (arguments in `claude.toml`), started
 new for each review in the read-only checkout, with the range and the brief.
+
+## What an executor may take, and what the reviewer is shown
+
+Every executor in the executors file names the zones it may take (`zones = ["public", "private"]`);
+one that names none takes nothing, and the engine holds the item before any lease. An item's zone
+is its slice's. A planner's order has none: its executor must say `unzoned`, and the shipped file
+has no planner. `attempt.sh` and `review.sh` refuse every zone but public and private themselves too.
+
+The reviewer gets the list of changed paths from the trees (name, mode, size, object id) and a diff
+made with every attribute of the change overruled. Binary files are named, not shown.
+
+The dispatcher writes `heartbeat.json` in its state directory about once a second.
+
+## Known limit of the builder
+
+The builder runs restricted, without a push address. That does not hold what it runs: a build
+script or a git alias reaches what the account reaches. Only a sandbox around the whole session
+would, and there is none yet.

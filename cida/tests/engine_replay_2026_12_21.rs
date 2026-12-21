@@ -232,18 +232,22 @@ retry_wait_secs = 0
 default_allowance_mib = 1024
 
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 1024
 
 [executors.review]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 
 [executors.check]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 
 [executors.landing]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 "#,
@@ -581,22 +585,27 @@ retry_wait_secs = 0
 default_allowance_mib = 1024
 
 [executors.order]
+zones = ["private", "unzoned"]
 command = ["{}"]
 allowance_mib = 512
 
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 1024
 
 [executors.review]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 
 [executors.check]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 
 [executors.landing]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 "#,

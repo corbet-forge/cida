@@ -80,7 +80,7 @@ impl H {
             let f = self.p(&format!("bin/{k}.sh"));
             fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
             test_exe::make_executable(&f);
-            t += &format!("[executors.{k}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
+            t += &format!("[executors.{k}]\nzones = [\"private\"]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
         }
         let c = self.p("ex.toml");
         fs::write(&c, t).unwrap();
