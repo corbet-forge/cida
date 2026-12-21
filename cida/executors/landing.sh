@@ -30,6 +30,13 @@ fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 || refused check_failed "cann
 if [ -n "$before" ] && ! git -C "$dir/repo" merge-base --is-ancestor "$before" "$commit" 2>/dev/null; then
   refused conflict "main moved to $before, which $commit does not contain"
 fi
+# Only the reviewed range is published: main must hold its base already.
+base=${CIDA_ITEM_BASE_COMMIT:-}
+if [ "$base" = EMPTY ]; then
+  [ -z "$before" ] || refused conflict "$commit was reviewed for an empty repository, but main is $before"
+elif [ -z "$before" ] || ! git -C "$dir/repo" merge-base --is-ancestor "$base" "$before" 2>/dev/null; then
+  refused conflict "main (${before:-absent}) does not contain the reviewed base ${base:-unknown}: publishing $commit would publish more than was reviewed"
+fi
 
 rc=0
 (
