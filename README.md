@@ -12,7 +12,8 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 
 | Package | Kind | What | Where |
 |---|---|---|---|
-| `cida` | library and two binaries (`cida`, `fleet-wait`) | Put commits into a repository's push queue (`cida push`, `cida main-push`), and wait for a fact of a deployment (`fleet-wait`) | [`cida/`](cida/README.md) |
+| `cida` | library and three binaries (`cida`, `fleet-wait`, `cida-order-replay`) | Put commits into a repository's push queue (`cida push`, `cida main-push`), wait for a fact of a deployment (`fleet-wait`, `cida wait`), the memory admission gate and watcher (`cida admit`), and runner job ordering and preemption (`cida::order`, `cida-order-replay`) | [`cida/`](cida/README.md) |
+| `cfrga` | library | The `cfrg land` and `cfrg observe` commands, consumed by `cfrg` | [`cfrga/`](cfrga/) |
 
 CI is declared once, in `.ci/ccid.toml`.
 

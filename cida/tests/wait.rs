@@ -210,10 +210,11 @@ fn the_config_file_supplies_the_settings() {
 }
 
 #[test]
-fn both_binaries_answer_their_version() {
+fn all_binaries_answer_their_version() {
     for (exe, name) in [
         (env!("CARGO_BIN_EXE_cida"), "cida"),
         (env!("CARGO_BIN_EXE_fleet-wait"), "fleet-wait"),
+        (env!("CARGO_BIN_EXE_cida-order-replay"), "cida-order-replay"),
     ] {
         let out = Command::new(exe)
             .args(["--version"])
