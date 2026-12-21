@@ -1597,3 +1597,47 @@ fn a_lease_the_dispatcher_runs_nothing_for_does_not_stay() {
         "{after:?}"
     );
 }
+
+#[test]
+fn a_kept_question_without_an_answer_is_asked_again_and_drops_nothing() {
+    let h = Harness::new("kept-unknown");
+    let runs = h.root.join("runs");
+    let asked = h.root.join("asked");
+    let attempt = h.write_script(
+        "pass.sh",
+        &format!(
+            "#!/usr/bin/env bash\necho x >> '{}'\necho '{{\"outcome\":\"passed\",\"commit_id\":\"c1\",\"commit_ref\":\"refs/c1\",\"builder\":\"sh\",\"builder_maker\":\"m\"}}' > \"$CIDA_RESULT_FILE\"\n",
+            runs.display()
+        ),
+    );
+    // No answer twice, then yes.
+    let kept = h.write_script(
+        "kept.sh",
+        &format!(
+            "#!/usr/bin/env bash\necho x >> '{a}'\n[ \"$(wc -l < '{a}')\" -gt 2 ] || exit 2\n",
+            a = asked.display()
+        ),
+    );
+    let cfg = ExecutorConfig::from_toml_str(&format!(
+        "[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\nkept = [\"{}\"]\n",
+        attempt.display(),
+        kept.display()
+    ))
+    .expect("config");
+    h.ledger()
+        .add_slice("org/repo", "s", None, None, &[], None, None, CLASS, 1000)
+        .expect("slice");
+    let mut opts = h.base_opts(cfg);
+    opts.max_ticks = Some(40);
+    Dispatcher::new(opts).run().expect("run");
+    assert_eq!(fs::read_to_string(&runs).expect("runs"), "x\n");
+    assert_eq!(fs::read_to_string(&asked).expect("asked"), "x\nx\nx\n");
+    let attempts = h
+        .ledger()
+        .list(None, Some(ItemKind::Attempt), None, None)
+        .expect("list");
+    assert!(
+        matches!(attempts[0].outcome, Some(Outcome::Passed { .. })),
+        "{attempts:?}"
+    );
+}

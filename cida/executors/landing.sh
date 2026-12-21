@@ -34,7 +34,7 @@ mkdir -p "$WORK_ROOT/landing"
 dir=$(mktemp -d "$WORK_ROOT/landing/$ID.XXXXXX")
 log=$LOGS/$(basename "$dir").landing.log
 trap 'remove_tree "$dir"' EXIT
-fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 || refused check_failed "cannot check out $commit, see $log"
+fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 || refused transport "cannot check out $commit, see $log"
 if [ -n "$before" ] && ! git -C "$dir/repo" merge-base --is-ancestor "$before" "$commit" 2>/dev/null; then
   refused conflict "main moved to $before, which $commit does not contain"
 fi

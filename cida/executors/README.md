@@ -67,8 +67,9 @@ not recorded as passed. No script waits before reporting a failure: the engine s
 A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. A landing publishes exactly the checked commit, and only while main's
-own CI is not red (no status counts as not red); otherwise it waits and, after the repair bound,
-is held.
+own CI is not red (no status counts as not red); otherwise it waits: it is asked again without
+end, with growing waits, and lands once main is green. `CIDA_FORGE_TOKEN` is read for that question
+only and is not passed on to sessions, checks or the publishing command.
 
 ## Who may review
 

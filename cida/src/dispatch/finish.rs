@@ -198,7 +198,10 @@ impl Dispatcher {
             self.release(job);
             return Ok(());
         };
-        let outcome = self.verified(&item, &exec, outcome);
+        // No answer to "is the commit kept?" drops nothing: the question is asked again.
+        let Some(outcome) = self.verified(job, &item, &exec, outcome) else {
+            return Err(NotStored);
+        };
         if let (ItemKind::Check, Some(suite)) = (job.kind, payload.and_then(|p| p.suite.as_ref())) {
             if let Err(e) = self.ledger.set_check_suite(&id, suite, now_epoch()) {
                 eprintln!("cida run: cannot record the suite of {id}: {e}");
@@ -286,17 +289,23 @@ impl Dispatcher {
     }
 
     /// What a job claims, checked against the world before it is believed.
-    fn verified(&self, item: &WorkItem, exec: &KindExecutor, outcome: Outcome) -> Outcome {
+    fn verified(
+        &self,
+        job: &RunningJob,
+        item: &WorkItem,
+        exec: &KindExecutor,
+        outcome: Outcome,
+    ) -> Option<Outcome> {
         match (&item.details, outcome) {
             (ItemDetails::Landing(landing), outcome) => {
                 let Some(landed) = &exec.landed else {
-                    return outcome;
+                    return Some(outcome);
                 };
                 if matches!(outcome, Outcome::Queued { .. } | Outcome::Abandoned { .. }) {
-                    return outcome;
+                    return Some(outcome);
                 }
                 // The truth about a landing is the target branch, whatever the job said.
-                match self.ask(landed, item, &[]) {
+                Some(match self.ask(landed, item, &[]) {
                     Answer::Yes => Outcome::Landed {
                         commit_id: landing.commit_id.clone(),
                     },
@@ -306,7 +315,7 @@ impl Dispatcher {
                             .to_string(),
                     },
                     Answer::No | Answer::Unknown => outcome,
-                }
+                })
             }
             (
                 ItemDetails::Attempt(_),
@@ -325,14 +334,25 @@ impl Dispatcher {
                         ("CIDA_ITEM_COMMIT_ID", commit_id.as_str()),
                         ("CIDA_ITEM_COMMIT_REF", commit_ref.as_str()),
                     ];
-                    if self.ask(kept, item, &extra) != Answer::Yes {
-                        return Outcome::Failed {
+                    let answer = self.ask(kept, item, &extra);
+                    if answer == Answer::Unknown {
+                        let asked = job.kept_unknown.get() + 1;
+                        job.kept_unknown.set(asked);
+                        if asked < self.opts.config.defaults.check_transport_limit {
+                            eprintln!(
+                                "cida run: no answer whether {commit_id} is kept; asking again"
+                            );
+                            return None;
+                        }
+                    }
+                    if answer != Answer::Yes {
+                        return Some(Outcome::Failed {
                             class: FailureClass::Transport,
                             reason: format!("no ref keeps commit {commit_id}"),
-                        };
+                        });
                     }
                 }
-                Outcome::Passed {
+                Some(Outcome::Passed {
                     commit_id,
                     commit_ref,
                     base_commit,
@@ -340,9 +360,9 @@ impl Dispatcher {
                     builder_maker,
                     builder_session,
                     peak_kib,
-                }
+                })
             }
-            (_, outcome) => outcome,
+            (_, outcome) => Some(outcome),
         }
     }
 

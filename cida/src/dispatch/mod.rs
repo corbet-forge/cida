@@ -95,6 +95,8 @@ struct RunningJob {
     kind: ItemKind,
     repo: String,
     record: JobRecord,
+    /// How often the `kept` question about this job's commit got no answer.
+    kept_unknown: std::cell::Cell<u32>,
     started_at_mono: Instant,
     last_renewed_epoch: i64,
     timeout: Option<Duration>,
@@ -1318,6 +1320,7 @@ impl Dispatcher {
                 kind: item.kind,
                 repo: item.repo.clone(),
                 record,
+                kept_unknown: Default::default(),
                 started_at_mono,
                 last_renewed_epoch: now,
                 timeout,
