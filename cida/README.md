@@ -168,13 +168,14 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `peak_margin_percent` | `--peak-margin-percent` | `CIDA_ADMIT_PEAK_MARGIN_PERCENT` | 120 | A measured peak is multiplied by this before it is used; a later run can be larger than the earlier ones. |
 | `peak_window` | `--peak-window` | `CIDA_ADMIT_PEAK_WINDOW` | 10 | The measured peak of a class is the largest of its last N recorded runs. |
 | `reservation_ttl_s` | `--reservation-ttl-s` | `CIDA_ADMIT_RESERVATION_TTL_S` | 300 | How long, in seconds, a pending reservation (admitted, scope not yet armed) counts its full peak against the budget. It only cleans up a start that never armed; arming replaces this timer with the growth window. Older than this it is dropped. |
-| `stop_factor_percent` | `--stop-factor-percent` | `CIDA_ADMIT_STOP_FACTOR_PERCENT` | 150 | A worker may exceed its declared peak by this percent before it is stopped. A declared peak is an estimate, so the stop is for runaways, not for small overruns: half again. |
-| `stop_samples` | `--stop-samples` | `CIDA_ADMIT_STOP_SAMPLES` | 2 | Consecutive over-threshold evaluations before a scope is stopped, so one spike of a link step does not kill a worker. |
+| `stop_over_reservation` | `--stop-over-reservation` / `--no-stop-over-reservation` | `CIDA_ADMIT_STOP_OVER_RESERVATION` | `false` | Over-reservation size kill is opt-in only (owner policy 2026-12-21: the guard pauses on sustained active swap and stops process-ceiling faults; killing for size is off by default). With `false`, no `MemoryHigh` is set, no over-reservation sample is counted, and no `over_reservation` event is emitted (even for stale reservations carrying `stop_kib > 0`). With `true`, scopes in `stoppable_classes` get `MemoryHigh` and are stopped at `stop_factor_percent` after `stop_samples`. Note: the pause leg's candidate rule (`stop_kib > 0`) is widened to all armed scopes by the following slice. |
+| `stop_factor_percent` | `--stop-factor-percent` | `CIDA_ADMIT_STOP_FACTOR_PERCENT` | 150 | A worker may exceed its declared peak by this percent before it is stopped (when `stop_over_reservation` is enabled). A declared peak is an estimate, so the stop is for runaways, not for small overruns: half again. |
+| `stop_samples` | `--stop-samples` | `CIDA_ADMIT_STOP_SAMPLES` | 2 | Consecutive over-threshold evaluations before a scope is stopped (when `stop_over_reservation` is enabled), so one spike of a link step does not kill a worker. |
 | `grace_s` | `--grace-s` | `CIDA_ADMIT_GRACE_S` | 10 | Seconds between TERM and KILL: time for TERM to let a process write what it holds. One shared grace for every scope stopped in the same wake-up. |
 | `growth_window_s` | `--growth-window-s` | `CIDA_ADMIT_GROWTH_WINDOW_S` | 900 | How long, in seconds, after arming an armed reservation keeps counting the unused part of its peak (`max(0, peak − anon+shmem)`) against the budget. A slow-starting worker is thus never un-reserved by a timer inside its window; after it, its real use is already in MemAvailable and it counts 0. |
 | `confirm_interval_ms` | `--confirm-interval-ms` | `CIDA_ADMIT_CONFIRM_INTERVAL_MS` | 1000 | Milliseconds later the watcher re-checks a scope that is over its threshold but has not yet reached `stop_samples`. This is the watcher's only timer besides pending expiry, and it exists only while a scope is over its threshold — there is no periodic re-check and no cron. |
 | `stops_file` | `--stops-file` | `CIDA_ADMIT_STOPS_FILE` | `<state_dir>/stops.log` | Where the watcher appends one line per stop, with an ISO-8601 UTC timestamp in front. |
-| `stoppable_classes` | `--stoppable-classes` | `CIDA_ADMIT_STOPPABLE_CLASSES` | `agent,builder,reviewer` | The classes whose scopes the watcher may stop at all, and the only ones that get a stop threshold (`MemoryHigh`) at scope creation. Classes not listed are reserved and run in a scope, but get no `MemoryHigh` and no stop. |
+| `stoppable_classes` | `--stoppable-classes` | `CIDA_ADMIT_STOPPABLE_CLASSES` | `agent,builder,reviewer` | The classes eligible for an over-reservation stop threshold (`MemoryHigh`) and size stop when `stop_over_reservation` (`--stop-over-reservation`) is enabled. With the default `stop_over_reservation=false`, no `MemoryHigh` is set and no scope is stopped for size; `stoppable_classes` still labels which classes opt in when enabled. |
 | `notify_cmd` | `--notify-cmd` | `CIDA_ADMIT_NOTIFY_CMD` | none | The program run once per stop with the stop line as its single argument. Default none (no `notify-send` default any more); a failing or missing notifier is reported and never fails the stop. |
 | `class_defaults_mib` | `--class-defaults kind=mib,...` | `CIDA_ADMIT_CLASS_DEFAULTS` | empty | Declared starting peak per step kind (MiB) for a class with no measurement yet; still data (config key `class_defaults_mib`, see [`admit-config.example.json`](admit-config.example.json)). |
 | `tasks_max` | `--tasks-max` | `CIDA_ADMIT_TASKS_MAX` | 2500 | Process ceiling (`TasksMax`) set on every scope `admit run` creates; 0 = no ceiling. A scope over it is a fault (a fork bomb), stopped at once by the guard — see `guard` below. |
@@ -324,8 +325,9 @@ systemd-run --user --scope --quiet --collect --unit=cida-admit-<id>.scope \
 ```
 
 with inherited stdio (the decision text and the `scope:` line go to stderr, so stdout stays the command's); `run` waits and exits with the command's status (128+signal when
-signalled). `MemoryHigh` is set at the stop threshold for stoppable classes, so the kernel
-reports `high` in the scope's `memory.events` when it crosses. The `systemd-run`/`systemctl`
+signalled). `MemoryHigh` is set at the stop threshold only when `stop_over_reservation`
+(`--stop-over-reservation`) is enabled for a class in `stoppable_classes`, so the kernel
+reports `high` in the scope's `memory.events` when it crosses; by default no `MemoryHigh` is set. The `systemd-run`/`systemctl`
 program paths are overridable by the hidden `--systemd-run`/`--systemctl` flags (for tests);
 if `systemd-run` cannot be spawned, the pending reservation is removed and `run` exits 1 —
 fail closed: the command is NOT started outside a scope. When the child has ended, `run`
@@ -375,7 +377,8 @@ re-check while a scope is over its threshold. When nothing is armed and nothing 
 blocks without timeout. Those two deadlines are the only timers; `confirm_interval_ms` exists
 only while a scope is over its threshold.
 
-On a wake for an armed reservation with `stop_kib > 0` it re-verifies identity (below), reads
+On a wake for an armed reservation with `stop_kib > 0` when `stop_over_reservation`
+(`--stop-over-reservation`) is enabled, it re-verifies identity (below), reads
 `memory.stat` (`anon + shmem`) and `memory.swap.current`, and counts a sample when this
 committed size is at or over `stop_kib`, resetting to 0 below it. Swap is included because
 under `memory.high` the kernel swaps anonymous pages out instead of letting them stay resident:
@@ -478,7 +481,8 @@ matching resume each append one `stops.jsonl` record (`paused_active_swap` /
 dropped without a signal. At most one pause per `guard_pause_cooldown_s`. `--once` runs one
 evaluation pass (ceilings, predicate, pause, resume) and exits; `--dry-run` logs/plans
 without signalling and writes no events; `--confirm-now` keeps its meaning for the
-over-reservation watcher leg. Swap fullness is never read; the kernel's out-of-memory
+over-reservation watcher leg (which runs only when `stop_over_reservation` /
+`--stop-over-reservation` is enabled). Swap fullness is never read; the kernel's out-of-memory
 handling stays the final anchor.
 
 Single-instance like the watcher: a long-running guard holds `guard.lock` in the state

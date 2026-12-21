@@ -569,7 +569,10 @@ impl<'a> Engine<'a> {
     /// the stop condition is reached, `Some` only then; `None` otherwise.
     /// `gone` tells the caller the cgroup vanished (reservation dropped).
     fn evaluate_one(&mut self, res: &Reservation) -> (Option<(u64, u32)>, bool) {
-        if res.stop_kib == 0 || res.state != ResState::Armed {
+        if !self.watcher.settings.stop_over_reservation
+            || res.stop_kib == 0
+            || res.state != ResState::Armed
+        {
             return (None, false);
         }
         // Already being stopped this wake (e.g. by the ceiling sweep): never
@@ -869,6 +872,9 @@ impl<'a> Engine<'a> {
         confirm_now: bool,
         waiter: &mut dyn Waiter,
     ) {
+        if !self.watcher.settings.stop_over_reservation {
+            return;
+        }
         let mut group: Vec<(Reservation, u64, u32)> = Vec::new();
         for res in table {
             if res.state != ResState::Armed {
@@ -1862,6 +1868,11 @@ mod tests {
                 enable_psi: false,
             }
         }
+        fn opt_in_watcher(&self, dry: bool) -> Watcher {
+            let mut w = self.watcher(dry);
+            w.settings.stop_over_reservation = true;
+            w
+        }
         fn snapshot_tree(&self) -> Vec<(String, Vec<u8>)> {
             fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
                 for e in std::fs::read_dir(dir).expect("dir") {
@@ -1935,7 +1946,7 @@ mod tests {
                     active_state: "active".into(),
                 },
             );
-            let watcher = w.watcher(false);
+            let watcher = w.opt_in_watcher(false);
             let mut log: Vec<u8> = Vec::new();
             let mut waiter = FakeWaiter::new();
             let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -1991,7 +2002,7 @@ mod tests {
             w.save(vec![res.clone()]);
             let mut units = FakeUnits::new();
             units.set(&res.unit, facts);
-            let watcher = w.watcher(false);
+            let watcher = w.opt_in_watcher(false);
             let mut log: Vec<u8> = Vec::new();
             let mut waiter = FakeWaiter::new();
             let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2033,7 +2044,7 @@ mod tests {
         let mut units = FakeUnits::new();
         units.set(&r1.unit, w.facts_for(&r1));
         units.set(&r2.unit, w.facts_for(&r2));
-        let watcher = w.watcher(false);
+        let watcher = w.opt_in_watcher(false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2089,7 +2100,7 @@ mod tests {
         w.save(vec![r.clone()]);
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = w.watcher(false);
+        let watcher = w.opt_in_watcher(false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2121,7 +2132,7 @@ mod tests {
         w.save(vec![r.clone()]);
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = w.watcher(false);
+        let watcher = w.opt_in_watcher(false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2140,7 +2151,7 @@ mod tests {
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
         let before = w.snapshot_tree();
-        let watcher = w.watcher(true);
+        let watcher = w.opt_in_watcher(true);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2177,7 +2188,7 @@ mod tests {
             std::fs::set_permissions(&notify_script, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod");
         }
-        let mut watcher = w.watcher(false);
+        let mut watcher = w.opt_in_watcher(false);
         watcher.settings.notify_cmd = Some(notify_script.to_string_lossy().into_owned());
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
@@ -2204,7 +2215,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("rm");
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = w.watcher(false);
+        let watcher = w.opt_in_watcher(false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2226,7 +2237,7 @@ mod tests {
         std::fs::write(w.proc_root.join("self/cgroup"), format!("0::{cg}\n")).expect("w");
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = w.watcher(false);
+        let watcher = w.opt_in_watcher(false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2377,7 +2388,7 @@ mod tests {
         w.save(vec![r.clone()]);
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = w.watcher(false);
+        let watcher = w.opt_in_watcher(false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
@@ -2458,6 +2469,9 @@ mod tests {
 
     fn pause_watcher(w: &World, dry: bool) -> Watcher {
         let mut watcher = pressure_watcher(w, dry);
+        // Pause tests in this slice run under --stop-over-reservation; Slice 02
+        // widens pause candidate eligibility to all armed scopes.
+        watcher.settings.stop_over_reservation = true;
         // Short windows/cooldown so tests advance the clock by seconds.
         watcher.settings.guard_swapin_gate_per_s = 1000.0;
         watcher.settings.guard_swapin_window_s = 60;
@@ -3711,6 +3725,7 @@ mod tests {
         units.set(&r.unit, w.facts_for(&r));
         // stop_samples = 1 so evaluate_one hits on the first sample.
         let mut watcher = pressure_watcher(&w, false);
+        watcher.settings.stop_over_reservation = true;
         watcher.settings.stop_samples = 1;
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = CeilingOnFirstWait::new(dir.clone());
@@ -4402,6 +4417,188 @@ mod tests {
             !eng.paused.contains_key(&r.id),
             "the drifted entry is dropped"
         );
+    }
+
+    #[test]
+    fn default_mode_never_stops_over_reservation_across_wakes_and_once() {
+        let w = World::new("default-no-over-stop");
+        let gib = 1024u64 * 1024;
+        // Stale on-disk reservation with stop_kib > 0 AND one with stop_kib = 0,
+        // both at 2x peak (4 GiB committed vs 2 GiB peak).
+        let id_stale = "1".repeat(32);
+        let id_zero = "2".repeat(32);
+        let (cg_stale, ino_stale, dir_stale) = w.make_scope(&id_stale, 4 * gib * 1024);
+        let (cg_zero, ino_zero, dir_zero) = w.make_scope(&id_zero, 4 * gib * 1024);
+        let mut r_stale = w.armed(
+            &id_stale,
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_stale,
+            ino_stale,
+            "inv-stale",
+        );
+        r_stale.work_id = Some("over-default-stale".to_string());
+        let mut r_zero = w.armed(
+            &id_zero,
+            "builder",
+            2 * gib,
+            0,
+            &cg_zero,
+            ino_zero,
+            "inv-zero",
+        );
+        r_zero.work_id = Some("over-default-zero".to_string());
+        w.save(vec![r_stale.clone(), r_zero.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r_stale.unit, w.facts_for(&r_stale));
+        units.set(&r_zero.unit, w.facts_for(&r_zero));
+
+        let watcher = w.watcher(false);
+        assert!(!watcher.settings.stop_over_reservation);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mk_ev = |path: PathBuf| Event {
+            path,
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: false,
+            delete: false,
+            close_write: false,
+            pressure: false,
+        };
+        waiter.push(vec![mk_ev(dir_stale.join("memory.events"))]);
+        waiter.push(vec![mk_ev(dir_stale.join("memory.events"))]);
+        waiter.push(vec![mk_ev(dir_zero.join("memory.events"))]);
+        waiter.push(vec![mk_ev(w.state.join("reservations.json"))]);
+        waiter.push(vec![mk_ev(dir_stale.join("memory.events"))]);
+
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(5)).expect("loop");
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert!(eng.over.is_empty(), "{:?}", eng.over);
+        assert!(eng.confirm_at.is_empty(), "{:?}", eng.confirm_at);
+        assert!(!w.state.join("stops.jsonl").exists());
+        assert!(!w.state.join("stops.log").exists());
+        assert!(!w.state.join("requeue.json").exists());
+
+        // --once --confirm-now and direct evaluate_all also do nothing for size.
+        let mut waiter2 = FakeWaiter::new();
+        eng.run_once(&mut waiter2, true);
+        let table = eng.load();
+        eng.evaluate_all(&table, true, &mut waiter2);
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert!(eng.over.is_empty(), "{:?}", eng.over);
+        assert!(eng.confirm_at.is_empty(), "{:?}", eng.confirm_at);
+        assert!(!w.state.join("stops.jsonl").exists());
+        assert!(!w.state.join("stops.log").exists());
+        assert!(!w.state.join("requeue.json").exists());
+    }
+
+    #[test]
+    fn opt_in_mode_stops_over_reservation_with_event_peak_and_requeue() {
+        let w = World::new("optin-over-stop");
+        let gib = 1024u64 * 1024;
+        let id = "3".repeat(32);
+        let (cg, ino, _dir) = w.make_scope(&id, 4 * gib * 1024);
+        let mut r = w.armed(&id, "builder", 2 * gib, 3 * gib, &cg, ino, "inv-optin");
+        r.work_id = Some("over-optin-1".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.opt_in_watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+
+        let kills = units.kill_calls();
+        assert_eq!(kills.len(), 2, "{kills:?}");
+        assert_eq!(kills[0].1, Signal::Term);
+        assert_eq!(kills[1].1, Signal::Kill);
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why, StopReason::OverReservation);
+        assert_eq!(events[0].work_id.as_deref(), Some("over-optin-1"));
+        assert!(events[0].requeued && !events[0].restart_blocked);
+        let recorded_peaks = peaks::load(&w.state);
+        assert_eq!(
+            recorded_peaks.classes["builder"].peaks_kib,
+            vec![4 * gib],
+            "{recorded_peaks:?}"
+        );
+        let marks = requeue::peek_requeue(&w.state);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].work_id, "over-optin-1");
+        assert_eq!(marks[0].status, requeue::RequeueStatus::Requeued);
+    }
+
+    #[test]
+    fn default_mode_pids_ceiling_still_stops_at_once() {
+        let w = World::new("default-pids-ceiling");
+        let gib = 1024u64 * 1024;
+        let id = "4".repeat(32);
+        let (cg, ino, dir) = w.make_scope(&id, gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "2501\n").expect("w");
+        std::fs::write(dir.join("pids.max"), "2500\n").expect("w");
+        let mut r = w.armed(&id, "builder", 2 * gib, 0, &cg, ino, "inv-ceil");
+        r.tasks_max = 2500;
+        r.work_id = Some("ceil-default-1".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = w.watcher(false);
+        assert!(!watcher.settings.stop_over_reservation);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, false);
+
+        let kills = units.kill_calls();
+        assert_eq!(kills.len(), 2, "{kills:?}");
+        assert_eq!(kills[0].1, Signal::Term);
+        assert_eq!(kills[1].1, Signal::Kill);
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why, StopReason::PidsCeiling);
+        assert_eq!(events[0].work_id.as_deref(), Some("ceil-default-1"));
+    }
+
+    #[test]
+    fn quiet_swap_does_nothing_in_both_default_and_opt_in_modes() {
+        for (name, opt_in) in [("quiet-default", false), ("quiet-optin", true)] {
+            let w = World::new(name);
+            meminfo(&w, 512 * 1024);
+            let gib = 1024u64 * 1024;
+            let id = "5".repeat(32);
+            let (cg, ino, _) = w.make_scope(&id, gib * 1024);
+            let r = w.armed(&id, "builder", 2 * gib, 3 * gib, &cg, ino, "inv");
+            w.save(vec![r.clone()]);
+            write_swap_reading(&w, 1000, 1000, 0.0);
+            let mut units = FakeUnits::new();
+            units.set(&r.unit, w.facts_for(&r));
+            let mut watcher = pressure_watcher(&w, false);
+            watcher.settings.guard_swapin_gate_per_s = 1000.0;
+            watcher.settings.guard_swapin_window_s = 60;
+            watcher.settings.guard_resume_swapin_per_s = 100.0;
+            watcher.settings.stop_over_reservation = opt_in;
+            let mut log: Vec<u8> = Vec::new();
+            let mut waiter = FakeWaiter::new();
+            waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
+            let mut eng = Engine::new(&watcher, &units, &mut log);
+            eng.run_loop_inner(&mut waiter, Some(1)).expect("loop");
+            assert!(
+                units.kill_calls().is_empty(),
+                "{name}: {:?}",
+                units.kill_calls()
+            );
+            assert!(
+                !w.state.join("stops.jsonl").exists(),
+                "{name}: quiet swap writes no event"
+            );
+        }
     }
 
     #[test]

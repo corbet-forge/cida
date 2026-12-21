@@ -13,6 +13,7 @@
   "peak_margin_percent": 120,
   "peak_window": 10,
   "reservation_ttl_s": 300,
+  "stop_over_reservation": false,
   "stop_factor_percent": 150,
   "stop_samples": 2,
   "grace_s": 10,

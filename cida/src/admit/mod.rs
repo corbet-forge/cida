@@ -109,6 +109,10 @@ pub struct Settings {
     /// Seconds between TERM and KILL: time for TERM to let a process write what it holds.
     /// One shared grace for every scope stopped in the same wake-up.
     pub grace_s: u64,
+    /// Opt in to killing workers that exceed `peak * stop_factor_percent`.
+    /// Default `false` (owner policy 2026-12-21): no `MemoryHigh` is set and
+    /// no over-reservation stop is armed unless explicitly enabled.
+    pub stop_over_reservation: bool,
     /// The classes the watcher may stop at all. Classes not listed are reserved and run in a
     /// scope, but get no `MemoryHigh` and no stop.
     pub stoppable_classes: Vec<String>,
@@ -193,6 +197,7 @@ impl Default for Settings {
             stop_factor_percent: 150,
             stop_samples: 2,
             grace_s: 10,
+            stop_over_reservation: false,
             stoppable_classes: vec![
                 "agent".to_string(),
                 "builder".to_string(),
@@ -352,6 +357,12 @@ impl Settings {
             }
         }
         take_u64("CIDA_ADMIT_GRACE_S", &mut s.grace_s)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOP_OVER_RESERVATION") {
+            if !v.trim().is_empty() {
+                s.stop_over_reservation =
+                    Self::parse_bool_env("CIDA_ADMIT_STOP_OVER_RESERVATION", &v)?;
+            }
+        }
         if let Ok(v) = std::env::var("CIDA_ADMIT_STOPPABLE_CLASSES") {
             if !v.trim().is_empty() {
                 s.stoppable_classes = v
@@ -446,6 +457,29 @@ impl Settings {
         Ok(out)
     }
 
+    fn parse_bool_env(env: &str, raw: &str) -> Result<bool, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "{env} value '{raw}' is not a boolean (expected true/false/1/0)"
+            )),
+        }
+    }
+
+    fn config_bool(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<Option<bool>, String> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("config key '{key}' must be a boolean")),
+        }
+    }
+
     fn config_u64(
         obj: &serde_json::Map<String, serde_json::Value>,
         key: &str,
@@ -534,6 +568,7 @@ impl Settings {
             "stop_factor_percent",
             "stop_samples",
             "grace_s",
+            "stop_over_reservation",
             "stoppable_classes",
             "notify_cmd",
             "growth_window_s",
@@ -597,6 +632,9 @@ impl Settings {
                 .map_err(|_| "config key 'stop_samples' is out of range".to_string())?;
         }
         u64_key!("grace_s", grace_s);
+        if let Some(v) = Self::config_bool(obj, "stop_over_reservation")? {
+            self.stop_over_reservation = v;
+        }
         if let Some(v) = Self::config_string_list(obj, "stoppable_classes")? {
             self.stoppable_classes = v;
         }
@@ -737,6 +775,12 @@ impl Settings {
             }
         }
         take_u64("CIDA_ADMIT_GRACE_S", &mut s.grace_s)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOP_OVER_RESERVATION") {
+            if !v.trim().is_empty() {
+                s.stop_over_reservation =
+                    Self::parse_bool_env("CIDA_ADMIT_STOP_OVER_RESERVATION", &v)?;
+            }
+        }
         if let Ok(v) = std::env::var("CIDA_ADMIT_STOPPABLE_CLASSES") {
             if !v.trim().is_empty() {
                 s.stoppable_classes = v
@@ -1313,6 +1357,7 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "confirm_interval_ms": s.confirm_interval_ms,
         "stops_file": match &s.stops_file { Some(f) => serde_json::json!(f), None => serde_json::Value::Null },
         "grace_s": s.grace_s,
+        "stop_over_reservation": s.stop_over_reservation,
         "class_defaults_mib": s.class_defaults_mib,
         "tasks_max": s.tasks_max,
         "guard_floor_mib": s.guard_floor_mib,
@@ -1415,7 +1460,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1483,7 +1528,7 @@ fn usage_err(msg: &str) -> i32 {
 // ---------- reserve/release for callers that own no cgroup (vm slots) ----------
 
 pub(crate) fn stop_kib_for(settings: &Settings, class: &str, peak_kib: u64) -> u64 {
-    if settings.stoppable_classes.iter().any(|c| c == class) {
+    if settings.stop_over_reservation && settings.stoppable_classes.iter().any(|c| c == class) {
         (peak_kib as u128 * settings.stop_factor_percent as u128 / 100).min(u64::MAX as u128) as u64
     } else {
         0
@@ -1933,6 +1978,8 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                     .parse::<u64>()
                     .map_err(|_| format!("--grace-s value '{v}' is not a number"))?;
             }
+            "--stop-over-reservation" => settings.stop_over_reservation = true,
+            "--no-stop-over-reservation" => settings.stop_over_reservation = false,
             "--stoppable-classes" => {
                 let v = value(&mut i)?;
                 settings.stoppable_classes = v
@@ -4639,7 +4686,10 @@ mod tests {
     #[test]
     fn admit_config_example_parses_and_has_vm_defaults() {
         let text = include_str!("../../admit-config.example.json");
+        let raw: serde_json::Value = serde_json::from_str(text).expect("example config JSON");
+        assert_eq!(raw["stop_over_reservation"], serde_json::json!(false));
         let s = Settings::from_config_str(text).expect("example config parses");
+        assert!(!s.stop_over_reservation);
         assert_eq!(s.class_defaults_mib["vm-windows"], 16384);
         assert_eq!(s.class_defaults_mib["vm-macos"], 8192);
         assert_eq!(s.class_defaults_mib["vm-bsd"], 4096);
@@ -4652,6 +4702,7 @@ mod tests {
     fn new_setting_defaults() {
         let s = Settings::default();
         assert!(s.class_defaults_mib.is_empty());
+        assert!(!s.stop_over_reservation);
         assert_eq!(s.tasks_max, 2500);
         assert_eq!(s.guard_floor_mib, 10240);
         assert_eq!(s.psi_trigger_stall_us, 150_000);
@@ -5557,6 +5608,7 @@ mod tests {
         let mut s = Settings::default();
         s.class_defaults_mib.insert("agent".to_string(), 4096);
         let doc = settings_value(&s);
+        assert_eq!(doc["stop_over_reservation"], serde_json::json!(false));
         assert_eq!(doc["class_defaults_mib"]["agent"], serde_json::json!(4096));
         assert_eq!(doc["tasks_max"], serde_json::json!(2500));
         assert_eq!(doc["guard_floor_mib"], serde_json::json!(10240));
@@ -5622,6 +5674,176 @@ mod tests {
                 "1024".into(),
             ]),
             2
+        );
+    }
+
+    #[test]
+    fn stop_kib_for_respects_stop_over_reservation() {
+        let mut s = Settings::default();
+        assert_eq!(stop_kib_for(&s, "builder", 2048 * 1024), 0);
+        assert_eq!(stop_kib_for(&s, "compile", 2048 * 1024), 0);
+        s.stop_over_reservation = true;
+        assert_eq!(stop_kib_for(&s, "builder", 2048 * 1024), 3072 * 1024);
+        assert_eq!(stop_kib_for(&s, "compile", 2048 * 1024), 0);
+    }
+
+    #[test]
+    fn stop_over_reservation_config_env_flag_precedence() {
+        assert!(!Settings::default().stop_over_reservation);
+        let doc = settings_value(&Settings::default());
+        assert_eq!(doc["stop_over_reservation"], serde_json::json!(false));
+
+        assert!(
+            Settings::from_config_str(r#"{"stop_over_reservation": true}"#)
+                .expect("config true")
+                .stop_over_reservation
+        );
+        assert!(
+            !Settings::from_config_str(r#"{"stop_over_reservation": false}"#)
+                .expect("config false")
+                .stop_over_reservation
+        );
+        assert!(Settings::from_config_str(r#"{"stop_over_reservation": "true"}"#).is_err());
+        assert!(Settings::from_config_str(r#"{"stop_over_reservation": 1}"#).is_err());
+
+        let args_on: Vec<String> = ["--class", "builder", "--stop-over-reservation"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(
+            parse_args(&args_on, "admit")
+                .expect("flag on")
+                .settings
+                .stop_over_reservation
+        );
+        let args_off: Vec<String> = [
+            "--class",
+            "builder",
+            "--stop-over-reservation",
+            "--no-stop-over-reservation",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(
+            !parse_args(&args_off, "admit")
+                .expect("flag off")
+                .settings
+                .stop_over_reservation
+        );
+
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let saved = std::env::var("CIDA_ADMIT_STOP_OVER_RESERVATION").ok();
+        let saved_cfg = std::env::var("CIDA_ADMIT_CONFIG").ok();
+        std::env::remove_var("CIDA_ADMIT_CONFIG");
+
+        for val in ["true", "1", "yes", "on", "TRUE"] {
+            std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", val);
+            assert!(
+                Settings::from_env()
+                    .expect("env true")
+                    .stop_over_reservation,
+                "expected true for {val}"
+            );
+        }
+        for val in ["false", "0", "no", "off"] {
+            std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", val);
+            assert!(
+                !Settings::from_env()
+                    .expect("env false")
+                    .stop_over_reservation,
+                "expected false for {val}"
+            );
+        }
+        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "maybe");
+        assert!(Settings::from_env().is_err());
+
+        // Precedence: flag > env > config > default.
+        let cfg_dir = std::env::temp_dir().join(format!(
+            "cida-admit-stop-over-res-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir");
+        let cfg_true = cfg_dir.join("true.json");
+        let cfg_false = cfg_dir.join("false.json");
+        std::fs::write(&cfg_true, r#"{"stop_over_reservation": true}"#).expect("w");
+        std::fs::write(&cfg_false, r#"{"stop_over_reservation": false}"#).expect("w");
+
+        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "false");
+        let p = parse_args(
+            &[
+                "--class".into(),
+                "builder".into(),
+                "--config".into(),
+                cfg_true.to_string_lossy().into_owned(),
+            ],
+            "guard",
+        )
+        .expect("env beats config true");
+        assert!(!p.settings.stop_over_reservation);
+
+        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "true");
+        let p = parse_args(
+            &[
+                "--class".into(),
+                "builder".into(),
+                "--config".into(),
+                cfg_false.to_string_lossy().into_owned(),
+            ],
+            "guard",
+        )
+        .expect("env beats config false");
+        assert!(p.settings.stop_over_reservation);
+
+        let p = parse_args(
+            &[
+                "--class".into(),
+                "builder".into(),
+                "--no-stop-over-reservation".into(),
+            ],
+            "guard",
+        )
+        .expect("flag off beats env true");
+        assert!(!p.settings.stop_over_reservation);
+
+        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "false");
+        let p = parse_args(
+            &[
+                "--class".into(),
+                "builder".into(),
+                "--stop-over-reservation".into(),
+            ],
+            "guard",
+        )
+        .expect("flag on beats env false");
+        assert!(p.settings.stop_over_reservation);
+
+        let _ = std::fs::remove_dir_all(&cfg_dir);
+        match saved {
+            Some(v) => std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", v),
+            None => std::env::remove_var("CIDA_ADMIT_STOP_OVER_RESERVATION"),
+        }
+        match saved_cfg {
+            Some(v) => std::env::set_var("CIDA_ADMIT_CONFIG", v),
+            None => std::env::remove_var("CIDA_ADMIT_CONFIG"),
+        }
+    }
+
+    #[test]
+    fn readme_documents_stop_over_reservation() {
+        let readme = include_str!("../../README.md");
+        assert!(
+            readme.contains("`stop_over_reservation`"),
+            "README missing `stop_over_reservation`"
+        );
+        assert!(
+            readme.contains("--stop-over-reservation"),
+            "README missing --stop-over-reservation"
+        );
+        assert!(
+            readme.contains("CIDA_ADMIT_STOP_OVER_RESERVATION"),
+            "README missing CIDA_ADMIT_STOP_OVER_RESERVATION"
         );
     }
 

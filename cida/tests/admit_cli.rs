@@ -275,8 +275,8 @@ fn cli_run_creates_own_scope_and_records_peak() {
     assert!(recorded.contains("--scope"), "{recorded}");
     assert!(recorded.contains("--collect"), "{recorded}");
     assert!(
-        recorded.contains("--property=MemoryHigh=3221225472"),
-        "{recorded}"
+        !recorded.contains("--property=MemoryHigh="),
+        "default mode must not set MemoryHigh: {recorded}"
     );
     assert!(recorded.contains("--property=TasksMax=2500"), "{recorded}");
     assert!(!recorded.contains("--pid"), "{recorded}");
@@ -321,6 +321,27 @@ fn cli_run_creates_own_scope_and_records_peak() {
         peaks["classes"]["builder"]["peaks_kib"],
         serde_json::json!([2048]),
         "{peaks_text}"
+    );
+
+    // Opt-in path: --stop-over-reservation passes --property=MemoryHigh=.
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::remove_file(&rec_log).ok();
+    let out = run_admit(
+        &["--stop-over-reservation"],
+        &["/bin/sh", "-c", "exit 0"],
+        &systemd_run,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded_opt = std::fs::read_to_string(&rec_log).expect("systemd-run recorded opt-in");
+    assert!(
+        recorded_opt.contains("--property=MemoryHigh=3221225472"),
+        "{recorded_opt}"
     );
 
     // Refused start: no space for one peak (memory) -> exit 3, nothing started.

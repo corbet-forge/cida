@@ -673,6 +673,7 @@ fn real_scope_allocating_child_stopped_by_guard_and_requeued_once() {
         &state,
         &[
             "--no-psi",
+            "--stop-over-reservation",
             "--grace-s",
             "1",
             "--stop-samples",
@@ -690,6 +691,7 @@ fn real_scope_allocating_child_stopped_by_guard_and_requeued_once() {
         8,
         32,
         &[
+            "--stop-over-reservation",
             "--repo",
             "example/alloc",
             "--work-id",
@@ -785,6 +787,69 @@ fn real_scope_allocating_child_stopped_by_guard_and_requeued_once() {
         requeue_entry(&after, "alloc-step-1").is_none(),
         "clean --from-requeue exit must clear the mark: {}",
         after["requeue"]
+    );
+}
+
+#[test]
+fn real_scope_allocating_child_not_stopped_for_size_under_default() {
+    if !real_scopes_available() {
+        return;
+    }
+    let (root, state) = test_root("alloc-default");
+    let _guard = spawn_guard(
+        &root,
+        &state,
+        &[
+            "--no-psi",
+            "--grace-s",
+            "1",
+            "--stop-samples",
+            "2",
+            "--confirm-interval-ms",
+            "150",
+        ],
+    );
+
+    // Default mode (no --stop-over-reservation): an allocating child over its
+    // nominal peak (32 MiB vs 8 MiB peak, 150% factor) must NOT be stopped for
+    // size and must exit cleanly with no over_reservation event or requeue mark.
+    let cmd = admit_run_command(
+        &state,
+        "builder",
+        8,
+        32,
+        &[
+            "--repo",
+            "example/alloc-default",
+            "--work-id",
+            "alloc-default-1",
+            "--stop-factor-percent",
+            "150",
+        ],
+        &helper_invocation("helper_alloc_child"),
+    );
+    let mut admit = GuardProcess::spawn(
+        root.clone(),
+        state.clone(),
+        helper_env(cmd, Some(32), Some(3)),
+    );
+    let status = admit.wait_timeout(Duration::from_secs(20), "alloc-default-1 admit run");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "alloc-default-1 must not be stopped for size under default: {:?}",
+        status.code()
+    );
+    let records = stops(&state);
+    assert!(
+        records.iter().all(|r| r["why"] != "over_reservation"),
+        "unexpected over_reservation event under default: {records:?}"
+    );
+    let status_doc = status_json(&state);
+    assert!(
+        requeue_entry(&status_doc, "alloc-default-1").is_none(),
+        "unexpected requeue mark under default: {}",
+        status_doc["requeue"]
     );
 }
 
@@ -1234,7 +1299,10 @@ fn guard_engine_real(state: &Path, proc_root: &Path) -> (Engine<'static>, Engine
     // Brief §3 numbers, pinned in code (the unit tests use the same shape):
     // gate 1000/s over a 60 s window, PSI full ≥ 1.0 confirms, resume below
     // 100/s with full < 1.0, cooldown large enough not to re-trigger here.
+    // Pause tests in this slice run under --stop-over-reservation; Slice 02
+    // widens pause candidate eligibility to all armed scopes.
     let settings = Settings {
+        stop_over_reservation: true,
         guard_swapin_gate_per_s: 1000.0,
         guard_swapin_window_s: 60,
         guard_resume_swapin_per_s: 100.0,
@@ -1305,7 +1373,13 @@ fn real_scope_guard_quiet_swap_does_nothing_and_pauses_youngest_on_active_swap()
         "builder",
         32,
         32,
-        &["--repo", "example/swap", "--work-id", "swap-old-1"],
+        &[
+            "--stop-over-reservation",
+            "--repo",
+            "example/swap",
+            "--work-id",
+            "swap-old-1",
+        ],
         &helper_invocation("helper_alloc_child"),
     );
     cmd_old.env("CIDA_HELPER_READY_FILE", &ready_old);
@@ -1337,7 +1411,13 @@ fn real_scope_guard_quiet_swap_does_nothing_and_pauses_youngest_on_active_swap()
         "builder",
         32,
         32,
-        &["--repo", "example/swap", "--work-id", "swap-young-1"],
+        &[
+            "--stop-over-reservation",
+            "--repo",
+            "example/swap",
+            "--work-id",
+            "swap-young-1",
+        ],
         &helper_invocation("helper_alloc_child"),
     );
     cmd_young.env("CIDA_HELPER_READY_FILE", &ready_young);
