@@ -24,6 +24,7 @@ struct H {
 }
 const PASS: &str = r#"echo "{\"outcome\":\"passed\",\"commit_id\":\"c-$CIDA_ITEM_ID\",\"builder_maker\":\"a\"}" > "$CIDA_RESULT_FILE""#;
 const LAND: &str = r#"echo "{\"outcome\":\"land\",\"reviewer\":\"r\",\"reviewer_maker\":\"b\",\"reviewed_base\":\"$CIDA_ITEM_BASE_COMMIT\",\"reviewed_tip\":\"$CIDA_ITEM_TIP_COMMIT\"}" > "$CIDA_RESULT_FILE""#;
+const FIX: &str = r#"echo "{\"outcome\":\"fix\",\"reviewer\":\"r\",\"reviewer_maker\":\"b\",\"feedback\":\"no\",\"reviewed_base\":\"$CIDA_ITEM_BASE_COMMIT\",\"reviewed_tip\":\"$CIDA_ITEM_TIP_COMMIT\"}" > "$CIDA_RESULT_FILE""#;
 impl H {
     fn new(n: &str) -> H {
         let root = std::env::temp_dir().join(format!(
@@ -739,17 +740,17 @@ fn a_complete_order_closes_by_itself() {
 #[test]
 fn a_reviewer_that_always_says_fix_ends_in_a_hold_and_an_event() {
     let h = H::new("d06");
-    h.slice("o/r");
-    let c = h.cfg("", &[("attempt", PASS, 30), ("review", "exit 2", 30)]);
-    let st = h.run(&c, 120);
+    let s = h.slice("o/r");
+    let c = h.cfg("", &[("attempt", PASS, 30), ("review", FIX, 30)]);
+    let st = h.run(&c, 200);
     println!(
         "attempts {} reviews {} faults {}",
         h.n("runs-attempt"),
         h.n("runs-review"),
         st.faults
     );
-    assert!(
-        h.n("runs-attempt") <= 5 || st.faults > 0,
-        "unbounded and no event"
-    );
+    // The first attempt and six repairs, then the slice waits for a person.
+    assert_eq!(h.n("runs-attempt"), 7);
+    assert_eq!(h.l().get(&s.id).unwrap().unwrap().state, ItemState::Held);
+    assert!(st.faults > 0, "held in silence");
 }
