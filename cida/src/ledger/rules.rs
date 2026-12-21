@@ -39,6 +39,7 @@ pub enum RuleTrigger {
     LandingRefusedConflict,
     LandingRefusedCheckFailed,
     LandingRefusedPolicy,
+    LandingRefusedLost,
     LandingRefusedEmptyRepo,
     LandingReplayed,
     LandingReplayedChanged,
@@ -74,6 +75,7 @@ impl RuleTrigger {
         RuleTrigger::LandingRefusedConflict,
         RuleTrigger::LandingRefusedCheckFailed,
         RuleTrigger::LandingRefusedPolicy,
+        RuleTrigger::LandingRefusedLost,
         RuleTrigger::LandingRefusedEmptyRepo,
         RuleTrigger::LandingReplayed,
         RuleTrigger::LandingReplayedChanged,
@@ -393,6 +395,14 @@ pub const SUCCESSOR_TABLE: &[SuccessorRule] = &[
         successor_label: "repair attempt with policy refusal attached",
     },
     SuccessorRule {
+        id: "landing-refused-lost",
+        kind: ItemKind::Landing,
+        trigger: RuleTrigger::LandingRefusedLost,
+        outcome_label: "refused(lost)",
+        action: SuccessorAction::RepairAttemptWithLog,
+        successor_label: "attempt from main, the reviewed commit being gone",
+    },
+    SuccessorRule {
         id: "landing-refused-empty-repo",
         kind: ItemKind::Landing,
         trigger: RuleTrigger::LandingRefusedEmptyRepo,
@@ -583,6 +593,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             RefusalReason::Conflict => Ok(RuleTrigger::LandingRefusedConflict),
             RefusalReason::CheckFailed => Ok(RuleTrigger::LandingRefusedCheckFailed),
             RefusalReason::Policy => Ok(RuleTrigger::LandingRefusedPolicy),
+            RefusalReason::Lost => Ok(RuleTrigger::LandingRefusedLost),
             RefusalReason::EmptyRepo => Ok(RuleTrigger::LandingRefusedEmptyRepo),
         },
         (kind, other) => Err(LedgerError::InvalidTransition(format!(
@@ -982,6 +993,15 @@ pub fn build_single_successor(
                 ItemDetails::Landing(l) => (Some(l.commit_id.clone()), l.first_push),
                 _ => (None, false),
             };
+            // A commit that is no longer kept cannot be continued from: built again from main.
+            let lost = matches!(
+                outcome,
+                Outcome::Refused {
+                    reason: RefusalReason::Lost,
+                    ..
+                }
+            );
+            let start_commit = start_commit.filter(|_| !lost);
             Some(base(
                 ItemKind::Attempt,
                 ItemDetails::Attempt(AttemptDetails {

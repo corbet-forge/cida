@@ -13,7 +13,7 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 usage: cida ledger <subcommand> [options]
   add-order --repo <org/repo> [--title <text>] [--id <id>] [--require-other-maker] [--state-dir <dir>] [--json]
-  add-slice --repo <org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--path <dir-or-file>]... [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
+  add-slice --repo <org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--path <dir-or-file>]... [--repairs <red commit>] [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
   show <item-id> [--state-dir <dir>] [--json]
   list [--state <waiting|ready|running|held|terminal>] [--kind <order|slice|attempt|review|check|landing>] [--repo <org/repo>] [--order <order-id>] [--state-dir <dir>] [--json]
   why <item-id> [--state-dir <dir>] [--json]
@@ -171,6 +171,7 @@ fn cmd_add_slice(args: &[String]) -> i32 {
     let mut brief = None;
     let mut prereqs: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
+    let mut repairs = None;
     let mut base_commit = None;
     let mut zone = None;
     let mut work_kind = None;
@@ -206,6 +207,10 @@ fn cmd_add_slice(args: &[String]) -> i32 {
                         }
                     }
                 }
+                Err(c) => return c,
+            },
+            "--repairs" => match next_val(args, &mut i, "--repairs") {
+                Ok(v) => repairs = Some(v),
                 Err(c) => return c,
             },
             "--path" => match next_val(args, &mut i, "--path") {
@@ -245,6 +250,11 @@ fn cmd_add_slice(args: &[String]) -> i32 {
         eprintln!("cida ledger add-slice: --repo <org/repo> is required");
         return 2;
     };
+    // Only a person opens a red main: no planner and no builder runs outside a job.
+    if repairs.is_some() && std::env::var_os("CIDA_ITEM_ID").is_some() {
+        eprintln!("cida ledger add-slice: --repairs is not for a job to set");
+        return 2;
+    }
     let (Some(zone), Some(work_kind)) = (zone, work_kind) else {
         eprintln!(
             "cida ledger add-slice: --zone <public|private|confidential> and --work-kind \
@@ -264,6 +274,7 @@ fn cmd_add_slice(args: &[String]) -> i32 {
         explicit_id.as_deref(),
         SliceClass { zone, work_kind },
         &paths,
+        repairs.as_deref(),
         current_epoch(),
     ) {
         Ok(item) => {

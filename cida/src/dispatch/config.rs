@@ -253,6 +253,7 @@ impl MappedOutcome {
                 Ok(MappedOutcome::Refused(RefusalReason::CheckFailed))
             }
             "refused:policy" => Ok(MappedOutcome::Refused(RefusalReason::Policy)),
+            "refused:lost" => Ok(MappedOutcome::Refused(RefusalReason::Lost)),
             "refused:empty_repo" | "refused:empty-repo" => {
                 Ok(MappedOutcome::Refused(RefusalReason::EmptyRepo))
             }
@@ -471,6 +472,10 @@ pub fn template_vars(
         Some(ItemDetails::Slice(sd)) if sd.may_rewrite => "1",
         _ => "0",
     };
+    let repairs = match owning_slice.map(|s| &s.details) {
+        Some(ItemDetails::Slice(sd)) => sd.repairs.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
 
     if let Some(s) = owning_slice {
         if let ItemDetails::Slice(sd) = &s.details {
@@ -585,6 +590,7 @@ pub fn template_vars(
         ("seed_empty_repo", seed_empty_repo),
         ("first_push", first_push),
         ("may_rewrite", may_rewrite.to_string()),
+        ("repairs", repairs),
     ]
 }
 

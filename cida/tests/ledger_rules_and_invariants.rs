@@ -1008,8 +1008,31 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
     ] {
         let dir = temp_dir(&format!("row-{rule}"));
         let ledger = Ledger::open(&dir);
-        let (_ord, slc, lnd) = setup_landing(&ledger, "base1", "tip1");
-        ledger.allow_rewrite(&slc, 109).unwrap();
+        let (_ord, _slc, att) = setup_attempt(&ledger, "base1");
+        let built = Outcome::Passed {
+            builder_session: None,
+            base_commit: None,
+            commit_id: "tip1".into(),
+            commit_ref: format!("refs/cida/attempts/{att}"),
+            builder: Some("builder-a".into()),
+            builder_maker: Some("maker-a".into()),
+            peak_kib: None,
+        };
+        let res = ledger.record_built(&att, built, None, 103).unwrap();
+        let land = Outcome::Land {
+            reviewer_session: None,
+            reviewer: "reviewer-b".into(),
+            reviewer_maker: "maker-b".into(),
+            reviewed_base: "base1".into(),
+            reviewed_tip: "tip1".into(),
+        };
+        let res = ledger
+            .record_outcome(&res.created[0].id, land, 104)
+            .unwrap();
+        let res = ledger
+            .record_outcome(&res.created[0].id, Outcome::Green, 105)
+            .unwrap();
+        let lnd = res.created[0].id.clone();
         let res = ledger
             .record_outcome(
                 &lnd,
@@ -1023,6 +1046,21 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .unwrap();
         assert_eq!(res.rule_id, rule);
         assert_eq!(res.created[0].kind, kind);
+        covered.insert(res.rule_id);
+    }
+
+    // 32. landing refused because the reviewed commit is gone -> attempt from main
+    {
+        let dir = temp_dir("row-landing-refused-lost");
+        let ledger = Ledger::open(&dir);
+        let (_ord, _slc, lnd) = setup_landing(&ledger, "base1", "tip1");
+        let refused = Outcome::Refused {
+            reason: RefusalReason::Lost,
+            log: "gone".into(),
+        };
+        let res = ledger.record_outcome(&lnd, refused, 110).unwrap();
+        assert_eq!(res.rule_id, "landing-refused-lost");
+        assert_eq!(res.created[0].kind, ItemKind::Attempt);
         covered.insert(res.rule_id);
     }
 

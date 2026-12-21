@@ -65,12 +65,16 @@ pub fn paths_overlap(a: &[String], b: &[String]) -> bool {
 }
 
 /// The slice of the same repository that is being worked on paths this one names, if there is
-/// one. This one is started from the main that holds that one. A slice whose work is held is not
-/// being worked: it keeps nobody waiting.
+/// one. This one is started from the main that holds that one. A slice whose work is held, or
+/// waits to be split into smaller ones, is not being worked: it keeps nobody waiting. A repair of
+/// a red main waits for nobody, because the others cannot land before it.
 pub fn path_holder<'a>(state: &'a LedgerState, slice: &WorkItem) -> Option<&'a WorkItem> {
     let ItemDetails::Slice(mine) = &slice.details else {
         return None;
     };
+    if mine.repairs.is_some() {
+        return None;
+    }
     state.items.values().find(|other| {
         other.id != slice.id
             && other.repo == slice.repo
@@ -78,7 +82,10 @@ pub fn path_holder<'a>(state: &'a LedgerState, slice: &WorkItem) -> Option<&'a W
             && matches!(&other.details, ItemDetails::Slice(sd)
             if paths_overlap(&mine.paths, &sd.paths)
                 && sd.active_work_id.as_ref().and_then(|id| state.items.get(id)).is_some_and(
-                    |work| !matches!(work.state, ItemState::Held | ItemState::Terminal),
+                    |work| {
+                        work.kind != ItemKind::Order
+                            && !matches!(work.state, ItemState::Held | ItemState::Terminal)
+                    },
                 ))
     })
 }

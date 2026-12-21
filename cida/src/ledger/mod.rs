@@ -287,6 +287,10 @@ impl Ledger {
                 let replanned = orders::replan_target(item)
                     .filter(|id| state.items.get(*id).is_some_and(|s| s.outcome.is_none()));
                 let summary = match &order_blockers {
+                    _ if path_holder(&state, item).is_some() => format!(
+                        "ready: waits for slice {}, which works on the same paths",
+                        path_holder(&state, item).map_or("", |s| s.id.as_str())
+                    ),
                     _ if replanned.is_some() => {
                         let target = replanned.unwrap_or_default();
                         format!(
@@ -397,12 +401,14 @@ impl Ledger {
             explicit_id,
             class,
             &[],
+            None,
             now,
         )
     }
 
-    /// [`Ledger::add_slice`], naming the paths the slice works on: slices whose paths touch are
-    /// not built side by side.
+    /// [`Ledger::add_slice`], naming the paths the slice works on (slices whose paths touch are
+    /// not built side by side) and, for a repair of a red main, the red commit. There is one
+    /// such slice per repository at a time.
     #[allow(clippy::too_many_arguments)]
     pub fn add_slice_on(
         &self,
@@ -415,8 +421,20 @@ impl Ledger {
         explicit_id: Option<&str>,
         class: SliceClass,
         paths: &[String],
+        repairs: Option<&str>,
         now: i64,
     ) -> Result<WorkItem, LedgerError> {
+        if let Some(commit) = repairs {
+            let full = matches!(commit.len(), 40 | 64)
+                && commit
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !full {
+                return Err(LedgerError::InvalidInput(format!(
+                    "a repair names the red commit by its full id, not '{commit}'"
+                )));
+            }
+        }
         if repo.trim().is_empty() {
             return Err(LedgerError::InvalidInput("repo must not be empty".into()));
         }
@@ -432,6 +450,18 @@ impl Ledger {
             })
             .collect();
         self.mutate(|state| {
+            if repairs.is_some() {
+                if let Some(other) = state.items.values().find(|i| {
+                    i.repo == repo.trim()
+                        && i.state != ItemState::Terminal
+                        && matches!(&i.details, ItemDetails::Slice(sd) if sd.repairs.is_some())
+                }) {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "{} already repairs {}: one repair at a time",
+                        other.id, other.repo
+                    )));
+                }
+            }
             let id = allocate_id(state, ItemKind::Slice, explicit_id)?;
 
             // Deduplicate and validate prerequisites.
@@ -538,6 +568,7 @@ impl Ledger {
                     superseded_by: Vec::new(),
                     paths,
                     may_rewrite: false,
+                    repairs: repairs.map(str::to_string),
                     landed_commit: None,
                     repair_rounds: 0,
                     zone: Some(class.zone),
@@ -691,37 +722,6 @@ impl Ledger {
             let mut upserts = Vec::new();
             if od.slice_bound != Some(bound) {
                 od.slice_bound = Some(bound);
-                item.updated_at = now;
-                upserts.push(item);
-            }
-            Ok((
-                StatePatch {
-                    next_id: state.next_id,
-                    upserts,
-                },
-                (),
-            ))
-        })
-    }
-
-    /// Say that every commit of a slice is our own builders' work, so that it may be rewritten
-    /// onto a moved main. Only the engine says this, of what it built itself.
-    pub fn allow_rewrite(&self, slice_id: &str, now: i64) -> Result<(), LedgerError> {
-        self.mutate(|state| {
-            let mut item = state
-                .items
-                .get(slice_id)
-                .ok_or_else(|| LedgerError::NotFound(slice_id.to_string()))?
-                .clone();
-            let ItemDetails::Slice(sd) = &mut item.details else {
-                return Err(LedgerError::InvalidInput(format!(
-                    "{slice_id} is a {}, not a slice",
-                    item.kind
-                )));
-            };
-            let mut upserts = Vec::new();
-            if !sd.may_rewrite {
-                sd.may_rewrite = true;
                 item.updated_at = now;
                 upserts.push(item);
             }
@@ -1378,6 +1378,7 @@ impl Ledger {
                         // Left empty, they are taken from the slice that is replaced.
                         paths: Vec::new(),
                         may_rewrite: false,
+                        repairs: None,
                         landed_commit: None,
                         repair_rounds: 0,
                         zone: match &slice.details {
@@ -1506,6 +1507,39 @@ impl Ledger {
     ) -> Result<OutcomeResult, LedgerError> {
         let bound = self.repair_bound;
         self.mutate(|state| apply_outcome_atomic(state, bound, id, outcome, peak_kib, now))
+    }
+
+    /// [`Ledger::record_outcome_with_peak`] for what the engine's own builder made. Only what it
+    /// made from the target's main, or on top of commits that were its own already, may be
+    /// rewritten later; a commit recorded any other way never is.
+    pub fn record_built(
+        &self,
+        id: &str,
+        outcome: Outcome,
+        peak_kib: Option<u64>,
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
+        let bound = self.repair_bound;
+        self.mutate(|state| {
+            let ours = state.items.get(id).and_then(|item| {
+                let ItemDetails::Attempt(attempt) = &item.details else {
+                    return None;
+                };
+                let slice = state.items.get(item.slice_id.as_deref()?)?;
+                let was = matches!(&slice.details, ItemDetails::Slice(sd) if sd.may_rewrite);
+                (attempt.start_commit.is_none() || was).then(|| slice.id.clone())
+            });
+            let (mut patch, result) =
+                apply_outcome_atomic(state, bound, id, outcome, peak_kib, now)?;
+            if let (Some(slice_id), Some(Outcome::Passed { .. })) = (ours, &result.item.outcome) {
+                for item in patch.upserts.iter_mut().filter(|i| i.id == slice_id) {
+                    if let ItemDetails::Slice(sd) = &mut item.details {
+                        sd.may_rewrite = true;
+                    }
+                }
+            }
+            Ok((patch, result))
+        })
     }
 
     /// Test-only helper (used by crash-recovery integration tests) that persists ONLY a
@@ -2153,6 +2187,8 @@ fn apply_outcome_atomic(
                     if let ItemDetails::Slice(sd) = &mut slice.details {
                         sd.latest_commit = Some(commit_id.clone());
                         sd.latest_ref = Some(commit_ref.clone());
+                        // Whoever recorded this may have written the commit by hand.
+                        sd.may_rewrite = false;
                     }
                     slice.updated_at = now;
                     simulated.items.insert(slice.id.clone(), slice.clone());

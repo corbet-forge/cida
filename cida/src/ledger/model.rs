@@ -181,6 +181,8 @@ pub enum RefusalReason {
     Policy,
     /// Empty repository with no main branch yet: seed signed first commit and first-push.
     EmptyRepo,
+    /// The reviewed commit is no longer kept: build again from main.
+    Lost,
 }
 
 impl RefusalReason {
@@ -191,6 +193,7 @@ impl RefusalReason {
             RefusalReason::CheckFailed => "check_failed",
             RefusalReason::Policy => "policy",
             RefusalReason::EmptyRepo => "empty_repo",
+            RefusalReason::Lost => "lost",
         }
     }
 
@@ -201,6 +204,7 @@ impl RefusalReason {
             "check_failed" | "check-failed" => Some(RefusalReason::CheckFailed),
             "policy" => Some(RefusalReason::Policy),
             "empty_repo" | "empty-repo" => Some(RefusalReason::EmptyRepo),
+            "lost" => Some(RefusalReason::Lost),
             _ => None,
         }
     }
@@ -478,6 +482,10 @@ pub struct SliceDetails {
     /// main. Anybody else's commits are never rewritten.
     #[serde(default)]
     pub may_rewrite: bool,
+    /// The red commit of the main branch this slice repairs: it alone may land on that commit.
+    /// Set by a person when the slice is added; no replacement and no replan carries it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repairs: Option<String>,
     /// The commit a landing of this slice still got onto main after it was superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_commit: Option<String>,

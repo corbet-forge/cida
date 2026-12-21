@@ -714,10 +714,18 @@ impl Dispatcher {
 
             // Publication serialization: ONLY `Landing` is serialized per repository.
             if item.kind == ItemKind::Landing {
+                // A repair of a red main waits for no replay: that one cannot land before it.
+                let repair = matches!(
+                    item.slice_id
+                        .as_ref()
+                        .and_then(|id| state.items.get(id))
+                        .map(|s| &s.details),
+                    Some(ItemDetails::Slice(sd)) if sd.repairs.is_some()
+                );
                 let other_replay = replaying
                     .get(&item.repo)
                     .map(|(_, slice)| slice)
-                    .filter(|&slice| Some(slice) != item.slice_id.as_ref());
+                    .filter(|&slice| !repair && Some(slice) != item.slice_id.as_ref());
                 if let Some(holder_item) = running_landings.get(&item.repo).or(other_replay) {
                     let (free_b, res_b, psi, sw_out, sw_in) =
                         self.sensor_hold_numbers(&reading_res, now);

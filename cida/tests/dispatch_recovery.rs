@@ -1079,6 +1079,7 @@ fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {
                 None,
                 CLASS,
                 &["src".to_string()],
+                None,
                 1,
             )
             .unwrap()
@@ -1214,4 +1215,47 @@ fn a_planner_that_comes_to_nothing_twice_waits_for_a_person() {
             "{case}: {order:?}"
         );
     }
+}
+
+/// The landing learns which red commit its slice repairs; any other slice says none.
+#[test]
+fn a_landing_is_told_the_red_commit_its_slice_repairs() {
+    let h = H::new("repair-env");
+    let red = "a".repeat(40);
+    let add = |repo: &str, repairs: Option<&str>| {
+        h.l()
+            .add_slice_on(
+                repo,
+                "t",
+                None,
+                None,
+                &[],
+                Some("b0"),
+                None,
+                CLASS,
+                &[],
+                repairs,
+                1,
+            )
+            .unwrap()
+    };
+    let (repair, plain) = (add("o/r", Some(&red)), add("o/s", None));
+    let land = "echo \"$CIDA_ITEM_SLICE_ID:$CIDA_ITEM_REPAIRS\" >> $R/told";
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", land, 30),
+        ],
+    );
+    h.run(&c, 200);
+    let told = fs::read_to_string(h.p("told")).unwrap();
+    let mut told: Vec<&str> = told.lines().collect();
+    told.sort_unstable();
+    assert_eq!(
+        told,
+        [format!("{}:{red}", repair.id), format!("{}:", plain.id)]
+    );
 }

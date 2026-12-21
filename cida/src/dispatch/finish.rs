@@ -328,17 +328,6 @@ impl Dispatcher {
         let Some(outcome) = self.verified(job, &item, &exec, outcome) else {
             return Err(NotStored);
         };
-        // What our builder made from the target's main is ours to replay when main moves. A
-        // repair keeps what its slice already says: it starts from commits that were there.
-        if let (ItemDetails::Attempt(attempt), Outcome::Passed { .. }, Some(slice_id)) =
-            (&item.details, &outcome, &item.slice_id)
-        {
-            if attempt.start_commit.is_none() {
-                if let Err(e) = self.ledger.allow_rewrite(slice_id, now_epoch()) {
-                    eprintln!("cida run: cannot mark {slice_id} as ours: {e}");
-                }
-            }
-        }
         if let (ItemKind::Check, Some(suite)) = (job.kind, payload.and_then(|p| p.suite.as_ref())) {
             if let Err(e) = self.ledger.set_check_suite(&id, suite, now_epoch()) {
                 eprintln!("cida run: cannot record the suite of {id}: {e}");
@@ -347,9 +336,14 @@ impl Dispatcher {
         }
 
         let now = now_epoch();
-        let recorded = self
-            .ledger
-            .record_outcome_with_peak(&id, outcome.clone(), peak_kib, now);
+        // What our builder made may be replayed when main moves; the ledger is told it was ours.
+        let recorded = if job.kind == ItemKind::Attempt {
+            self.ledger
+                .record_built(&id, outcome.clone(), peak_kib, now)
+        } else {
+            self.ledger
+                .record_outcome_with_peak(&id, outcome.clone(), peak_kib, now)
+        };
         let (outcome, result) = match recorded {
             Err(e @ LedgerError::LandedCommitMismatch { .. }) => {
                 // Not this item's commit: refused, or it would be landed again for ever.

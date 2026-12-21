@@ -168,7 +168,7 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `peak_margin_percent` | `--peak-margin-percent` | `CIDA_ADMIT_PEAK_MARGIN_PERCENT` | 120 | A measured peak is multiplied by this before it is used; a later run can be larger than the earlier ones. |
 | `peak_window` | `--peak-window` | `CIDA_ADMIT_PEAK_WINDOW` | 10 | The measured peak of a class is the largest of its last N recorded runs. |
 | `reservation_ttl_s` | `--reservation-ttl-s` | `CIDA_ADMIT_RESERVATION_TTL_S` | 300 | How long, in seconds, a pending reservation (admitted, scope not yet armed) counts its full peak against the budget. It only cleans up a start that never armed; arming replaces this timer with the growth window. Older than this it is dropped. |
-| `stop_over_reservation` | `--stop-over-reservation` / `--no-stop-over-reservation` | `CIDA_ADMIT_STOP_OVER_RESERVATION` | `false` | Over-reservation size kill is opt-in only (owner policy 2026-12-21: the guard pauses on sustained active swap and stops process-ceiling faults; killing for size is off by default). With `false`, no `MemoryHigh` is set, no over-reservation sample is counted, and no `over_reservation` event is emitted (even for stale reservations carrying `stop_kib > 0`). With `true`, scopes in `stoppable_classes` get `MemoryHigh` and are stopped at `stop_factor_percent` after `stop_samples`. The sustained-active-swap pause leg applies to every armed factory scope regardless of `stop_over_reservation` or `stop_kib`. `cida run` uses the same setting for its own builders and reviewers, differently: it sets no `MemoryHigh` and size alone stops nothing; only while memory is short (swap-ins at or above `swapin_gate_per_s` and less available than its headroom floor, for `pressure_windows` windows) it stops the one furthest over its declared size, one at a time, and counts that as an attempt. A job over its size is noted as `over_declared_size`, and its measured peak is what the next one of its kind reserves. |
+| `stop_over_reservation` | `--stop-over-reservation` / `--no-stop-over-reservation` | `CIDA_ADMIT_STOP_OVER_RESERVATION` | `false` | Over-reservation size kill is opt-in only (owner policy 2026-12-21: the guard pauses on sustained active swap and stops process-ceiling faults; killing for size is off by default). With `false`, no `MemoryHigh` is set, no over-reservation sample is counted, and no `over_reservation` event is emitted (even for stale reservations carrying `stop_kib > 0`). With `true`, scopes in `stoppable_classes` get `MemoryHigh` and are stopped at `stop_factor_percent` after `stop_samples`. The sustained-active-swap pause leg applies to every armed factory scope regardless of `stop_over_reservation` or `stop_kib`. `cida run` uses the same setting for its own builders and reviewers, differently: it sets no `MemoryHigh` and size alone stops nothing; only while memory is short (swap-ins at or above `swapin_gate_per_s` and less available than its headroom floor, for `pressure_windows` windows) it stops the one furthest over its declared size, one at a time, and counts that as an attempt. A job over its size is noted as `over_declared_size`, and its measured peak is what the next one of its kind reserves. Checks are not watched: the stop covers builders and reviewers, and declared CI runs in a scope of the runner's own. |
 | `stop_factor_percent` | `--stop-factor-percent` | `CIDA_ADMIT_STOP_FACTOR_PERCENT` | 150 | A worker may exceed its declared peak by this percent before it is stopped (when `stop_over_reservation` is enabled). A declared peak is an estimate, so the stop is for runaways, not for small overruns: half again. |
 | `stop_samples` | `--stop-samples` | `CIDA_ADMIT_STOP_SAMPLES` | 2 | Consecutive over-threshold evaluations before a scope is stopped (when `stop_over_reservation` is enabled), so one spike of a link step does not kill a worker. |
 | `grace_s` | `--grace-s` | `CIDA_ADMIT_GRACE_S` | 10 | Seconds between TERM and KILL: time for TERM to let a process write what it holds. One shared grace for every scope stopped in the same wake-up. |
@@ -623,7 +623,7 @@ to `ready` and repairs any missing successor idempotently.
 
 ```text
 cida ledger add-order --repo <org/repo> [--title <text>] [--id <id>] [--state-dir <dir>] [--json]
-cida ledger add-slice --repo <org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--path <dir-or-file>]... [--state-dir <dir>] [--json]
+cida ledger add-slice --repo <org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--path <dir-or-file>]... [--repairs <red commit>] [--state-dir <dir>] [--json]
 cida ledger show <item-id> [--state-dir <dir>] [--json]
 cida ledger list [--state <waiting|ready|running|held|terminal>] [--kind <kind>] [--repo <org/repo>] [--json]
 cida ledger why <item-id> [--state-dir <dir>] [--json]
@@ -657,7 +657,14 @@ and starts every ready item that fits until none fits:
   replays its commits on it without a session: the unchanged change keeps its verdict and is
   checked again, a changed one is reviewed again, a conflict goes to a builder and counts as a
   repair round. From the replay until that slice has landed, or is held, no other landing of the
-  repository runs. Commits that are not our builder's are never rewritten.
+  repository runs. Commits that are not our builder's are never rewritten, and a commit recorded
+  by hand (`ledger outcome`) is not our builder's.
+- **A red main**: nothing lands on it, except a slice added with `--repairs <red commit>` (the
+  full commit id), and only while main is at exactly that commit; the slice is built, reviewed
+  and checked like any other. There is one such slice per repository at a time, it waits for no
+  paths and no replay, no replacement or replan carries the mark over, and the CLI refuses it from
+  inside a job. Code a builder runs as the same account can still call the ledger without the
+  job's environment: only a sandbox around it closes that.
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
   dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
   `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).

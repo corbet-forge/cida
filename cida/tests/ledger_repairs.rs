@@ -1403,6 +1403,23 @@ fn replayed(identical: bool) -> Outcome {
     }
 }
 
+/// [`to_landing`], with the commit made by the engine's own builder.
+fn to_own_landing(l: &Ledger, slice: &str, base: &str, built: Outcome) -> WorkItem {
+    let Outcome::Passed { commit_id, .. } = &built else {
+        panic!("{built:?}");
+    };
+    let tip = commit_id.clone();
+    let attempt = l.commission_attempt(slice, 2).expect("attempt");
+    let result = l.record_built(&attempt.id, built, None, 2).expect("built");
+    let review = result.created[0].clone();
+    let check = next(l, &review.id, land(base, &tip));
+    next(l, &check.id, Outcome::Green)
+}
+
+fn may_rewrite(l: &Ledger, slice: &str) -> bool {
+    matches!(now_at(l, slice).details, ItemDetails::Slice(sd) if sd.may_rewrite)
+}
+
 #[test]
 fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
     let l = Ledger::open(dir("replay"));
@@ -1414,7 +1431,8 @@ fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
         "{refused:?}"
     );
 
-    l.allow_rewrite(&theirs.id, 3).unwrap();
+    let ours = slice(&l, "o/built", &[], Some("b0"));
+    let landing = to_own_landing(&l, &ours.id, "b0", passed("c1"));
     let check = next(&l, &landing.id, replayed(true));
     let ItemDetails::Check(details) = &check.details else {
         panic!("{check:?}");
@@ -1429,8 +1447,7 @@ fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
         ("b0", "c1")
     );
 
-    let ours = slice(&l, "o/other", &[], Some("b0"));
-    let attempt = l.commission_attempt(&ours.id, 2).unwrap();
+    let other = slice(&l, "o/other", &[], Some("b0"));
     let mut built = passed("c1");
     if let Outcome::Passed {
         builder_session, ..
@@ -1438,10 +1455,7 @@ fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
     {
         *builder_session = Some("build-9".into());
     }
-    let review = next(&l, &attempt.id, built);
-    let check = next(&l, &review.id, land("b0", "c1"));
-    let landing = next(&l, &check.id, Outcome::Green);
-    l.allow_rewrite(&ours.id, 3).unwrap();
+    let landing = to_own_landing(&l, &other.id, "b0", built);
     let again = next(&l, &landing.id, replayed(false));
     let ItemDetails::Review(details) = &again.details else {
         panic!("{again:?}");
@@ -1452,6 +1466,56 @@ fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
     );
     assert_eq!(details.builder_session.as_deref(), Some("build-9"));
     assert_eq!(details.builder_maker.as_deref(), Some("a"));
+}
+
+/// The mark follows who built the commit that is there now, not who began the slice.
+#[test]
+fn a_commit_recorded_by_hand_takes_the_right_to_rewrite_away() {
+    let l = Ledger::open(dir("by-hand"));
+    let s = slice(&l, "o/r", &[], Some("b0"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let review = l
+        .record_built(&attempt.id, passed("c1"), None, 2)
+        .unwrap()
+        .created[0]
+        .clone();
+    assert!(may_rewrite(&l, &s.id));
+    // Our own repair on top of our own commits keeps it.
+    let repair = next(&l, &review.id, fix("b0", "c1"));
+    let review = l
+        .record_built(&repair.id, passed("c2"), None, 2)
+        .unwrap()
+        .created[0]
+        .clone();
+    assert!(may_rewrite(&l, &s.id));
+    // Somebody else writes the next one, and ours on top of theirs gets the right back no more.
+    let repair = next(&l, &review.id, fix("b0", "c2"));
+    let review = next(&l, &repair.id, passed("c3"));
+    assert!(!may_rewrite(&l, &s.id));
+    let repair = next(&l, &review.id, fix("b0", "c3"));
+    l.record_built(&repair.id, passed("c4"), None, 2).unwrap();
+    assert!(!may_rewrite(&l, &s.id));
+}
+
+/// A reviewed commit that is gone is built again from main, and counted.
+#[test]
+fn a_lost_commit_is_built_again_from_main() {
+    let l = Ledger::open(dir("lost-commit"));
+    let s = slice(&l, "o/r", &[], Some("b0"));
+    let landing = to_own_landing(&l, &s.id, "b0", passed("c1"));
+    let refused = Outcome::Refused {
+        reason: RefusalReason::Lost,
+        log: "gone".into(),
+    };
+    let attempt = next(&l, &landing.id, refused);
+    let ItemDetails::Attempt(details) = &attempt.details else {
+        panic!("{attempt:?}");
+    };
+    assert_eq!(details.start_commit, None);
+    assert!(matches!(
+        now_at(&l, &s.id).details,
+        ItemDetails::Slice(sd) if sd.repair_rounds == 1
+    ));
 }
 
 #[test]
@@ -1468,6 +1532,7 @@ fn slices_on_the_same_paths_are_not_built_side_by_side() {
             None,
             CLASS,
             &[path.to_string()],
+            None,
             1,
         )
         .unwrap()
@@ -1479,6 +1544,11 @@ fn slices_on_the_same_paths_are_not_built_side_by_side() {
         slice(&l, "o/r", &[], None),
     );
     l.commission_attempt(&dir_.id, 2).unwrap();
+    let why = l.why(&file.id, 2).unwrap().summary;
+    assert!(
+        why.contains(&format!("waits for slice {}", dir_.id)),
+        "{why}"
+    );
     let waits = l.commission_attempt(&file.id, 2);
     assert!(
         matches!(&waits, Err(LedgerError::InvalidTransition(why)) if why.contains(&dir_.id)),
@@ -1501,4 +1571,117 @@ fn slices_on_the_same_paths_are_not_built_side_by_side() {
     assert!(l.commission_attempt(&next.id, 5).is_err());
     l.hold(&file.id, "look first", None, None, 5).unwrap();
     l.commission_attempt(&next.id, 6).unwrap();
+    // Nor is one that waits for a planner to split it.
+    let mut work = now_at(&l, &next.id);
+    let ItemDetails::Slice(details) = &work.details else {
+        panic!("{work:?}");
+    };
+    work = now_at(&l, details.active_work_id.as_deref().unwrap());
+    while work.kind == ItemKind::Attempt {
+        let failed = Outcome::Failed {
+            class: FailureClass::Build,
+            reason: "too big".into(),
+        };
+        work = self::next(&l, &work.id, failed);
+    }
+    assert_eq!(work.kind, ItemKind::Order, "{work:?}");
+    let after = on("src/a.rs");
+    l.commission_attempt(&after.id, 7).unwrap();
+}
+
+#[test]
+fn one_repair_of_a_red_main_per_repository_and_nobody_inherits_it() {
+    let l = Ledger::open(dir("repair-mark"));
+    let red = "a".repeat(40);
+    let add = |repo: &str, commit: &str, path: &str| {
+        l.add_slice_on(
+            repo,
+            "t",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            &[path.to_string()],
+            Some(commit),
+            1,
+        )
+    };
+    for short in ["main", "abc123", &"A".repeat(40), ""] {
+        assert!(add("o/r", short, "src").is_err(), "{short}");
+    }
+    let held = slice(&l, "o/r", &[], None);
+    let repair = add("o/r", &red, "src").unwrap();
+    let second = add("o/r", &"b".repeat(40), "src");
+    assert!(
+        matches!(&second, Err(LedgerError::InvalidTransition(why)) if why.contains(&repair.id)),
+        "{second:?}"
+    );
+    add("o/other", &red, "src").unwrap();
+
+    // The repair waits for nobody: what works on its paths cannot land before it.
+    let busy = l
+        .add_slice_on(
+            "o/busy",
+            "t",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            &[String::new()],
+            None,
+            1,
+        )
+        .unwrap();
+    l.commission_attempt(&busy.id, 2).unwrap();
+    let urgent = add("o/busy", &red, "src").unwrap();
+    l.commission_attempt(&urgent.id, 2).unwrap();
+
+    // A replacement is an ordinary slice; the replaced repair makes room for a new one.
+    l.record_outcome(
+        &repair.id,
+        Outcome::Superseded {
+            by: vec![held.id.clone()],
+        },
+        3,
+    )
+    .unwrap();
+    assert!(matches!(
+        now_at(&l, &held.id).details,
+        ItemDetails::Slice(sd) if sd.repairs.is_none()
+    ));
+    add("o/r", &red, "src").unwrap();
+}
+
+/// A planner or a builder that calls the ledger runs inside a job: the mark is not theirs.
+#[test]
+fn a_job_cannot_mark_a_repair() {
+    let d = dir("repair-cli");
+    let add = |in_job: bool| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_cida"));
+        c.args([
+            "ledger",
+            "add-slice",
+            "--repo",
+            "o/r",
+            "--zone",
+            "private",
+            "--work-kind",
+            "agentic-coding",
+            "--repairs",
+            &"a".repeat(40),
+            "--state-dir",
+        ])
+        .arg(&d)
+        .env_remove("CIDA_ITEM_ID");
+        if in_job {
+            c.env("CIDA_ITEM_ID", "ord-1");
+        }
+        c.output().expect("cida").status.code()
+    };
+    assert_eq!(add(true), Some(2));
+    assert_eq!(add(false), Some(0));
 }
