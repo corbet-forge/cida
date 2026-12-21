@@ -151,10 +151,11 @@ pub fn swap_sustained_rate(
 }
 
 /// The scope a pause should wait: the youngest verified pause candidate. Pure
-/// selection over reservations (the caller verifies identity): armed, stoppable
-/// (`stop_kib > 0`), not already paused by this guard, not in `pending_kills`.
-/// Youngest by `armed_at` (fallback `granted_at`); tie-break smallest id. Older
-/// workers are deliberately left alone — they are the ones about to finish.
+/// selection over reservations (the caller verifies identity): armed, not
+/// already paused by this guard, not in `pending_kills`, regardless of
+/// `stop_kib` and regardless of class. Youngest by `armed_at` (fallback
+/// `granted_at`); tie-break smallest id. Older workers are deliberately left
+/// alone — they are the ones about to finish.
 /// Identity verification itself is the caller's job: [`Engine`] verifies each
 /// structural candidate youngest-first and pauses the first that passes
 /// (see `pause_youngest_verified`), so an unverifiable youngest scope never
@@ -168,7 +169,6 @@ pub fn select_pause_candidate<'a>(
         .iter()
         .filter(|r| {
             r.state == ResState::Armed
-                && r.stop_kib > 0
                 && !paused_ids.contains(&r.id)
                 && !pending_kill_ids.contains(&r.id)
         })
@@ -1201,15 +1201,14 @@ impl<'a> Engine<'a> {
             .iter()
             .map(|p| p.res.id.clone())
             .collect();
-        // Youngest-first over the structural candidates (armed, stoppable,
-        // not paused/pending), verifying each until one passes: the pick is
-        // the youngest verified factory scope, and no unverifiable scope
-        // masks an older verified one.
+        // Youngest-first over the structural candidates (armed, not paused/pending,
+        // regardless of stop_kib or class), verifying each until one passes:
+        // the pick is the youngest verified factory scope, and no unverifiable
+        // scope masks an older verified one.
         let mut candidates: Vec<Reservation> = table
             .iter()
             .filter(|r| {
                 r.state == ResState::Armed
-                    && r.stop_kib > 0
                     && !paused_ids.contains(&r.id)
                     && !pending_ids.contains(&r.id)
             })
@@ -1224,7 +1223,8 @@ impl<'a> Engine<'a> {
                 .then_with(|| a.id.cmp(&b.id))
         });
         for candidate in candidates {
-            if self.verify(&candidate).is_err() {
+            if let Err(why) = self.verify(&candidate) {
+                self.log_line(&format!("cida-admit: not stopping {}: {why}", candidate.id));
                 continue;
             }
             // A verified candidate exists: this is an actual pause attempt,
@@ -2469,9 +2469,6 @@ mod tests {
 
     fn pause_watcher(w: &World, dry: bool) -> Watcher {
         let mut watcher = pressure_watcher(w, dry);
-        // Pause tests in this slice run under --stop-over-reservation; Slice 02
-        // widens pause candidate eligibility to all armed scopes.
-        watcher.settings.stop_over_reservation = true;
         // Short windows/cooldown so tests advance the clock by seconds.
         watcher.settings.guard_swapin_gate_per_s = 1000.0;
         watcher.settings.guard_swapin_window_s = 60;
@@ -2846,10 +2843,11 @@ mod tests {
     }
 
     #[test]
-    fn sustained_swap_never_pauses_unverifiable_or_unstoppable_scopes() {
-        // Unstoppable (stop_kib = 0) youngest: skipped; the older stoppable one
-        // is not paused either this wake (youngest-only policy).
-        let w = World::new("pause-skip");
+    fn sustained_swap_pauses_youngest_even_with_zero_stop_kib() {
+        // Widened pause candidate rule (Slice 02): stop_kib = 0 never excludes
+        // an armed scope from sustained-swap pause. A youngest scope with
+        // stop_kib = 0 is paused; the older scope is left alone to finish.
+        let w = World::new("pause-zero-stop-kib");
         meminfo(&w, 512 * 1024);
         let gib = 1024u64 * 1024;
         let (cg_a, ino_a, _) = w.make_scope(&"a".repeat(32), gib * 1024);
@@ -2866,7 +2864,7 @@ mod tests {
         ra.armed_at = Some(1000);
         let mut rb = w.armed(
             &"b".repeat(32),
-            "builder",
+            "compile",
             2 * gib,
             0,
             &cg_b,
@@ -2890,14 +2888,10 @@ mod tests {
         clock.advance(10);
         write_swap_reading(&w, 72_000, 0, 5.0);
         eng.guard_pass(&table);
-        // rb is not stoppable, so it is not a candidate; ra is older and the
-        // policy pauses the youngest candidate only — but with rb excluded,
-        // ra IS the youngest candidate. It is verified and stoppable, so it
-        // is paused. Pin that: an unstoppable scope never blocks the pause.
         assert_eq!(
             units.kill_calls(),
-            vec![(ra.unit.clone(), Signal::Stop)],
-            "{:?}",
+            vec![(rb.unit.clone(), Signal::Stop)],
+            "youngest armed scope (even with stop_kib=0) must be paused: {:?}",
             units.kill_calls()
         );
     }
@@ -3226,10 +3220,10 @@ mod tests {
     }
 
     #[test]
-    fn pause_candidate_skips_unstoppable_pending_paused_and_empty() {
+    fn pause_candidate_includes_zero_stop_kib_and_skips_pending_paused_empty() {
         let w = World::new("pause-candidate-skip");
-        let mut unstoppable = w.armed(&"a".repeat(32), "builder", 1024 * 1024, 0, "/x", 1, "i");
-        unstoppable.armed_at = Some(9000);
+        let mut zero_stop = w.armed(&"a".repeat(32), "compile", 1024 * 1024, 0, "/x", 1, "i");
+        zero_stop.armed_at = Some(9000);
         let mut pending = w.armed(
             &"b".repeat(32),
             "builder",
@@ -3240,7 +3234,7 @@ mod tests {
             "i",
         );
         pending.state = ResState::Pending;
-        pending.armed_at = Some(9000);
+        pending.armed_at = Some(9800);
         let mut already = w.armed(
             &"c".repeat(32),
             "builder",
@@ -3251,14 +3245,37 @@ mod tests {
             "i",
         );
         already.armed_at = Some(9500);
-        let table = vec![unstoppable, pending, already.clone()];
+        let mut pending_kill = w.armed(
+            &"f".repeat(32),
+            "builder",
+            1024 * 1024,
+            2048 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        pending_kill.armed_at = Some(9600);
+        let table = vec![
+            zero_stop.clone(),
+            pending.clone(),
+            already.clone(),
+            pending_kill.clone(),
+        ];
         let mut paused_ids = std::collections::HashSet::new();
         paused_ids.insert(already.id.clone());
+        let mut pending_kill_ids = std::collections::HashSet::new();
+        pending_kill_ids.insert(pending_kill.id.clone());
         let none = std::collections::HashSet::new();
         assert_eq!(
-            select_pause_candidate(&table, &paused_ids, &none),
-            None,
-            "unstoppable, pending and already-paused are all skipped"
+            select_pause_candidate(&table, &paused_ids, &pending_kill_ids).map(|r| r.id.as_str()),
+            Some(zero_stop.id.as_str()),
+            "armed zero-stop_kib compile scope is eligible while pending, paused and pending_kills are skipped"
+        );
+        // When only pending, already-paused, or pending_kills remain, None is returned.
+        let excluded_only = vec![pending, already, pending_kill];
+        assert_eq!(
+            select_pause_candidate(&excluded_only, &paused_ids, &pending_kill_ids),
+            None
         );
         assert_eq!(select_pause_candidate(&[], &none, &none), None);
         // Youngest by armed_at, tie-break smallest id.
@@ -4622,6 +4639,413 @@ mod tests {
         assert!(
             text.contains("cannot read stops events file"),
             "the unreadable file is logged at startup:\n{text}"
+        );
+    }
+
+    #[test]
+    fn default_mode_pauses_armed_compile_scope_with_zero_stop_kib() {
+        let w = World::new("default-pause-compile");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let id = "a".repeat(32);
+        let (cg, ino, _) = w.make_scope(&id, gib * 1024);
+        let mut rc = w.armed(&id, "compile", 4 * gib, 0, &cg, ino, "inv-c");
+        rc.armed_at = Some(5000);
+        rc.work_id = Some("compile-1".to_string());
+        w.save(vec![rc.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&rc.unit, w.facts_for(&rc));
+        let watcher = pause_watcher(&w, false);
+        assert!(!watcher.settings.stop_over_reservation);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(rc.unit.clone(), Signal::Stop)],
+            "{:?}",
+            units.kill_calls()
+        );
+        assert!(eng.paused.contains_key(&rc.id));
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why, StopReason::PausedActiveSwap);
+        assert_eq!(events[0].id, rc.id);
+        assert_eq!(events[0].class, "compile");
+        assert!(!events[0].requeued && !events[0].restart_blocked);
+        assert!(requeue::peek_requeue(&w.state).is_empty());
+        let left = reservations::peek_reservations(&w.state, "boot-test");
+        assert_eq!(left.items.len(), 1);
+        assert_eq!(left.items[0].state, ResState::Armed);
+    }
+
+    #[test]
+    fn youngest_compile_over_older_builder_pauses_compile_only() {
+        let w = World::new("youngest-compile-wins");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg_b, ino_b, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let (cg_c, ino_c, _) = w.make_scope(&"b".repeat(32), gib * 1024);
+        let mut rb = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_b,
+            ino_b,
+            "inv-b",
+        );
+        rb.armed_at = Some(1000);
+        let mut rc = w.armed(
+            &"b".repeat(32),
+            "compile",
+            4 * gib,
+            0,
+            &cg_c,
+            ino_c,
+            "inv-c",
+        );
+        rc.armed_at = Some(2000);
+        w.save(vec![rb.clone(), rc.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&rb.unit, w.facts_for(&rb));
+        units.set(&rc.unit, w.facts_for(&rc));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls(), vec![(rc.unit.clone(), Signal::Stop)]);
+        assert!(eng.paused.contains_key(&rc.id));
+        assert!(!eng.paused.contains_key(&rb.id));
+    }
+
+    #[test]
+    fn unverifiable_youngest_logs_not_stopping_skips_to_verified_and_arms_cooldown_once() {
+        for (name, young_class, old_class, old_stop) in [
+            (
+                "unverif-compile-young",
+                "compile",
+                "builder",
+                3 * 1024 * 1024,
+            ),
+            ("unverif-builder-young", "builder", "compile", 0),
+        ] {
+            let w = World::new(name);
+            meminfo(&w, 512 * 1024);
+            let gib = 1024u64 * 1024;
+            let (cg_old, ino_old, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+            let (cg_young, ino_young, _) = w.make_scope(&"b".repeat(32), gib * 1024);
+            let mut r_old = w.armed(
+                &"a".repeat(32),
+                old_class,
+                2 * gib,
+                old_stop,
+                &cg_old,
+                ino_old,
+                "inv-old",
+            );
+            r_old.armed_at = Some(1000);
+            let mut r_young = w.armed(
+                &"b".repeat(32),
+                young_class,
+                2 * gib,
+                0,
+                &cg_young,
+                ino_young,
+                "inv-young",
+            );
+            r_young.armed_at = Some(2000);
+            w.save(vec![r_old.clone(), r_young.clone()]);
+            let mut units = FakeUnits::new();
+            units.set(&r_old.unit, w.facts_for(&r_old)); // young deliberately has no facts
+            let watcher = pause_watcher(&w, false);
+            let mut log: Vec<u8> = Vec::new();
+            let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+            let table = eng.load();
+            write_swap_reading(&w, 0, 0, 5.0);
+            eng.guard_pass(&table);
+            clock.advance(50);
+            write_swap_reading(&w, 60_000, 0, 5.0);
+            eng.guard_pass(&table);
+            clock.advance(10);
+            write_swap_reading(&w, 72_000, 0, 5.0);
+            eng.guard_pass(&table);
+            assert_eq!(
+                units.kill_calls(),
+                vec![(r_old.unit.clone(), Signal::Stop)],
+                "{name}: {:?}",
+                units.kill_calls()
+            );
+            assert!(eng.last_pause_at.is_some(), "{name}: cooldown armed");
+            let first_pause_at = eng.last_pause_at;
+            // Inside cooldown: next wake pauses nothing and leaves last_pause_at unchanged.
+            clock.advance(30);
+            write_swap_reading(&w, 108_000, 0, 5.0);
+            eng.guard_pass(&table);
+            assert_eq!(units.kill_calls().len(), 1, "{name}");
+            assert_eq!(eng.last_pause_at, first_pause_at, "{name}");
+            let text = String::from_utf8_lossy(&log).into_owned();
+            let not_stopping_lines: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains(&format!("not stopping {}", r_young.id)))
+                .collect();
+            assert_eq!(
+                not_stopping_lines.len(),
+                1,
+                "{name}: expected one not stopping line for unverifiable youngest:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn paused_and_pending_kills_compile_scopes_excluded_and_cooldown_holds() {
+        let w = World::new("excluded-compile-cooldown");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg_a, ino_a, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let (cg_b, ino_b, _) = w.make_scope(&"b".repeat(32), gib * 1024);
+        let (cg_c, ino_c, _) = w.make_scope(&"c".repeat(32), gib * 1024);
+        let mut ra = w.armed(
+            &"a".repeat(32),
+            "compile",
+            4 * gib,
+            0,
+            &cg_a,
+            ino_a,
+            "inv-a",
+        );
+        ra.armed_at = Some(1000);
+        let mut rb = w.armed(
+            &"b".repeat(32),
+            "compile",
+            4 * gib,
+            0,
+            &cg_b,
+            ino_b,
+            "inv-b",
+        );
+        rb.armed_at = Some(2000);
+        let mut rc = w.armed(
+            &"c".repeat(32),
+            "compile",
+            4 * gib,
+            0,
+            &cg_c,
+            ino_c,
+            "inv-c",
+        );
+        rc.armed_at = Some(3000);
+        w.save(vec![ra.clone(), rb.clone(), rc.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        units.set(&rc.unit, w.facts_for(&rc));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let now = eng.now();
+        // Mark rc as pending_kills and rb as already paused.
+        eng.pending_kills.push(PendingKill {
+            res: rc.clone(),
+            usage_kib: 0,
+            samples: 1,
+            deadline: now + Duration::from_secs(60),
+        });
+        eng.paused.insert(
+            rb.id.clone(),
+            PausedInfo {
+                unit: rb.unit.clone(),
+                ts: now,
+                work_id: None,
+                class: "compile".to_string(),
+                repo: None,
+                committed_kib: 0,
+            },
+        );
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls(), vec![(ra.unit.clone(), Signal::Stop)]);
+        // Second wake inside cooldown pauses nothing more.
+        clock.advance(30);
+        write_swap_reading(&w, 108_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls().len(), 1);
+    }
+
+    #[test]
+    fn quiet_swap_resumes_paused_compile_scope_and_recovers_across_restart() {
+        let w = World::new("resume-recover-compile");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg, ino, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let mut rc = w.armed(&"a".repeat(32), "compile", 4 * gib, 0, &cg, ino, "inv-c");
+        rc.armed_at = Some(1000);
+        w.save(vec![rc.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&rc.unit, w.facts_for(&rc));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls(), vec![(rc.unit.clone(), Signal::Stop)]);
+        // Quiet swap resumes it.
+        clock.advance(50);
+        write_swap_reading(&w, 60_010, 0, 0.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![
+                (rc.unit.clone(), Signal::Stop),
+                (rc.unit.clone(), Signal::Cont),
+            ]
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
+
+        // Recovered-pause path: pause again, then construct a fresh Engine over
+        // the same state dir and verify quiet swap resumes the recovered compile scope.
+        clock.advance(100);
+        write_swap_reading(&w, 60_010, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 120_010, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls().len(), 3);
+
+        let mut units2 = FakeUnits::new();
+        units2.set(&rc.unit, w.facts_for(&rc));
+        let mut log2: Vec<u8> = Vec::new();
+        let (mut eng2, _clock2) = guard_engine(&w, &watcher, &units2, &mut log2);
+        assert!(eng2.paused.contains_key(&rc.id));
+        write_swap_reading(&w, 120_010, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng2.run_once(&mut waiter, false);
+        assert_eq!(units2.kill_calls(), vec![(rc.unit.clone(), Signal::Cont)]);
+        assert!(!eng2.paused.contains_key(&rc.id));
+    }
+
+    #[test]
+    fn select_pause_candidate_matches_engine_including_zero_stop_kib() {
+        let w = World::new("pause-parity");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg_a, ino_a, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let (cg_b, ino_b, _) = w.make_scope(&"b".repeat(32), gib * 1024);
+        let mut ra = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_a,
+            ino_a,
+            "inv-a",
+        );
+        ra.armed_at = Some(1000);
+        let mut rb = w.armed(
+            &"b".repeat(32),
+            "compile",
+            4 * gib,
+            0,
+            &cg_b,
+            ino_b,
+            "inv-b",
+        );
+        rb.armed_at = Some(2000);
+        let mut pending = w.armed(&"c".repeat(32), "check", 2 * gib, 0, "/x", 1, "inv-c");
+        pending.state = ResState::Pending;
+        pending.armed_at = Some(9000);
+        let table = vec![ra.clone(), rb.clone(), pending];
+        w.save(table.clone());
+
+        let none = std::collections::HashSet::new();
+        assert_eq!(select_pause_candidate(&[], &none, &none), None);
+        let pure_pick = select_pause_candidate(&table, &none, &none)
+            .map(|r| r.id.clone())
+            .expect("pure candidate");
+
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let snap = snap_now(5.0);
+        let now = eng.now();
+        let paused = eng.pause_youngest_verified(&table, 1500.0, &snap, now);
+        assert!(paused);
+        let engine_picks: Vec<String> = eng.paused.keys().cloned().collect();
+        assert_eq!(engine_picks, vec![pure_pick.clone()]);
+        assert_eq!(pure_pick, rb.id);
+    }
+
+    #[test]
+    fn dry_run_and_cold_once_with_compile_scope() {
+        let w = World::new("dry-once-compile");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg, ino, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let mut rc = w.armed(&"a".repeat(32), "compile", 4 * gib, 0, &cg, ino, "inv-c");
+        rc.armed_at = Some(1000);
+        w.save(vec![rc.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&rc.unit, w.facts_for(&rc));
+
+        // Cold --once pauses nothing.
+        let watcher_real = pause_watcher(&w, false);
+        let mut log_once: Vec<u8> = Vec::new();
+        let (mut eng_once, _) = guard_engine(&w, &watcher_real, &units, &mut log_once);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        let mut waiter = FakeWaiter::new();
+        eng_once.run_once(&mut waiter, false);
+        assert!(units.kill_calls().is_empty());
+        assert!(!w.state.join("stops.jsonl").exists());
+
+        // Dry-run sustained active swap logs would pause, signals nothing, writes no event.
+        let watcher_dry = pause_watcher(&w, true);
+        let mut log_dry: Vec<u8> = Vec::new();
+        let (mut eng_dry, clock_dry) = guard_engine(&w, &watcher_dry, &units, &mut log_dry);
+        let table = eng_dry.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng_dry.guard_pass(&table);
+        clock_dry.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng_dry.guard_pass(&table);
+        assert!(units.kill_calls().is_empty());
+        assert!(!w.state.join("stops.jsonl").exists());
+        assert!(eng_dry.paused.is_empty());
+        let dry_text = String::from_utf8_lossy(&log_dry);
+        assert!(
+            dry_text.contains(&format!("would pause {}", rc.unit)),
+            "{dry_text}"
         );
     }
 }
