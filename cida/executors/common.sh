@@ -33,6 +33,19 @@ result() {
 
 backoff() { sleep "$BACKOFF"; }
 
+# claude_session <dir> <prompt-file> <out.json> <err> <args...>: one new headless session in <dir>.
+# A session started from inside another Claude Code session must not inherit its identity.
+claude_session() {
+  local dir=$1 prompt=$2 out=$3 err=$4
+  shift 4
+  (
+    cd "$dir"
+    unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT \
+      CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS CLAUDE_EFFORT
+    exec "${CIDA_CLAUDE_CMD:-claude}" -p --output-format json --strict-mcp-config "$@" < "$prompt"
+  ) > "$out" 2> "$err"
+}
+
 # The bare repository that keeps every built commit under refs/cida/ (never a forge).
 keep_repo() {
   mkdir -p "$(dirname "$KEEP")"

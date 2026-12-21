@@ -82,6 +82,7 @@ fn setup_review(ledger: &Ledger, base: &str, tip: &str, maker: &str) -> (String,
         .record_outcome(
             &att,
             Outcome::Passed {
+                builder_session: None,
                 base_commit: None,
                 commit_id: tip.to_string(),
                 commit_ref: format!("refs/cida/attempts/{att}"),
@@ -104,6 +105,7 @@ fn setup_check(ledger: &Ledger, base: &str, tip: &str) -> (String, String, Strin
         .record_outcome(
             &rev,
             Outcome::Land {
+                reviewer_session: None,
                 reviewer: "reviewer-b".to_string(),
                 reviewer_maker: "maker-b".to_string(),
                 reviewed_base: base.to_string(),
@@ -401,6 +403,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &att,
                 Outcome::Passed {
+                    builder_session: None,
                     base_commit: None,
                     commit_id: "tip0002".into(),
                     commit_ref: String::new(), // auto-populated immutable ref
@@ -619,6 +622,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &rev,
                 Outcome::Land {
+                    reviewer_session: None,
                     reviewer: "rev-a".into(),
                     reviewer_maker: "maker-a".into(),
                     reviewed_base: "base1".into(),
@@ -633,6 +637,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &rev,
                 Outcome::Land {
+                    reviewer_session: None,
                     reviewer: "rev-b".into(),
                     reviewer_maker: "maker-b".into(),
                     reviewed_base: "base1".into(),
@@ -647,6 +652,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &rev,
                 Outcome::Land {
+                    reviewer_session: None,
                     reviewer: "rev-b".into(),
                     reviewer_maker: "maker-b".into(),
                     reviewed_base: "base1".into(),
@@ -676,6 +682,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &rev1,
                 Outcome::Fix {
+                    reviewer_session: None,
                     reviewer: "rev-b".into(),
                     reviewer_maker: "maker-b".into(),
                     feedback: "handle empty input".into(),
@@ -699,6 +706,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &repair_att.id,
                 Outcome::Passed {
+                    builder_session: None,
                     base_commit: None,
                     commit_id: "tip2".into(),
                     commit_ref: format!("refs/cida/attempts/{}", repair_att.id),
@@ -1380,6 +1388,7 @@ fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
         .record_outcome(
             &rev,
             Outcome::Fix {
+                reviewer_session: None,
                 reviewer: "reviewer-b".to_string(),
                 reviewer_maker: "maker-b".to_string(),
                 feedback: "please fix".to_string(),
@@ -1415,6 +1424,7 @@ fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
         .record_outcome(
             &retry.id,
             Outcome::Passed {
+                builder_session: None,
                 commit_id: "tip2".to_string(),
                 commit_ref: String::new(),
                 base_commit: Some("main2".to_string()),
@@ -1432,4 +1442,150 @@ fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
         (rd.base_commit.as_str(), rd.tip_commit.as_str()),
         ("main2", "tip2")
     );
+}
+
+/// Pass the attempt of a fresh slice in `order` and return the review it creates.
+fn review_in_order(ledger: &Ledger, order: &str, builder_session: Option<&str>) -> String {
+    let slice = ledger
+        .add_slice(
+            "corbet-forge/cida",
+            "s",
+            Some(order),
+            None,
+            &[],
+            Some("base1"),
+            None,
+            101,
+        )
+        .expect("slice");
+    let att = ledger.commission_attempt(&slice.id, 102).expect("attempt");
+    let res = ledger
+        .record_outcome(
+            &att.id,
+            Outcome::Passed {
+                commit_id: "tip1".into(),
+                commit_ref: String::new(),
+                base_commit: None,
+                builder: Some("builder".into()),
+                builder_maker: Some("maker-a".into()),
+                builder_session: builder_session.map(str::to_string),
+                peak_kib: None,
+            },
+            103,
+        )
+        .expect("passed");
+    res.created[0].id.clone()
+}
+
+fn verdict(maker: &str, session: Option<&str>, fix: bool) -> Outcome {
+    if fix {
+        Outcome::Fix {
+            reviewer: "r".into(),
+            reviewer_maker: maker.into(),
+            feedback: "no".into(),
+            reviewer_session: session.map(str::to_string),
+        }
+    } else {
+        Outcome::Land {
+            reviewer: "r".into(),
+            reviewer_maker: maker.into(),
+            reviewed_base: "base1".into(),
+            reviewed_tip: "tip1".into(),
+            reviewer_session: session.map(str::to_string),
+        }
+    }
+}
+
+/// `None` means accepted; otherwise which refusal.
+fn refusal(result: Result<cida::ledger::OutcomeResult, LedgerError>) -> Option<&'static str> {
+    match result {
+        Ok(_) => None,
+        Err(LedgerError::SameSessionReview { .. }) => Some("session"),
+        Err(LedgerError::SameMakerReview { .. }) => Some("maker"),
+        Err(other) => panic!("unexpected: {other}"),
+    }
+}
+
+#[test]
+fn review_independence_is_judged_by_session_and_maker() {
+    let dir = temp_dir("independence");
+    let ledger = Ledger::open(&dir);
+    let order = ledger
+        .add_order("corbet-forge/cida", "o", None, 100)
+        .expect("order")
+        .id;
+    let (a, b) = (Some("session-a"), Some("session-b"));
+    for (builder, maker, reviewer, expected) in [
+        (a, "maker-a", b, None),
+        (a, "maker-b", b, None),
+        (a, "maker-a", a, Some("session")),
+        (a, "maker-b", a, Some("session")),
+        (None, "maker-a", b, Some("maker")),
+        (a, "maker-a", None, Some("maker")),
+        (None, "maker-a", None, Some("maker")),
+        (a, "maker-a", Some(" "), Some("maker")),
+        (None, "maker-b", None, None),
+    ] {
+        for fix in [false, true] {
+            let review = review_in_order(&ledger, &order, builder);
+            let got = refusal(ledger.record_outcome(&review, verdict(maker, reviewer, fix), 110));
+            assert_eq!(got, expected, "{builder:?} {maker} {reviewer:?} fix={fix}");
+        }
+    }
+}
+
+#[test]
+fn an_order_may_demand_another_maker_also_after_a_replan() {
+    let dir = temp_dir("strict");
+    let ledger = Ledger::open(&dir);
+    let order = ledger
+        .add_order("corbet-forge/cida", "critical", None, 100)
+        .expect("order")
+        .id;
+    ledger
+        .set_order_require_other_maker(&order, true, 100)
+        .expect("set");
+    let (a, b) = (Some("session-a"), Some("session-b"));
+    let review = review_in_order(&ledger, &order, a);
+    for fix in [false, true] {
+        let got = refusal(ledger.record_outcome(&review, verdict("maker-a", b, fix), 110));
+        assert_eq!(got, Some("maker"));
+    }
+    let got = refusal(ledger.record_outcome(&review, verdict("maker-b", b, false), 111));
+    assert_eq!(got, None);
+
+    // Three failed builds make a replan order; slices planned under it stay critical.
+    let slice = ledger
+        .add_slice(
+            "corbet-forge/cida",
+            "hard",
+            Some(&order),
+            None,
+            &[],
+            None,
+            None,
+            120,
+        )
+        .expect("slice");
+    let mut attempt = ledger.commission_attempt(&slice.id, 121).expect("att").id;
+    let mut replan = None;
+    for _ in 0..3 {
+        let res = ledger
+            .record_outcome(
+                &attempt,
+                Outcome::Failed {
+                    class: FailureClass::Build,
+                    reason: "x".into(),
+                },
+                122,
+            )
+            .expect("failed");
+        attempt = res.created[0].id.clone();
+        replan = Some(res.created[0].clone());
+    }
+    let replan = replan.expect("replan");
+    assert_eq!(replan.kind, ItemKind::Order);
+    let review = review_in_order(&ledger, &replan.id, a);
+    let got = refusal(ledger.record_outcome(&review, verdict("maker-a", b, false), 130));
+    assert_eq!(got, Some("maker"));
 }

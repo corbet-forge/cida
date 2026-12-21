@@ -483,6 +483,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                 reviewer_maker,
                 reviewed_base,
                 reviewed_tip,
+                reviewer_session,
             },
         ) => {
             if reviewer.trim().is_empty() || reviewer_maker.trim().is_empty() {
@@ -499,16 +500,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                         got_tip: reviewed_tip.clone(),
                     });
                 }
-                if let Some(bm) = &rev.builder_maker {
-                    if !bm.trim().is_empty()
-                        && bm.trim().eq_ignore_ascii_case(reviewer_maker.trim())
-                    {
-                        return Err(LedgerError::SameMakerReview {
-                            builder_maker: bm.clone(),
-                            reviewer_maker: reviewer_maker.clone(),
-                        });
-                    }
-                }
+                check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
             }
             Ok(RuleTrigger::ReviewLand)
         }
@@ -517,6 +509,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             Outcome::Fix {
                 reviewer,
                 reviewer_maker,
+                reviewer_session,
                 ..
             },
         ) => {
@@ -524,6 +517,9 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                 return Err(LedgerError::InvalidInput(
                     "review fix requires non-empty reviewer and reviewer_maker".to_string(),
                 ));
+            }
+            if let ItemDetails::Review(rev) = &item.details {
+                check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
             }
             Ok(RuleTrigger::ReviewFix)
         }
@@ -558,6 +554,44 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             other.label(),
             kind.as_str()
         ))),
+    }
+}
+
+/// The builder's maker when the reviewer's is the same one.
+pub fn shared_maker<'a>(review: &'a ReviewDetails, reviewer_maker: &str) -> Option<&'a str> {
+    review
+        .builder_maker
+        .as_deref()
+        .filter(|m| !m.trim().is_empty() && m.trim().eq_ignore_ascii_case(reviewer_maker.trim()))
+}
+
+/// Independence is judged by the session: nobody reviews their own session's work, and one
+/// maker may review itself only when two session ids prove that the sessions differ.
+fn check_independence(
+    review: &ReviewDetails,
+    reviewer_maker: &str,
+    reviewer_session: Option<&str>,
+) -> Result<(), LedgerError> {
+    let known = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let builder = known(review.builder_session.as_deref());
+    let reviewer = known(reviewer_session);
+    if let (Some(b), Some(r)) = (&builder, &reviewer) {
+        if b.eq_ignore_ascii_case(r) {
+            return Err(LedgerError::SameSessionReview { session: r.clone() });
+        }
+    }
+    match shared_maker(review, reviewer_maker) {
+        Some(maker) if builder.is_none() || reviewer.is_none() => {
+            Err(LedgerError::SameMakerReview {
+                builder_maker: maker.to_string(),
+                reviewer_maker: reviewer_maker.to_string(),
+            })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -598,6 +632,12 @@ pub fn build_single_successor(
         | SuccessorAction::SupersededByNamedSlices => None,
 
         SuccessorAction::CreateReview => {
+            let builder_session = match outcome {
+                Outcome::Passed {
+                    builder_session, ..
+                } => builder_session.clone(),
+                _ => None,
+            };
             let (commit_id, commit_ref, builder_maker, resolved_base) = match outcome {
                 Outcome::Passed {
                     commit_id,
@@ -630,6 +670,7 @@ pub fn build_single_successor(
                     tip_commit: commit_id,
                     commit_ref: Some(commit_ref),
                     builder_maker: inherited_maker,
+                    builder_session,
                     reviewer: None,
                     reviewer_maker: None,
                     repair_round: 0,
@@ -722,6 +763,8 @@ pub fn build_single_successor(
                     plan_empty: false,
                     commissioned_slices: Vec::new(),
                     replan_of: Some(target_slice),
+                    // Inherited through the parent order (see `order_requires_other_maker`).
+                    require_other_maker: false,
                 }),
             ))
         }
@@ -794,6 +837,7 @@ pub fn build_single_successor(
                     tip_commit: rev.tip_commit.clone(),
                     commit_ref: rev.commit_ref.clone(),
                     builder_maker: rev.builder_maker.clone(),
+                    builder_session: rev.builder_session.clone(),
                     reviewer: None,
                     reviewer_maker: None,
                     repair_round: rev.repair_round,

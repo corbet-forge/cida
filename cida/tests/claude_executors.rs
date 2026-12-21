@@ -19,6 +19,21 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 const STANDIN: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 prompt=$(cat)
+case $prompt in
+  "Review the change"*)
+    m=$(($(cat "$STANDIN_DIR/reviews" 2>/dev/null || echo 0) + 1))
+    echo "$m" > "$STANDIN_DIR/reviews"
+    echo "$*" > "$STANDIN_DIR/review-argv.$m"
+    printf '%s\n' "$prompt" > "$STANDIN_DIR/review-prompt.$m"
+    session=review-$m
+    # On request the first review claims the builder's session, or none.
+    case ${STANDIN_MODE:-}:$m in
+      review-same-session:1) session=build-1 ;;
+      review-no-session:1) session= ;;
+    esac
+    printf '{"is_error":false,"result":"LAND","session_id":"%s"}\n' "$session"
+    exit 0 ;;
+esac
 n=$(($(cat "$STANDIN_DIR/count" 2>/dev/null || echo 0) + 1))
 echo "$n" > "$STANDIN_DIR/count"
 echo "$*" > "$STANDIN_DIR/argv.$n"
@@ -47,7 +62,7 @@ case ${STANDIN_MODE:-}:$n in
 esac
 case ${STANDIN_MODE:-}:$n in dirty-first:1) echo left > left-over.txt ;; esac
 [ "$n" != 1 ] || touch "$STANDIN_DIR/first-committed"
-echo '{"is_error":false,"result":"committed"}'
+echo "{\"is_error\":false,\"result\":\"committed\",\"session_id\":\"build-$n\"}"
 "#;
 
 struct Rig {
@@ -574,4 +589,65 @@ fn publishing_that_leaves_main_unchanged_is_not_landed() {
         ),
         "{outcomes:?}"
     );
+}
+
+#[test]
+fn default_reviewer_is_a_fresh_claude_session_and_may_land_claude_work() {
+    let mut rig = Rig::new("claude-reviewer");
+    rig.set("CIDA_REVIEW_CMD", "");
+    let initial = rig.main_tip();
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let argv = rig.standin_file("review-argv.1");
+    for part in [
+        "--model claude-opus-5-6 --effort medium",
+        "--restricted",
+        "--tools Read,Glob,Grep",
+    ] {
+        assert!(argv.contains(part), "{argv}");
+    }
+    assert!(
+        !argv.contains("--resume") && !argv.contains("--continue"),
+        "{argv}"
+    );
+    let prompt = rig.standin_file("review-prompt.1");
+    assert!(
+        prompt.contains(&format!("{initial}..{}", rig.main_tip())),
+        "{prompt}"
+    );
+    assert!(prompt.contains("add a work file"), "{prompt}");
+    // Nothing the builder said reaches the reviewer.
+    assert!(!prompt.contains("committed"), "{prompt}");
+    let review = &rig.items(ItemKind::Review)[0];
+    let ItemDetails::Review(details) = &review.details else {
+        panic!("review");
+    };
+    assert_eq!(details.builder_session.as_deref(), Some("build-1"));
+    assert!(
+        matches!(&review.outcome, Some(Outcome::Land { reviewer_maker, reviewer_session, .. })
+            if reviewer_maker == "anthropic" && reviewer_session.as_deref() == Some("review-1")),
+        "{:?}",
+        review.outcome
+    );
+}
+
+#[test]
+fn a_review_from_the_builders_session_or_without_one_is_refused() {
+    for mode in ["review-same-session", "review-no-session"] {
+        let mut rig = Rig::new(mode);
+        rig.set("CIDA_REVIEW_CMD", "");
+        rig.set("STANDIN_MODE", mode);
+        let slice = rig.add_slice();
+        rig.run();
+
+        rig.assert_landed(&slice);
+        let outcomes = rig.outcomes(ItemKind::Review);
+        assert_eq!(outcomes.len(), 2, "{mode}: {outcomes:?}");
+        assert!(
+            matches!(&outcomes[0], Outcome::Invalid { .. }),
+            "{mode}: {outcomes:?}"
+        );
+    }
 }

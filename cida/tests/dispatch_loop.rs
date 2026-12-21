@@ -1298,6 +1298,7 @@ fn smaller_job_runs_while_large_job_is_held_and_config_validates() {
         .record_outcome(
             &att1.id,
             Outcome::Passed {
+                builder_session: None,
                 base_commit: None,
                 commit_id: "tip1".into(),
                 commit_ref: "refs/cida/attempts/att1".into(),

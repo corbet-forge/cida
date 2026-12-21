@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 const USAGE: &str = "\
 usage: cida ledger <subcommand> [options]
-  add-order --repo <org/repo> [--title <text>] [--id <id>] [--state-dir <dir>] [--json]
+  add-order --repo <org/repo> [--title <text>] [--id <id>] [--require-other-maker] [--state-dir <dir>] [--json]
   add-slice --repo <org/repo> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
   show <item-id> [--state-dir <dir>] [--json]
   list [--state <waiting|ready|running|held|terminal>] [--kind <order|slice|attempt|review|check|landing>] [--repo <org/repo>] [--order <order-id>] [--state-dir <dir>] [--json]
@@ -103,6 +103,7 @@ fn cmd_add_order(args: &[String]) -> i32 {
     let mut state_dir = None;
     let mut json = false;
 
+    let mut require_other_maker = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -123,6 +124,7 @@ fn cmd_add_order(args: &[String]) -> i32 {
                 Err(c) => return c,
             },
             "--json" => json = true,
+            "--require-other-maker" => require_other_maker = true,
             other => {
                 eprintln!("cida ledger add-order: unexpected argument '{other}'");
                 return 2;
@@ -137,7 +139,16 @@ fn cmd_add_order(args: &[String]) -> i32 {
     };
     let title = title.unwrap_or_else(|| format!("work order for {repo}"));
     let ledger = open_ledger(state_dir);
-    match ledger.add_order(&repo, &title, explicit_id.as_deref(), current_epoch()) {
+    let added = ledger
+        .add_order(&repo, &title, explicit_id.as_deref(), current_epoch())
+        .and_then(|item| {
+            if require_other_maker {
+                ledger.set_order_require_other_maker(&item.id, true, current_epoch())
+            } else {
+                Ok(item)
+            }
+        });
+    match added {
         Ok(item) => {
             if json {
                 print_json(&item)
@@ -1021,6 +1032,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
     let mut reviewer_maker = None;
     let mut reviewed_base = None;
     let mut reviewed_tip = None;
+    let mut session = None;
     let mut feedback = None;
     let mut log = None;
     let mut refusal = None;
@@ -1074,6 +1086,10 @@ fn cmd_outcome(args: &[String]) -> i32 {
             },
             "--tip" => match next_val(args, &mut i, "--tip") {
                 Ok(v) => reviewed_tip = Some(v),
+                Err(c) => return c,
+            },
+            "--session" => match next_val(args, &mut i, "--session") {
+                Ok(v) => session = Some(v),
                 Err(c) => return c,
             },
             "--feedback" => match next_val(args, &mut i, "--feedback") {
@@ -1132,6 +1148,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
             base_commit: reviewed_base,
             builder,
             builder_maker,
+            builder_session: session,
             peak_kib: None,
         },
         "failed" => {
@@ -1155,11 +1172,13 @@ fn cmd_outcome(args: &[String]) -> i32 {
             reviewer_maker: reviewer_maker.unwrap_or_default(),
             reviewed_base: reviewed_base.unwrap_or_default(),
             reviewed_tip: reviewed_tip.unwrap_or_default(),
+            reviewer_session: session,
         },
         "fix" => Outcome::Fix {
             reviewer: reviewer.unwrap_or_default(),
             reviewer_maker: reviewer_maker.unwrap_or_default(),
             feedback: feedback.unwrap_or_default(),
+            reviewer_session: session,
         },
         "invalid" => Outcome::Invalid {
             reason: reason.unwrap_or_else(|| "invalid review".to_string()),

@@ -1255,6 +1255,7 @@ pub fn scan_stopgap_dir(
                                 tip_commit: commit_id.clone(),
                                 commit_ref: None,
                                 builder_maker: builder,
+                                builder_session: None,
                                 reviewer: None,
                                 reviewer_maker: None,
                                 repair_round: 0,
@@ -1414,6 +1415,7 @@ pub fn scan_stopgap_dir(
                 plan_empty: ord.latest_plan_empty,
                 commissioned_slices: ord.commissioned_slice_ids,
                 replan_of: None,
+                require_other_maker: false,
             }),
         });
     }

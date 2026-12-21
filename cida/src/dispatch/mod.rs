@@ -524,11 +524,13 @@ impl Dispatcher {
                     }
                 }
             }
-            Err(LedgerError::SameMakerReview { .. } | LedgerError::ReviewedTipMismatch { .. })
-                if job.kind == ItemKind::Review =>
-            {
+            Err(
+                LedgerError::SameMakerReview { .. }
+                | LedgerError::SameSessionReview { .. }
+                | LedgerError::ReviewedTipMismatch { .. },
+            ) if job.kind == ItemKind::Review => {
                 let invalid_reason =
-                    "review verdict rejected by ledger guard (same maker or tip mismatch)"
+                    "review verdict rejected by ledger guard (reviewer not independent or tip mismatch)"
                         .to_string();
                 let _ = self.ledger.record_outcome_with_peak(
                     &job.item_id,

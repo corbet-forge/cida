@@ -234,6 +234,9 @@ pub enum Outcome {
         builder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         builder_maker: Option<String>,
+        /// Session that built the commit; a review from the same session is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        builder_session: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peak_kib: Option<u64>,
     },
@@ -247,12 +250,16 @@ pub enum Outcome {
         reviewer_maker: String,
         reviewed_base: String,
         reviewed_tip: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewer_session: Option<String>,
     },
     /// Review requested changes; triggers a repair attempt with the review attached.
     Fix {
         reviewer: String,
         reviewer_maker: String,
         feedback: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewer_session: Option<String>,
     },
     /// Review verdict could not be accepted (malformed, wrong tip, or same maker).
     Invalid { reason: String },
@@ -330,6 +337,10 @@ pub struct OrderDetails {
     /// When set, this order was created to replan a slice into smaller slices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replan_of: Option<String>,
+    /// Critical work: its reviews must come from another maker than the builder's, whatever the
+    /// session ids say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_other_maker: bool,
 }
 
 /// Details specific to a `Slice` item.
@@ -396,6 +407,8 @@ pub struct ReviewDetails {
     pub commit_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_maker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -615,6 +628,9 @@ pub enum LedgerError {
         builder_maker: String,
         reviewer_maker: String,
     },
+    SameSessionReview {
+        session: String,
+    },
     ReviewedTipMismatch {
         expected_base: String,
         expected_tip: String,
@@ -668,7 +684,12 @@ impl fmt::Display for LedgerError {
                 reviewer_maker,
             } => write!(
                 f,
-                "review cannot land: reviewer maker '{reviewer_maker}' matches builder maker '{builder_maker}'"
+                "review refused: reviewer maker '{reviewer_maker}' matches builder maker '{builder_maker}' \
+                 without two different session ids, or the order demands another maker"
+            ),
+            LedgerError::SameSessionReview { session } => write!(
+                f,
+                "review refused: session '{session}' built the work it reviews"
             ),
             LedgerError::ReviewedTipMismatch {
                 expected_base,

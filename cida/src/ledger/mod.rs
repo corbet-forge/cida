@@ -16,7 +16,8 @@ use model::{
     WhyReason, WhyReport, WorkItem,
 };
 use rules::{
-    build_single_successor, classify_outcome, lookup_rule, SuccessorAction, SUCCESSOR_TABLE,
+    build_single_successor, classify_outcome, lookup_rule, shared_maker, SuccessorAction,
+    SUCCESSOR_TABLE,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -318,6 +319,7 @@ impl Ledger {
                     plan_empty: false,
                     commissioned_slices: Vec::new(),
                     replan_of: None,
+                    require_other_maker: false,
                 }),
             };
             Ok((
@@ -480,6 +482,37 @@ impl Ledger {
             if let ItemDetails::Order(od) = &mut item.details {
                 od.plan_empty = plan_empty;
             }
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// Demand (or stop demanding) a reviewer of another maker for every review of this order.
+    pub fn set_order_require_other_maker(
+        &self,
+        order_id: &str,
+        require: bool,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(order_id)
+                .ok_or_else(|| LedgerError::NotFound(order_id.to_string()))?
+                .clone();
+            let ItemDetails::Order(od) = &mut item.details else {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{order_id} is a {}, not an order",
+                    item.kind
+                )));
+            };
+            od.require_other_maker = require;
             item.updated_at = now;
             Ok((
                 StatePatch {
@@ -1314,6 +1347,7 @@ fn apply_outcome_atomic(
             base_commit,
             builder,
             builder_maker,
+            builder_session,
             peak_kib,
         } if commit_ref.trim().is_empty() => Outcome::Passed {
             commit_id,
@@ -1321,10 +1355,27 @@ fn apply_outcome_atomic(
             base_commit,
             builder,
             builder_maker,
+            builder_session,
             peak_kib,
         },
         other => other,
     };
+
+    // Critical work (a setting of its order) still demands a reviewer of another maker.
+    if let (
+        ItemDetails::Review(review),
+        Outcome::Land { reviewer_maker, .. } | Outcome::Fix { reviewer_maker, .. },
+    ) = (&existing.details, &outcome)
+    {
+        if order_requires_other_maker(state, existing.order_id.as_deref()) {
+            if let Some(maker) = shared_maker(review, reviewer_maker) {
+                return Err(LedgerError::SameMakerReview {
+                    builder_maker: maker.to_string(),
+                    reviewer_maker: reviewer_maker.clone(),
+                });
+            }
+        }
+    }
 
     let trigger = classify_outcome(&existing, &outcome)?;
     let rule = lookup_rule(existing.kind, trigger).ok_or_else(|| {
@@ -1548,6 +1599,7 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
                 builder,
                 builder_maker,
                 peak_kib,
+                ..
             },
         ) => {
             if base_commit.is_some() {
@@ -1602,6 +1654,7 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
             base_commit,
             builder,
             builder_maker,
+            builder_session,
             peak_kib,
         } if commit_ref.trim().is_empty() => Outcome::Passed {
             commit_id: commit_id.clone(),
@@ -1609,6 +1662,7 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
             base_commit: base_commit.clone(),
             builder: builder.clone(),
             builder_maker: builder_maker.clone(),
+            builder_session: builder_session.clone(),
             peak_kib: *peak_kib,
         },
         other => other.clone(),
@@ -1747,6 +1801,25 @@ fn next_attempt_number(state: &LedgerState, slice_id: Option<&str>) -> u32 {
         .max()
         .unwrap_or(0)
         .saturating_add(1)
+}
+
+/// The setting of the order or of any order it was replanned from.
+fn order_requires_other_maker(state: &LedgerState, order_id: Option<&str>) -> bool {
+    let mut next = order_id;
+    let mut seen = HashSet::new();
+    while let Some(id) = next {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(order) = state.items.get(id) else {
+            break;
+        };
+        if matches!(&order.details, ItemDetails::Order(od) if od.require_other_maker) {
+            return true;
+        }
+        next = order.order_id.as_deref();
+    }
+    false
 }
 
 fn item_is_landed(state: &LedgerState, id: &str) -> bool {

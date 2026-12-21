@@ -312,6 +312,8 @@ pub struct ResultPayload {
     pub reviewed_base: Option<String>,
     pub reviewed_tip: Option<String>,
     pub feedback: Option<String>,
+    pub builder_session: Option<String>,
+    pub reviewer_session: Option<String>,
     pub reason: Option<String>,
     pub log: Option<String>,
     pub queue_ref: Option<String>,
@@ -645,6 +647,9 @@ pub fn resolve_execution_outcome(
                         .filter(|s| !s.trim().is_empty()),
                     builder: payload.and_then(|p| p.builder.clone()),
                     builder_maker: payload.and_then(|p| p.builder_maker.clone()),
+                    builder_session: payload
+                        .and_then(|p| p.builder_session.clone())
+                        .filter(|s| !s.trim().is_empty()),
                     peak_kib: measured_peak_kib.or_else(|| payload.and_then(|p| p.peak_kib)),
                 }),
                 None => Ok(Outcome::Failed {
@@ -679,6 +684,7 @@ pub fn resolve_execution_outcome(
                     reviewer_maker: rm,
                     reviewed_base: rb,
                     reviewed_tip: rt,
+                    reviewer_session: payload.and_then(|p| p.reviewer_session.clone()),
                 }),
                 _ => Ok(Outcome::Invalid {
                     reason: "review land missing reviewer, reviewer_maker, reviewed_base, or reviewed_tip"
@@ -703,6 +709,7 @@ pub fn resolve_execution_outcome(
                 reviewer,
                 reviewer_maker,
                 feedback,
+                reviewer_session: payload.and_then(|p| p.reviewer_session.clone()),
             })
         }
         (ItemKind::Review, _) => Ok(Outcome::Invalid {

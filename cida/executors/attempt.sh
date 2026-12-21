@@ -101,21 +101,14 @@ prompt=$dir/prompt.txt
 } > "$prompt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target/$REPO}
-claude_cmd=${CIDA_CLAUDE_CMD:-claude}
-args=(-p --model "$model" --effort "$effort" --output-format json --permission-mode acceptEdits --strict-mcp-config)
+args=(--model "$model" --effort "$effort" --permission-mode acceptEdits)
 [ -n "$allowed_tools" ] && args+=(--allowedTools "$allowed_tools")
 args+=(--disallowedTools "Bash(git push:*)")
 
 session=$LOGS/$(basename "$dir").session.json
 errlog=$LOGS/$(basename "$dir").session.err
 rc=0
-(
-  cd "$clone"
-  # A session started from inside another Claude Code session must not inherit its identity.
-  unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT \
-    CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS CLAUDE_EFFORT
-  exec "$claude_cmd" "${args[@]}" < "$prompt"
-) > "$session" 2> "$errlog" || rc=$?
+claude_session "$clone" "$prompt" "$session" "$errlog" "${args[@]}" || rc=$?
 
 words=$(jq -r '.result // empty' "$session" 2>/dev/null | tail -c 2000 || true)
 is_error=$(jq -r '.is_error // false' "$session" 2>/dev/null || true)
@@ -158,4 +151,5 @@ ref=refs/cida/attempts/$ID-${head:0:16}
 git -C "$clone" push -q "$KEEP" "$head:$ref" || build_failure "could not keep commit $head"
 remove_tree "$dir"
 result outcome passed commit_id "$head" commit_ref "$ref" base_commit "${base:-EMPTY}" \
-  builder "$model" builder_maker anthropic
+  builder "$model" builder_maker anthropic \
+  builder_session "$(jq -r '.session_id // empty' "$session" 2>/dev/null || true)"
