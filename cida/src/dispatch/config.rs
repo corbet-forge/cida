@@ -353,6 +353,9 @@ impl ExecutorConfig {
 /// Optional structured JSON written by an executor to `{result_file}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResultPayload {
+    /// Check only: what was run, recorded as the check's suite.
+    #[serde(default)]
+    pub suite: Option<String>,
     pub outcome: Option<String>,
     pub class: Option<String>,
     pub refusal: Option<String>,

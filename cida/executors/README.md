@@ -16,7 +16,10 @@ cida run --executors claude.toml --until-idle
 |---|---|---|
 | `CIDA_FORGE_URL` | forge base URL or directory | required |
 | `CIDA_REVIEW_CMD`, `_NAME`, `_MAKER` | another reviewer: command, its name and maker | a fresh Claude session |
-| `CIDA_CHECK_CMD` | check run on a fresh checkout | `cargo test` |
+| `CIDA_RUNNER_SUITE` | `<program> <clone> <commit>`: runs the commit's declared CI jobs (`.ci/`) as a runner does; 0 passed, 1 failed, else could not run | `runner-suite` |
+| `CIDA_CHECK_CMD` | check where the repository declares no CI | `cargo test` |
+| `CIDA_MAIN_CI_CMD` | is main red? (`CIDA_MAIN_COMMIT`; 0 no, 1 yes, else unknown) | the forge's commit status |
+| `CIDA_FORGE_TOKEN` | token for that status, if the forge needs one | none |
 | `CIDA_LAND_CMD` | publishing command (`CIDA_LAND_URL`, `CIDA_ITEM_COMMIT_ID`) | fast-forward `git push` |
 | `CIDA_CLAUDE_CMD` | builder program | `claude` |
 | `CIDA_WORK_ROOT` | clones, logs, kept commits | `~/.local/state/cida/work` |
@@ -58,6 +61,14 @@ Claude Code 2.1.354, no model called; the `git` and `cargo` rules rest on that v
 dispatcher asks it before every landing and whenever a landing did not report success.
 `kept.sh` answers whether the attempt's ref holds the built commit; without it an attempt is
 not recorded as passed. No script waits before reporting a failure: the engine spaces retries.
+
+## What is checked and when it lands
+
+A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
+the runner program the check does not run (retried, then held). The check's `suite` in the ledger
+says which of the two ran. A landing publishes exactly the checked commit, and only while main's
+own CI is not red (no status counts as not red); otherwise it waits and, after the repair bound,
+is held.
 
 ## Who may review
 

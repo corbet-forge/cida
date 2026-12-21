@@ -769,3 +769,57 @@ fn both_scripts_refuse_an_empty_or_unknown_zone() {
     }
     assert!(!rig.root.join("standin/count").exists(), "a session ran");
 }
+
+#[test]
+fn declared_checks_replace_the_command_and_the_ledger_says_what_ran() {
+    let mut rig = Rig::new("declared");
+    let runner = rig.root.join("bin/stand-in-suite");
+    write(
+        &runner,
+        "#!/usr/bin/env bash\necho \"$RUNNER_SUITE_REPO $2\" >> \"$STANDIN_DIR/suite-calls\"\n",
+    );
+    test_exe::make_executable(&runner);
+    rig.env
+        .push(("CIDA_RUNNER_SUITE", runner.to_str().expect("path").into()));
+    rig.set("CIDA_CHECK_CMD", "false");
+    rig.push_to_forge(".ci/jobs.json", "declare checks");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let calls = fs::read_to_string(rig.root.join("standin/suite-calls")).expect("calls");
+    assert_eq!(calls, format!("org/repo {}\n", rig.main_tip()));
+    let checks = rig.items(ItemKind::Check);
+    let ItemDetails::Check(check) = &checks[0].details else {
+        panic!("{checks:?}");
+    };
+    assert!(check.suite.contains("declared CI jobs"), "{}", check.suite);
+}
+
+#[test]
+fn nothing_lands_on_a_red_main() {
+    let mut rig = Rig::new("red-main");
+    let marker = rig.root.join("asked");
+    // Red once, then green: the landing waits and lands the same commit.
+    rig.env.push((
+        "CIDA_MAIN_CI_CMD",
+        format!(
+            "echo \"$CIDA_MAIN_COMMIT\" >> '{m}'; [ $(wc -l < '{m}') -gt 1 ]",
+            m = marker.display()
+        ),
+    ));
+    let initial = rig.main_tip();
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let outcomes = rig.outcomes(ItemKind::Landing);
+    assert!(
+        matches!(&outcomes[0], Outcome::Refused { reason: RefusalReason::Transport, log } if log.contains("is red")),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(marker).expect("asked"),
+        format!("{initial}\n{initial}\n")
+    );
+}

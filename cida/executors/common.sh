@@ -87,6 +87,30 @@ contained() {
   return 1
 }
 
+# main_ci <sha>: is main's own CI red at this commit? 0 not red, 1 red, 2 unknown.
+#   CIDA_MAIN_CI_CMD  shell command that answers it, given CIDA_ITEM_REPO and CIDA_MAIN_COMMIT
+# Without it the forge's commit status is read (CIDA_FORGE_TOKEN if it needs one). A forge that is
+# a directory has no CI.
+main_ci() {
+  local rc=0 out
+  if [ -n "${CIDA_MAIN_CI_CMD:-}" ]; then
+    CIDA_MAIN_COMMIT=$1 bash -c "$CIDA_MAIN_CI_CMD" < /dev/null || rc=$?
+    [ "$rc" -le 1 ] || rc=2
+    return "$rc"
+  fi
+  case ${CIDA_FORGE_URL:-} in
+    http://* | https://*) ;;
+    *) return 0 ;;
+  esac
+  # The token goes in on stdin, never on a command line.
+  out=$(if [ -n "${CIDA_FORGE_TOKEN:-}" ]; then printf 'header = "Authorization: token %s"\n' "$CIDA_FORGE_TOKEN"; fi |
+    curl -q --config - -fsS -m 30 "${CIDA_FORGE_URL%/}/api/v1/repos/$REPO/commits/$1/status") || return 2
+  case $(jq -r '.state // ""' <<< "$out") in
+    failure | error) return 1 ;;
+  esac
+  return 0
+}
+
 remove_tree() {
   chmod -R u+w "$1" 2>/dev/null || true
   rm -rf "$1"
