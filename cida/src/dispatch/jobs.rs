@@ -7,12 +7,16 @@
 use rustix::process::{kill_process_group, Pid, Signal};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// `$0` is the exit file, `$1` the pid file, the rest is the job.
-const WRAPPER: &str =
-    r#"echo $$ > "$1"; shift; "$@"; rc=$?; echo $rc > "$0.tmp" && mv "$0.tmp" "$0"; exit $rc"#;
+/// `$0` is the exit file, `$1` the pid file, the rest is the job. A pid file that exists means the
+/// start was taken back: the job does not run.
+const WRAPPER: &str = r#"set -C; echo $$ > "$1" || exit 125; set +C; shift; "$@"; rc=$?; echo $rc > "$0.tmp" && mv "$0.tmp" "$0"; exit $rc"#;
+
+/// What [`JobRecord::claim_start`] leaves in the pid file.
+const CLAIMED: &[u8] = b"claimed";
 
 /// Everything needed to watch, finish or stop a job without its `Child` handle.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,6 +46,27 @@ impl JobRecord {
         ];
         argv.extend(args.iter().cloned());
         argv
+    }
+
+    /// Take the start of a job that shows no sign of having run, so that it never will, however
+    /// late its wrapper comes up. False when the job did start.
+    pub fn claim_start(&self) -> bool {
+        let created = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.pid_file);
+        match created {
+            Ok(mut file) => {
+                let _ = file.write_all(CLAIMED);
+                true
+            }
+            // Claimed before, by a dispatcher that died right after.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                fs::read(&self.pid_file).is_ok_and(|now| now == CLAIMED)
+            }
+            // Where this cannot create it, the wrapper cannot either.
+            Err(_) => true,
+        }
     }
 
     /// The exit status the wrapper recorded.
@@ -141,4 +166,48 @@ pub fn load_all(ledger_dir: &Path) -> Vec<JobRecord> {
         .collect();
     records.sort_by(|a, b| a.item_id.cmp(&b.item_id));
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claimed_start_never_runs_and_a_started_job_cannot_be_claimed() {
+        let dir = std::env::temp_dir().join(format!("cida-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let record = JobRecord {
+            item_id: "att-1".into(),
+            holder: "h".into(),
+            reservation_id: "r".into(),
+            unit: "u".into(),
+            scoped: false,
+            result_file: dir.join("result"),
+            peak_file: dir.join("peak"),
+            exit_file: dir.join("exit"),
+            pid_file: dir.join("pid"),
+            started_epoch: 0,
+        };
+        let ran = dir.join("ran");
+        let run = || {
+            let argv = record.wrap("touch", &[ran.to_string_lossy().into_owned()]);
+            Command::new(&argv[0])
+                .args(&argv[1..])
+                .stderr(Stdio::null())
+                .status()
+                .expect("sh")
+        };
+        assert!(record.claim_start());
+        assert!(record.claim_start(), "claimed again after a crash");
+        assert!(!run().success());
+        assert!(!ran.exists() && record.exit_code().is_none());
+
+        fs::remove_file(&record.pid_file).expect("remove");
+        assert!(run().success());
+        assert!(ran.exists());
+        assert_eq!(record.exit_code(), Some(0));
+        assert!(!record.claim_start());
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
 }

@@ -97,8 +97,8 @@ struct RunningJob {
     kind: ItemKind,
     repo: String,
     record: JobRecord,
-    /// How often the `kept` question about this job's commit got no answer.
-    kept_unknown: std::cell::Cell<u32>,
+    /// How often a question about this job's end (`kept`, `landed`) got no answer.
+    unanswered: std::cell::Cell<u32>,
     /// Not before then is it asked again.
     ask_again_at: std::cell::Cell<Option<Instant>>,
     started_at_mono: Instant,
@@ -406,6 +406,11 @@ impl Dispatcher {
                 "cida run: {} is leased to this dispatcher, which runs nothing for it; taking it back",
                 item.id
             );
+            if item.kind == ItemKind::Landing
+                && !matches!(self.published_after_all(&item), Ok(finish::Published::No))
+            {
+                continue;
+            }
             let _ = self.lose(&item, &holder);
         }
     }
@@ -533,11 +538,8 @@ impl Dispatcher {
     }
 
     fn dispatch_pass(&mut self, now: i64, tx: &mpsc::Sender<JobCompletion>) {
-        // A commit whose `kept` question is open holds back only itself.
-        let ledger_behind = self
-            .unfinished
-            .iter()
-            .any(|(j, _)| j.kept_unknown.get() == 0);
+        // A job whose `kept` or `landed` question is open holds back only itself.
+        let ledger_behind = self.unfinished.iter().any(|(j, _)| j.unanswered.get() == 0);
         if self.draining || ledger_behind {
             return;
         }
@@ -1399,7 +1401,7 @@ impl Dispatcher {
                 kind: item.kind,
                 repo: item.repo.clone(),
                 record,
-                kept_unknown: Default::default(),
+                unanswered: Default::default(),
                 ask_again_at: Default::default(),
                 started_at_mono,
                 last_renewed_epoch: now,
