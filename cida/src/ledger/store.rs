@@ -3,17 +3,25 @@
 //!
 //! Readers are lock-free: they read `ledger.snap.json` (atomically replaced via temp-file +
 //! `fsync` + `rename`) and replay trailing `ledger.log` records with `seq > snap.seq`, safely
-//! ignoring a truncated partial trailing line left by a mid-write crash.
+//! ignoring a truncated partial trailing line left by a mid-write crash. A compaction between
+//! those two reads is noticed by the snapshot having been replaced, and the read is repeated.
 
 use crate::ledger::model::{LedgerError, WorkItem};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const DEFAULT_COMPACT_THRESHOLD: usize = 256;
+
+/// Reads repeated because a writer compacted meanwhile, before a reader waits for the writers.
+const UNLOCKED_READS: u32 = 16;
+/// Reads repeated after an error with an unchanged snapshot: a log truncated and refilled under
+/// the reader looks damaged once, real damage stays.
+const RETRIED_ERRORS: u32 = 3;
 
 /// Full materialized state of the ledger at sequence number `seq`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,9 +125,63 @@ fn decode_log_line(line: &str) -> Result<LogEntry, String> {
 
 /// Load the snapshot (if present) and replay `ledger.log` lock-free.
 pub fn load_store(dir: &Path) -> Result<LoadedStore, LedgerError> {
+    let mut replaced = 0;
+    let mut failed = 0;
+    // Held only when compactions keep overtaking the read. A caller holding the write lock never
+    // gets there: nobody else can compact meanwhile.
+    let mut readers_lock = None;
+    loop {
+        // Kept open until the log has been read, so that its inode cannot be given to a new one.
+        let snapshot = open_snapshot(dir)?;
+        let result = read_store(dir, snapshot.as_ref());
+        if !is_current_snapshot(dir, snapshot.as_ref()) {
+            replaced += 1;
+            if replaced >= UNLOCKED_READS && readers_lock.is_none() {
+                readers_lock = acquire_read_lock(dir);
+            }
+            continue;
+        }
+        if result.is_err() && failed < RETRIED_ERRORS {
+            failed += 1;
+            continue;
+        }
+        return result;
+    }
+}
+
+fn open_snapshot(dir: &Path) -> Result<Option<File>, LedgerError> {
     let snap_p = snapshot_path(dir);
-    let mut state = if snap_p.exists() {
-        let raw = fs::read_to_string(&snap_p)
+    match File::open(&snap_p) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(LedgerError::Io(format!(
+            "open snapshot {}: {e}",
+            snap_p.display()
+        ))),
+    }
+}
+
+/// Whether the snapshot path still names the file that was read (or still no file).
+fn is_current_snapshot(dir: &Path, read: Option<&File>) -> bool {
+    let now = fs::metadata(snapshot_path(dir)).ok();
+    match (read.and_then(|f| f.metadata().ok()), now) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+fn acquire_read_lock(dir: &Path) -> Option<File> {
+    let file = File::open(lock_path(dir)).ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+fn read_store(dir: &Path, snapshot: Option<&File>) -> Result<LoadedStore, LedgerError> {
+    let snap_p = snapshot_path(dir);
+    let mut state = if let Some(mut file) = snapshot {
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)
             .map_err(|e| LedgerError::Io(format!("read snapshot {}: {e}", snap_p.display())))?;
         let snap: LedgerState = serde_json::from_str(&raw).map_err(|e| {
             LedgerError::Corrupt(format!("parse snapshot {}: {e}", snap_p.display()))
