@@ -67,6 +67,10 @@ pub struct Settings {
     /// the rate counts. 1000 pages per second is a start value, to be tuned from
     /// measurements.
     pub swapout_gate_per_s: f64,
+    /// Swap-ins per second at which active swap is suspected; data only in this
+    /// slice (no decision reads it yet). 2560 pages per second is about 10 MiB/s
+    /// read back from swap; a start value, to be tuned from measurements.
+    pub swapin_gate_per_s: f64,
     /// The time, in milliseconds, between the two reads of the refault counter. One second
     /// makes the rate a per-second reading instead of a guess from a single counter value.
     pub refault_window_ms: u64,
@@ -148,6 +152,7 @@ impl Default for Settings {
             pressure_avg10_gate: 5.0,
             refault_gate_per_s: 500.0,
             swapout_gate_per_s: 1000.0,
+            swapin_gate_per_s: 2560.0,
             refault_window_ms: 1000,
             default_peak_mib: 3072,
             unmeasured_peak_mib: 8192,
@@ -195,6 +200,9 @@ impl Settings {
         }
         if !self.swapout_gate_per_s.is_finite() || self.swapout_gate_per_s < 0.0 {
             return bad("swapout_gate_per_s");
+        }
+        if !self.swapin_gate_per_s.is_finite() || self.swapin_gate_per_s < 0.0 {
+            return bad("swapin_gate_per_s");
         }
         if self.peak_margin_percent == 0 {
             return bad("peak_margin_percent");
@@ -263,6 +271,7 @@ impl Settings {
         take_f64("CIDA_ADMIT_PRESSURE_AVG10_GATE", &mut s.pressure_avg10_gate)?;
         take_f64("CIDA_ADMIT_REFAULT_GATE_PER_S", &mut s.refault_gate_per_s)?;
         take_f64("CIDA_ADMIT_SWAPOUT_GATE_PER_S", &mut s.swapout_gate_per_s)?;
+        take_f64("CIDA_ADMIT_SWAPIN_GATE_PER_S", &mut s.swapin_gate_per_s)?;
         take_u64("CIDA_ADMIT_REFAULT_WINDOW_MS", &mut s.refault_window_ms)?;
         take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
         take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
@@ -450,6 +459,7 @@ impl Settings {
             "pressure_avg10_gate",
             "refault_gate_per_s",
             "swapout_gate_per_s",
+            "swapin_gate_per_s",
             "refault_window_ms",
             "default_peak_mib",
             "unmeasured_peak_mib",
@@ -501,6 +511,7 @@ impl Settings {
         f64_key!("pressure_avg10_gate", pressure_avg10_gate);
         f64_key!("refault_gate_per_s", refault_gate_per_s);
         f64_key!("swapout_gate_per_s", swapout_gate_per_s);
+        f64_key!("swapin_gate_per_s", swapin_gate_per_s);
         u64_key!("refault_window_ms", refault_window_ms);
         u64_key!("default_peak_mib", default_peak_mib);
         u64_key!("unmeasured_peak_mib", unmeasured_peak_mib);
@@ -618,6 +629,7 @@ impl Settings {
         take_f64("CIDA_ADMIT_PRESSURE_AVG10_GATE", &mut s.pressure_avg10_gate)?;
         take_f64("CIDA_ADMIT_REFAULT_GATE_PER_S", &mut s.refault_gate_per_s)?;
         take_f64("CIDA_ADMIT_SWAPOUT_GATE_PER_S", &mut s.swapout_gate_per_s)?;
+        take_f64("CIDA_ADMIT_SWAPIN_GATE_PER_S", &mut s.swapin_gate_per_s)?;
         take_u64("CIDA_ADMIT_REFAULT_WINDOW_MS", &mut s.refault_window_ms)?;
         take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
         take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
@@ -1198,6 +1210,7 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "pressure_avg10_gate": s.pressure_avg10_gate,
         "refault_gate_per_s": s.refault_gate_per_s,
         "swapout_gate_per_s": s.swapout_gate_per_s,
+        "swapin_gate_per_s": s.swapin_gate_per_s,
         "refault_window_ms": s.refault_window_ms,
         "default_peak_mib": s.default_peak_mib,
         "unmeasured_peak_mib": s.unmeasured_peak_mib,
@@ -1270,6 +1283,24 @@ pub fn format_json(
             Some(r) => serde_json::json!(r),
             None => serde_json::Value::Null,
         },
+        "swapin": match snapshot.swapin_per_s {
+            Some(r) => format!("{}/s", format_rate(r)),
+            None => "not available".to_string(),
+        },
+        "swapin_per_s": match snapshot.swapin_per_s {
+            Some(r) => serde_json::json!(r),
+            None => serde_json::Value::Null,
+        },
+        "refault_anon": match snapshot.refault_anon_per_s {
+            Some(r) => format!("{}/s", format_rate(r)),
+            None => "not available".to_string(),
+        },
+        "refault_anon_per_s": match snapshot.refault_anon_per_s {
+            Some(r) => serde_json::json!(r),
+            None => serde_json::Value::Null,
+        },
+        "pressure_full_avg10": snapshot.psi_full_avg10,
+        "pressure_full_avg60": snapshot.psi_full_avg60,
         "caller_cgroup_path": match &snapshot.caller_cgroup_path {
             Some(p) => serde_json::json!(p),
             None => serde_json::Value::Null,
@@ -1290,7 +1321,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1325,6 +1356,9 @@ fn stop_marked_refusal(
             "slots": 0, "psi_some_avg10": serde_json::Value::Null,
             "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null,
             "swapout_per_s": serde_json::Value::Null,
+            "swapin": "not available", "swapin_per_s": serde_json::Value::Null,
+            "refault_anon": "not available", "refault_anon_per_s": serde_json::Value::Null,
+            "pressure_full_avg10": serde_json::Value::Null, "pressure_full_avg60": serde_json::Value::Null,
             "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
             "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
             "caller_slots": serde_json::Value::Null, "reserved_kib": 0,
@@ -1552,6 +1586,12 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                 settings.swapout_gate_per_s = v
                     .parse::<f64>()
                     .map_err(|_| format!("--swapout-gate-per-s value '{v}' is not a number"))?;
+            }
+            "--swapin-gate-per-s" => {
+                let v = value(&mut i)?;
+                settings.swapin_gate_per_s = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("--swapin-gate-per-s value '{v}' is not a number"))?;
             }
             "--refault-window-ms" => {
                 let v = value(&mut i)?;
@@ -2031,7 +2071,7 @@ fn wait_unreadable_admit(
             "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
             "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
             "slots": 0, "psi_some_avg10": serde_json::Value::Null,
-            "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null,
+            "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null, "swapin": "not available", "swapin_per_s": serde_json::Value::Null, "refault_anon": "not available", "refault_anon_per_s": serde_json::Value::Null, "pressure_full_avg10": serde_json::Value::Null, "pressure_full_avg60": serde_json::Value::Null,
             "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
             "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
             "caller_slots": serde_json::Value::Null, "reserved_kib": reserved_kib,
@@ -2191,7 +2231,7 @@ pub fn admit_main(args: &[String]) -> i32 {
                     "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
                     "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
                     "slots": 0, "psi_some_avg10": serde_json::Value::Null,
-                    "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null,
+                    "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null, "swapin": "not available", "swapin_per_s": serde_json::Value::Null, "refault_anon": "not available", "refault_anon_per_s": serde_json::Value::Null, "pressure_full_avg10": serde_json::Value::Null, "pressure_full_avg60": serde_json::Value::Null,
                     "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
                     "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
                     "caller_slots": serde_json::Value::Null, "reserved_kib": reserved_kib,
@@ -2831,8 +2871,12 @@ mod tests {
             arc_c_min: Some(1024 * 1024),
             psi_some_avg10: 0.0,
             psi_some_avg60: 0.08,
+            psi_full_avg10: 0.0,
+            psi_full_avg60: 0.0,
             refaults_per_s: Some(12.0),
+            refault_anon_per_s: None,
             swapout_per_s: None,
+            swapin_per_s: None,
             caller_current: Some(1258291),
             caller_limit: None,
             caller_cgroup_path: Some("/worker1".to_string()),
@@ -2871,6 +2915,7 @@ mod tests {
         assert_eq!(s.pressure_avg10_gate, 5.0);
         assert_eq!(s.refault_gate_per_s, 500.0);
         assert_eq!(s.swapout_gate_per_s, 1000.0);
+        assert_eq!(s.swapin_gate_per_s, 2560.0);
         assert_eq!(s.refault_window_ms, 1000);
         assert_eq!(s.default_peak_mib, 3072);
         assert_eq!(s.unmeasured_peak_mib, 8192);
@@ -3890,6 +3935,70 @@ mod tests {
         assert_eq!(s.wait_retry_ms, 5000);
         assert_eq!(s.admit_cooldown_s, 0);
         assert_eq!(s.stops_events_file, None);
+        assert_eq!(s.swapin_gate_per_s, 2560.0);
+    }
+
+    #[test]
+    fn swapin_gate_config_env_flag_and_validation() {
+        // Config-file overlay.
+        let s = Settings::from_config_str(r#"{"swapin_gate_per_s": 1234.5}"#).expect("config");
+        assert_eq!(s.swapin_gate_per_s, 1234.5);
+        // Invalid values are rejected by validate().
+        assert!(Settings::from_config_str(r#"{"swapin_gate_per_s": -1.0}"#).is_err());
+        let bad_nan = Settings {
+            swapin_gate_per_s: f64::NAN,
+            ..Settings::default()
+        };
+        assert!(bad_nan.validate().is_err());
+        let bad_inf = Settings {
+            swapin_gate_per_s: f64::INFINITY,
+            ..Settings::default()
+        };
+        assert!(bad_inf.validate().is_err());
+        // settings_value() carries the key.
+        let doc = settings_value(&Settings::default());
+        assert_eq!(doc["swapin_gate_per_s"], serde_json::json!(2560.0));
+        // CLI flag wins over the default.
+        let args: Vec<String> = ["--class", "builder", "--swapin-gate-per-s", "999.5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = parse_args(&args, "admit").expect("flag");
+        assert_eq!(p.settings.swapin_gate_per_s, 999.5);
+        // Env overlay (serialized with the other env tests).
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let saved = std::env::var("CIDA_ADMIT_SWAPIN_GATE_PER_S").ok();
+        std::env::set_var("CIDA_ADMIT_SWAPIN_GATE_PER_S", "4321.25");
+        let s = Settings::from_env().expect("env");
+        assert_eq!(s.swapin_gate_per_s, 4321.25);
+        match saved {
+            Some(v) => std::env::set_var("CIDA_ADMIT_SWAPIN_GATE_PER_S", v),
+            None => std::env::remove_var("CIDA_ADMIT_SWAPIN_GATE_PER_S"),
+        }
+    }
+
+    #[test]
+    fn format_json_carries_active_swap_fields() {
+        let mut s = snapshot();
+        s.swapin_per_s = Some(2560.0);
+        s.refault_anon_per_s = Some(42.0);
+        s.psi_full_avg10 = 0.5;
+        s.psi_full_avg60 = 0.25;
+        let d = decide(&s, &settings(), &request(1), measured());
+        let doc = format_json(&s, &settings(), &request(1), &d);
+        assert_eq!(doc["swapin"], serde_json::json!("2560/s"));
+        assert_eq!(doc["swapin_per_s"], serde_json::json!(2560.0));
+        assert_eq!(doc["refault_anon"], serde_json::json!("42/s"));
+        assert_eq!(doc["refault_anon_per_s"], serde_json::json!(42.0));
+        assert_eq!(doc["pressure_full_avg10"], serde_json::json!(0.5));
+        assert_eq!(doc["pressure_full_avg60"], serde_json::json!(0.25));
+        // Absent rates render as not available / null.
+        let d2 = decide(&snapshot(), &settings(), &request(1), measured());
+        let doc2 = format_json(&snapshot(), &settings(), &request(1), &d2);
+        assert_eq!(doc2["swapin"], serde_json::json!("not available"));
+        assert_eq!(doc2["swapin_per_s"], serde_json::Value::Null);
+        assert_eq!(doc2["refault_anon"], serde_json::json!("not available"));
+        assert_eq!(doc2["refault_anon_per_s"], serde_json::Value::Null);
     }
 
     #[test]

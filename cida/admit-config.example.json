@@ -5,6 +5,7 @@
   "pressure_avg10_gate": 5.0,
   "refault_gate_per_s": 500.0,
   "swapout_gate_per_s": 1000.0,
+  "swapin_gate_per_s": 2560.0,
   "refault_window_ms": 1000,
   "default_peak_mib": 3072,
   "unmeasured_peak_mib": 8192,

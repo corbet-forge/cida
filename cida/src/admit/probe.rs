@@ -22,12 +22,24 @@ pub struct Snapshot {
     pub psi_some_avg10: f64,
     /// Memory pressure, `some` line of `/proc/pressure/memory`, `avg60` in percent.
     pub psi_some_avg60: f64,
+    /// Memory pressure, `full` line of `/proc/pressure/memory`, `avg10` in percent.
+    /// `0.0` when the kernel has no `full` line.
+    pub psi_full_avg10: f64,
+    /// Memory pressure, `full` line of `/proc/pressure/memory`, `avg60` in percent.
+    /// `0.0` when the kernel has no `full` line.
+    pub psi_full_avg60: f64,
     /// Working-set refaults of file pages per second; `None` when the counter is absent.
     pub refaults_per_s: Option<f64>,
+    /// Anonymous working-set refaults per second, from `workingset_refault_anon`;
+    /// `None` when that counter is absent (never the file counter).
+    pub refault_anon_per_s: Option<f64>,
     /// Swap-outs (`pswpout`) per second; `None` when there is no rate: on the first
     /// call of a rolling probe, when the counter is absent, or on a reset. Swap
     /// usage itself is never read.
     pub swapout_per_s: Option<f64>,
+    /// Swap-ins (`pswpin`, pages read back from swap) per second; `None` exactly
+    /// like `swapout_per_s`. Swap usage itself is never read.
+    pub swapin_per_s: Option<f64>,
     /// `memory.current` in KiB of the tightest cgroup level on the way from the caller to the
     /// root (see [`Snapshot::caller_limit`]); the caller's own when no level has a limit.
     /// `None` when it cannot be read.
@@ -156,11 +168,58 @@ pub fn parse_psi(content: &str) -> Option<(f64, f64)> {
     None
 }
 
+/// `(avg10, avg60)` of the `full` line from pressure content, in percent; same
+/// strictness as [`parse_psi`]. `None` when the line is absent or unparsable.
+pub fn parse_psi_full(content: &str) -> Option<(f64, f64)> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("full") {
+            continue;
+        }
+        let (mut avg10, mut avg60) = (None, None);
+        for field in fields {
+            if let Some(v) = field.strip_prefix("avg10=") {
+                avg10 = v.parse::<f64>().ok();
+            } else if let Some(v) = field.strip_prefix("avg60=") {
+                avg60 = v.parse::<f64>().ok();
+            }
+        }
+        return match (avg10, avg60) {
+            (Some(a10), Some(a60)) if a10.is_finite() && a60.is_finite() => Some((a10, a60)),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// The swap-out counter (`pswpout`) from `vmstat` content; `None` when absent or unparsable.
 pub fn parse_vmstat_pswpout(content: &str) -> Option<u64> {
     for line in content.lines() {
         let mut fields = line.split_whitespace();
         if fields.next() == Some("pswpout") {
+            return fields.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+/// The swap-in counter (`pswpin`) from `vmstat` content; `None` when absent or unparsable.
+pub fn parse_vmstat_pswpin(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("pswpin") {
+            return fields.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+/// The anonymous working-set refault counter from `vmstat` content; `None` when
+/// absent or unparsable. Never falls back to the file counter.
+pub fn parse_vmstat_refault_anon(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("workingset_refault_anon") {
             return fields.next().and_then(|v| v.parse::<u64>().ok());
         }
     }
@@ -342,8 +401,12 @@ struct BaseReading {
     arc_c_min: Option<u64>,
     psi_some_avg10: f64,
     psi_some_avg60: f64,
+    psi_full_avg10: f64,
+    psi_full_avg60: f64,
     refaults: Option<u64>,
+    refault_anon: Option<u64>,
     pswpout: Option<u64>,
+    pswpin: Option<u64>,
     caller_current: Option<u64>,
     caller_limit: Option<u64>,
     caller_cgroup_path: Option<String>,
@@ -358,11 +421,17 @@ fn read_base(
     let Some(mem_available) = mem_available else {
         return Err("unreadable: MemAvailable".to_string());
     };
-    let pressure =
-        read_string(&proc_root.join("pressure").join("memory")).and_then(|c| parse_psi(&c));
+    let pressure_content = read_string(&proc_root.join("pressure").join("memory"));
+    let pressure = pressure_content.as_deref().and_then(parse_psi);
     let Some((psi_some_avg10, psi_some_avg60)) = pressure else {
         return Err("unreadable: memory pressure".to_string());
     };
+    // A missing or garbled `full` line while `some` parsed reports 0.0, 0.0:
+    // a kernel without a `full` line stalls nobody.
+    let (psi_full_avg10, psi_full_avg60) = pressure_content
+        .as_deref()
+        .and_then(parse_psi_full)
+        .unwrap_or((0.0, 0.0));
     let (arc_size, arc_c_min) = match read_string(&proc_root.join("spl/kstat/zfs/arcstats")) {
         Some(c) => parse_arcstats(&c),
         None => (None, None),
@@ -382,8 +451,12 @@ fn read_base(
         arc_c_min,
         psi_some_avg10,
         psi_some_avg60,
+        psi_full_avg10,
+        psi_full_avg60,
         refaults: vmstat.as_deref().and_then(parse_vmstat_refaults),
+        refault_anon: vmstat.as_deref().and_then(parse_vmstat_refault_anon),
         pswpout: vmstat.as_deref().and_then(parse_vmstat_pswpout),
+        pswpin: vmstat.as_deref().and_then(parse_vmstat_pswpin),
         caller_current,
         caller_limit,
         caller_cgroup_path: caller_path,
@@ -393,7 +466,9 @@ fn read_base(
 fn base_snapshot(
     base: &BaseReading,
     refaults_per_s: Option<f64>,
+    refault_anon_per_s: Option<f64>,
     swapout_per_s: Option<f64>,
+    swapin_per_s: Option<f64>,
 ) -> Snapshot {
     Snapshot {
         mem_available: base.mem_available,
@@ -401,8 +476,12 @@ fn base_snapshot(
         arc_c_min: base.arc_c_min,
         psi_some_avg10: base.psi_some_avg10,
         psi_some_avg60: base.psi_some_avg60,
+        psi_full_avg10: base.psi_full_avg10,
+        psi_full_avg60: base.psi_full_avg60,
         refaults_per_s,
+        refault_anon_per_s,
         swapout_per_s,
+        swapin_per_s,
         caller_current: base.caller_current,
         caller_limit: base.caller_limit,
         caller_cgroup_path: base.caller_cgroup_path.clone(),
@@ -418,19 +497,38 @@ impl Probe for ProcProbe {
         )?;
         // Two reads of the counters, `window` apart; the rates are deltas over that
         // time, exactly as before. A zero window reads the same values twice, a refault
-        // rate of 0 and no swap-out rate.
+        // rate of 0 and no swap-out or swap-in rate.
         let vmstat_path = self.proc_root.join("vmstat");
-        let (second_refaults, second_pswpout) = if window.is_zero() {
-            (first.refaults, first.pswpout)
-        } else {
-            std::thread::sleep(window);
-            let vmstat = read_string(&vmstat_path);
-            (
-                vmstat.as_deref().and_then(parse_vmstat_refaults),
-                vmstat.as_deref().and_then(parse_vmstat_pswpout),
-            )
-        };
+        let (second_refaults, second_refault_anon, second_pswpout, second_pswpin) =
+            if window.is_zero() {
+                (
+                    first.refaults,
+                    first.refault_anon,
+                    first.pswpout,
+                    first.pswpin,
+                )
+            } else {
+                std::thread::sleep(window);
+                let vmstat = read_string(&vmstat_path);
+                (
+                    vmstat.as_deref().and_then(parse_vmstat_refaults),
+                    vmstat.as_deref().and_then(parse_vmstat_refault_anon),
+                    vmstat.as_deref().and_then(parse_vmstat_pswpout),
+                    vmstat.as_deref().and_then(parse_vmstat_pswpin),
+                )
+            };
         let refaults_per_s = match (first.refaults, second_refaults) {
+            (Some(a), Some(b)) => {
+                let secs = window.as_secs_f64();
+                if secs > 0.0 {
+                    Some(b.saturating_sub(a) as f64 / secs)
+                } else {
+                    Some(0.0)
+                }
+            }
+            _ => None,
+        };
+        let refault_anon_per_s = match (first.refault_anon, second_refault_anon) {
             (Some(a), Some(b)) => {
                 let secs = window.as_secs_f64();
                 if secs > 0.0 {
@@ -446,16 +544,27 @@ impl Probe for ProcProbe {
         } else {
             counter_rate(first.pswpout, second_pswpout, window)
         };
-        Ok(base_snapshot(&first, refaults_per_s, swapout_per_s))
+        let swapin_per_s = if window.is_zero() {
+            None
+        } else {
+            counter_rate(first.pswpin, second_pswpin, window)
+        };
+        Ok(base_snapshot(
+            &first,
+            refaults_per_s,
+            refault_anon_per_s,
+            swapout_per_s,
+            swapin_per_s,
+        ))
     }
 }
 
 /// A probe for a long-lived caller: it keeps the previous counters and the time of the
 /// previous call, and each [`Probe::snapshot`] returns the refault rate since the last
-/// call WITHOUT sleeping. The first call has no rate (`refaults_per_s` and
-/// `swapout_per_s` are `None`, as when a counter is absent); a counter reset (a smaller
-/// value) also gives no rate instead of a negative one. Rates are per counter: each is
-/// `None` until both readings exist.
+/// call WITHOUT sleeping. The first call has no rate (`refaults_per_s`,
+/// `refault_anon_per_s`, `swapout_per_s` and `swapin_per_s` are `None`, as when a
+/// counter is absent); a counter reset (a smaller value) also gives no rate instead
+/// of a negative one. Rates are per counter: each is `None` until both readings exist.
 /// Calls closer together than [`RollingProbe::min_interval`] do not recompute a rate
 /// over a few milliseconds: the previous counters are kept and the last rate is
 /// returned, so the next call at or after the interval measures over the whole span
@@ -464,10 +573,14 @@ impl Probe for ProcProbe {
 /// The `now` seam injects the clock; the production constructor uses [`Instant::now`].
 struct PreviousReading {
     refaults: Option<u64>,
+    refault_anon: Option<u64>,
     pswpout: Option<u64>,
+    pswpin: Option<u64>,
     at: Instant,
     refaults_per_s: Option<f64>,
+    refault_anon_per_s: Option<f64>,
     swapout_per_s: Option<f64>,
+    swapin_per_s: Option<f64>,
 }
 
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
@@ -533,27 +646,42 @@ impl Probe for RollingProbe {
             return Ok(base_snapshot(
                 &base,
                 prev.refaults_per_s,
+                prev.refault_anon_per_s,
                 prev.swapout_per_s,
+                prev.swapin_per_s,
             ));
         }
-        let (refaults_per_s, swapout_per_s) = match guard.as_ref() {
+        let (refaults_per_s, refault_anon_per_s, swapout_per_s, swapin_per_s) = match guard.as_ref()
+        {
             Some(prev) => {
                 let elapsed = at.duration_since(prev.at);
                 (
                     counter_rate(prev.refaults, base.refaults, elapsed),
+                    counter_rate(prev.refault_anon, base.refault_anon, elapsed),
                     counter_rate(prev.pswpout, base.pswpout, elapsed),
+                    counter_rate(prev.pswpin, base.pswpin, elapsed),
                 )
             }
-            None => (None, None),
+            None => (None, None, None, None),
         };
         *guard = Some(PreviousReading {
             refaults: base.refaults,
+            refault_anon: base.refault_anon,
             pswpout: base.pswpout,
+            pswpin: base.pswpin,
             at,
             refaults_per_s,
+            refault_anon_per_s,
             swapout_per_s,
+            swapin_per_s,
         });
-        Ok(base_snapshot(&base, refaults_per_s, swapout_per_s))
+        Ok(base_snapshot(
+            &base,
+            refaults_per_s,
+            refault_anon_per_s,
+            swapout_per_s,
+            swapin_per_s,
+        ))
     }
 }
 
@@ -968,6 +1096,205 @@ mod tests {
         assert_eq!(parse_vmstat_pswpout("nr_free_pages 1\n"), None);
         assert_eq!(parse_vmstat_pswpout(""), None);
         assert_eq!(parse_vmstat_pswpout("pswpout junk\n"), None);
+    }
+
+    #[test]
+    fn parse_vmstat_pswpin_cases() {
+        assert_eq!(parse_vmstat_pswpin("pswpin 4242\n"), Some(4242));
+        assert_eq!(parse_vmstat_pswpin("nr_free_pages 1\n"), None);
+        assert_eq!(parse_vmstat_pswpin(""), None);
+        assert_eq!(parse_vmstat_pswpin("pswpin junk\n"), None);
+        assert_eq!(parse_vmstat_pswpin("pswpin\n"), None);
+        assert_eq!(parse_vmstat_pswpin("pswpout 9\npswpin 7\n"), Some(7));
+    }
+
+    #[test]
+    fn parse_vmstat_refault_anon_cases() {
+        // The anon counter is chosen on its own line, never the file counter.
+        assert_eq!(
+            parse_vmstat_refault_anon(
+                "workingset_refault_file 777000\nworkingset_refault_anon 1234\n"
+            ),
+            Some(1234)
+        );
+        assert_eq!(
+            parse_vmstat_refault_anon("workingset_refault_anon 5\n"),
+            Some(5)
+        );
+        // Absent anon counter is None even when the file counter is present.
+        assert_eq!(
+            parse_vmstat_refault_anon("workingset_refault_file 777000\n"),
+            None
+        );
+        assert_eq!(parse_vmstat_refault_anon("nr_free_pages 1\n"), None);
+        assert_eq!(parse_vmstat_refault_anon(""), None);
+        assert_eq!(
+            parse_vmstat_refault_anon("workingset_refault_anon junk\n"),
+            None
+        );
+        assert_eq!(parse_vmstat_refault_anon("workingset_refault_anon\n"), None);
+    }
+
+    #[test]
+    fn parse_psi_full_cases() {
+        assert_eq!(
+            parse_psi_full("full avg10=1.25 avg60=2.50 avg300=9.99 total=5\n"),
+            Some((1.25, 2.5))
+        );
+        assert_eq!(parse_psi_full(PRESSURE), Some((0.0, 0.0)));
+        // Absent full line: None here, and the caller reports 0.0, 0.0.
+        let some_only = "some avg10=1.25 avg60=2.50 avg300=9.99 total=5\n";
+        assert_eq!(parse_psi_full(some_only), None);
+        assert_eq!(parse_psi(some_only), Some((1.25, 2.5)));
+        // Garbled full line: None (caller reports 0.0, 0.0); some still parses.
+        let garbled_full =
+            "some avg10=1.25 avg60=2.50 total=5\nfull avg10=soon avg60=0.10 total=0\n";
+        assert_eq!(parse_psi_full(garbled_full), None);
+        assert_eq!(parse_psi(garbled_full), Some((1.25, 2.5)));
+        assert_eq!(parse_psi_full("full avg10=1.00 total=0\n"), None);
+        assert_eq!(parse_psi_full(""), None);
+        assert_eq!(parse_psi_full("garbage\n"), None);
+        // A garbled some line still fails parse_psi (the existing Err path).
+        let garbled_some =
+            "some avg10=soon avg60=0.10 total=0\nfull avg10=1.00 avg60=1.00 total=0\n";
+        assert_eq!(parse_psi(garbled_some), None);
+        assert_eq!(parse_psi_full(garbled_some), Some((1.0, 1.0)));
+    }
+
+    fn active_swap_tree(name: &str, pressure: &str) -> TempDir {
+        let t = TempDir::new(name);
+        t.write("proc/meminfo", MEMINFO);
+        t.write("proc/pressure/memory", pressure);
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 100\nworkingset_refault_anon 200\npswpin 1000\npswpout 100\n",
+        );
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1048576\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        t
+    }
+
+    #[test]
+    fn proc_probe_zero_window_new_fields() {
+        // Zero window: swapin has no rate (like swapout), anon refaults read 0
+        // when the counter exists (like file refaults), full pressure is read.
+        let t = active_swap_tree(
+            "active-zero",
+            "some avg10=1.00 avg60=2.00 total=9\nfull avg10=3.00 avg60=4.00 total=7\n",
+        );
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.swapin_per_s, None);
+        assert_eq!(s.refault_anon_per_s, Some(0.0));
+        assert_eq!(s.psi_full_avg10, 3.0);
+        assert_eq!(s.psi_full_avg60, 4.0);
+    }
+
+    #[test]
+    fn proc_probe_zero_window_without_new_counters() {
+        // No pswpin / anon counters and no full line: swapin and anon rates are
+        // None, full pressure reports 0.0, 0.0.
+        let t = TempDir::new("active-absent");
+        t.write("proc/meminfo", MEMINFO);
+        t.write(
+            "proc/pressure/memory",
+            "some avg10=1.00 avg60=2.00 total=9\n",
+        );
+        t.write("proc/vmstat", "workingset_refault_file 100\npswpout 100\n");
+        t.write("proc/self/cgroup", "0::/worker1\n");
+        t.write("cgroup/worker1/memory.current", "1048576\n");
+        t.write("cgroup/worker1/memory.max", "max\n");
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let s = probe.snapshot(Duration::ZERO).expect("s");
+        assert_eq!(s.swapin_per_s, None);
+        assert_eq!(s.refault_anon_per_s, None);
+        assert_eq!(s.psi_full_avg10, 0.0);
+        assert_eq!(s.psi_full_avg60, 0.0);
+    }
+
+    #[test]
+    fn proc_probe_window_rates_and_reset_new_fields() {
+        // A 1 s window between the two vmstat reads: the snapshot sleeps, so give
+        // the second read different counters by rewriting the file partway is not
+        // possible; instead assert the zero-window contract above and the reset
+        // contract through the rolling probe tests. Here: a real 1 s window over
+        // a static fake tree advances by zero, so both rates are Some(0.0).
+        let t = active_swap_tree("active-window", PRESSURE);
+        let probe = ProcProbe::new(t.path().join("proc"), t.path().join("cgroup"));
+        let s = probe.snapshot(Duration::from_secs(1)).expect("s");
+        assert_eq!(s.swapin_per_s, Some(0.0));
+        assert_eq!(s.refault_anon_per_s, Some(0.0));
+    }
+
+    #[test]
+    fn rolling_probe_new_rates_first_second_and_too_soon() {
+        let t = active_swap_tree("rolling-new", PRESSURE);
+        let start = Instant::now();
+        let (clock, set) = fake_clock(start);
+        let rolling =
+            RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
+        // First call: no previous reading, so both new rates are None.
+        let s = rolling.snapshot(Duration::ZERO).expect("first");
+        assert_eq!(s.swapin_per_s, None);
+        assert_eq!(s.refault_anon_per_s, None);
+        // Two seconds pass: pswpin +2000 (1000/s), anon +400 (200/s).
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 100\nworkingset_refault_anon 600\npswpin 3000\npswpout 100\n",
+        );
+        *set.lock().expect("clock") = start + Duration::from_secs(2);
+        let s = rolling.snapshot(Duration::ZERO).expect("second");
+        assert_eq!(s.swapin_per_s, Some(1000.0));
+        assert_eq!(s.refault_anon_per_s, Some(200.0));
+        // Too soon: kept counters, last rates returned for the new fields too.
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 100\nworkingset_refault_anon 601\npswpin 3001\npswpout 100\n",
+        );
+        *set.lock().expect("clock") = start + Duration::from_secs(2) + Duration::from_millis(5);
+        let s = rolling.snapshot(Duration::ZERO).expect("too soon");
+        assert_eq!(s.swapin_per_s, Some(1000.0));
+        assert_eq!(s.refault_anon_per_s, Some(200.0));
+        // At the interval the rate measures from the kept 2 s reading:
+        // pswpin (6000-3000)=3000 over 3 s = 1000/s; anon (1200-600)=600 over 3 s = 200/s.
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 100\nworkingset_refault_anon 1200\npswpin 6000\npswpout 100\n",
+        );
+        *set.lock().expect("clock") = start + Duration::from_secs(5);
+        let s = rolling.snapshot(Duration::ZERO).expect("third");
+        assert_eq!(s.swapin_per_s, Some(1000.0));
+        assert_eq!(s.refault_anon_per_s, Some(200.0));
+    }
+
+    #[test]
+    fn rolling_probe_new_counter_reset_only_its_rate() {
+        let t = active_swap_tree("rolling-new-reset", PRESSURE);
+        let start = Instant::now();
+        let (clock, set) = fake_clock(start);
+        let rolling =
+            RollingProbe::with_clock(t.path().join("proc"), t.path().join("cgroup"), clock);
+        let _ = rolling.snapshot(Duration::ZERO).expect("first");
+        // pswpin resets (1000 -> 10) while anon advances: only swapin is None.
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 100\nworkingset_refault_anon 600\npswpin 10\npswpout 100\n",
+        );
+        *set.lock().expect("clock") = start + Duration::from_secs(2);
+        let s = rolling.snapshot(Duration::ZERO).expect("second");
+        assert_eq!(s.swapin_per_s, None);
+        assert_eq!(s.refault_anon_per_s, Some(200.0));
+        // Anon resets (600 -> 5) while pswpin advances from the kept reading
+        // (10 -> 2010): only the anon rate is None.
+        t.write(
+            "proc/vmstat",
+            "workingset_refault_file 100\nworkingset_refault_anon 5\npswpin 2010\npswpout 100\n",
+        );
+        *set.lock().expect("clock") = start + Duration::from_secs(4);
+        let s = rolling.snapshot(Duration::ZERO).expect("third");
+        assert_eq!(s.swapin_per_s, Some(1000.0));
+        assert_eq!(s.refault_anon_per_s, None);
     }
 
     #[test]
