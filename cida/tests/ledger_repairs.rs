@@ -1329,3 +1329,28 @@ fn a_landing_that_arrives_for_a_superseded_slice_stays_on_its_record() {
     assert!(why.contains("reached-main"), "{why}");
     assert!(l.reconcile(7).unwrap().is_empty());
 }
+
+#[test]
+fn only_a_slice_can_be_waited_for() {
+    let l = Ledger::open(dir("after-order"));
+    let order = l.add_order("o/r", "t", None, 1).unwrap();
+    let first = slice(&l, "o/r", &[], Some("b0"));
+    let attempt = l.commission_attempt(&first.id, 2).unwrap();
+    for wrong in [&order.id, &attempt.id] {
+        let added = l.add_slice(
+            "o/r",
+            "t",
+            None,
+            None,
+            std::slice::from_ref(wrong),
+            None,
+            None,
+            CLASS,
+            3,
+        );
+        assert!(
+            matches!(added, Err(LedgerError::InvalidInput(_))),
+            "{added:?}"
+        );
+    }
+}

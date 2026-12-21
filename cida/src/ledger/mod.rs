@@ -405,9 +405,7 @@ impl Ledger {
                         "slice {id} cannot depend on itself"
                     )));
                 }
-                if !state.items.contains_key(pt) {
-                    return Err(LedgerError::NotFound(format!("prerequisite {pt}")));
-                }
+                prerequisite_slice(state, pt)?;
                 if seen.insert(pt.to_string()) {
                     dedup_prereqs.push(pt.to_string());
                 }
@@ -1035,9 +1033,7 @@ impl Ledger {
                             "replacement slice {new_id} cannot depend on {p}"
                         )));
                     }
-                    if !simulated.items.contains_key(p) {
-                        return Err(LedgerError::NotFound(format!("prerequisite {p}")));
-                    }
+                    prerequisite_slice(&simulated, p)?;
                     if seen.insert(p.clone()) {
                         prereqs.push(p.clone());
                     }
@@ -1928,6 +1924,18 @@ fn record_late_landing(slice: &mut WorkItem, commit_id: &str, now: i64) -> bool 
     sd.landed_commit = Some(commit_id.to_string());
     slice.updated_at = now;
     true
+}
+
+/// Only a slice ever lands, so only a slice can be waited for.
+fn prerequisite_slice(state: &LedgerState, id: &str) -> Result<(), LedgerError> {
+    match state.items.get(id) {
+        None => Err(LedgerError::NotFound(format!("prerequisite {id}"))),
+        Some(item) if item.kind != ItemKind::Slice => Err(LedgerError::InvalidInput(format!(
+            "prerequisite {id} is a {}, not a slice",
+            item.kind
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// A landing that succeeded is a fact: it also lands a slice abandoned while it ran.
