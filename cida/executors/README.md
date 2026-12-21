@@ -18,8 +18,9 @@ cida run --executors claude.toml --until-idle
 | `CIDA_REVIEW_CMD`, `_NAME`, `_MAKER` | another reviewer: command, its name and maker | a fresh Claude session |
 | `CIDA_RUNNER_SUITE` | `<program> <clone> <commit>`: runs the commit's declared CI jobs (`.ci/`) as a runner does; 0 passed, 1 failed, else could not run | `runner-suite` |
 | `CIDA_CHECK_CMD` | check where the repository declares no CI | `cargo test` |
-| `CIDA_MAIN_CI_CMD` | is main red? (`CIDA_MAIN_COMMIT`; 0 no, 1 yes, else unknown) | the forge's commit status |
-| `CIDA_FORGE_TOKEN` | token for that status, if the forge needs one | none |
+| `CIDA_MAIN_CI_CMD` | is main green? (`CIDA_MAIN_COMMIT`; 0 yes, 1 red, else unknown) | the forge's commit status |
+| `CIDA_FORGE_TOKEN_CMD` | prints the token for that status, if the forge needs one | none |
+| `CIDA_FORGE_API_URL` | the forge's own address for questions | `CIDA_FORGE_URL` |
 | `CIDA_LAND_CMD` | publishing command (`CIDA_LAND_URL`, `CIDA_ITEM_COMMIT_ID`) | fast-forward `git push` |
 | `CIDA_CLAUDE_CMD` | builder program | `claude` |
 | `CIDA_WORK_ROOT` | clones, logs, kept commits | `~/.local/state/cida/work` |
@@ -67,13 +68,17 @@ not recorded as passed. No script waits before reporting a failure: the engine s
 A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. A landing publishes exactly the checked commit, and only while main's
-own CI is not red (no status counts as not red); otherwise it waits: it is asked again without
-end, with growing waits, and lands once main is green. `CIDA_FORGE_TOKEN` stays in the
-dispatcher: no job inherits it, a landing gets it on its stdin for that question, and `cida run`
-closes its own `/proc` entry to the jobs. Give it to that one process only
-(`CIDA_FORGE_TOKEN=... exec cida run ...`), not to a shell that lives on. This keeps it out of
-every environment; it is no wall against code the builder runs, which can use whatever else the
-account can read.
+own CI is green at exactly main's current commit. Red, pending, no answer, a redirect, an answer
+without that commit's state, or no check reported: it waits, is asked again without end with
+growing waits, and says which of these it is. A repository with no checks declares that itself
+(`.ci/jobs.json` with `"jobs": {}`). Work marked as repairing a commit (`CIDA_ITEM_REPAIRS`) lands
+on exactly that commit while it is red. `CIDA_FORGE_API_URL` names the forge's own address when
+`CIDA_FORGE_URL` is only a pointer to it.
+
+The token never is in an environment: `cida run` refuses `CIDA_FORGE_TOKEN` and takes
+`CIDA_FORGE_TOKEN_CMD`, a command that prints it, runs it for a landing and hands the token over on
+stdin. It is no wall against code the builder runs: that can run the same command, `git credential
+fill` and whatever else the account can.
 
 What it publishes is the reviewed range and nothing below it: main must hold the range's
 base already.

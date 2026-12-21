@@ -950,8 +950,10 @@ fn the_forge_token_reaches_the_ci_question_and_no_session() {
     let mut rig = Rig::new("token");
     rig.set("STANDIN_MODE", "env");
     let asked = rig.root.join("asked-with");
+    let token = rig.root.join("token");
+    write(&token, "tok-SECRET-value\n");
     rig.env
-        .push(("CIDA_FORGE_TOKEN", "tok-SECRET-value".to_string()));
+        .push(("CIDA_FORGE_TOKEN_CMD", format!("cat '{}'", token.display())));
     rig.env.push((
         "CIDA_MAIN_CI_CMD",
         format!("printf %s \"$CIDA_FORGE_TOKEN\" > '{}'", asked.display()),
@@ -961,14 +963,110 @@ fn the_forge_token_reaches_the_ci_question_and_no_session() {
 
     rig.assert_landed(&slice);
     let seen = fs::read_to_string(rig.root.join("standin/env.1")).expect("env");
-    assert!(seen.contains("STANDIN_MODE=env"), "{seen}");
-    assert!(!seen.contains("tok-SECRET"), "{seen}");
+    assert!(seen.contains("STANDIN_MODE=env"), "no environment listed");
+    assert!(
+        !seen.contains("tok-SECRET"),
+        "the token is in an environment"
+    );
+    let named: Vec<&str> = seen
+        .lines()
+        .filter(|l| l.starts_with("CIDA_FORGE_TOKEN"))
+        .collect();
+    assert!(named.is_empty(), "{named:?}");
     // The dispatcher itself is closed to its jobs.
-    assert!(seen.contains("closed "), "{seen}");
+    assert!(seen.contains("closed "), "the dispatcher could be read");
     assert_eq!(
         fs::read_to_string(asked).expect("asked"),
         "tok-SECRET-value"
     );
+}
+
+/// The gate on main, asked against a stand-in forge: only an understood success lets through.
+#[test]
+fn only_an_understood_success_for_that_commit_is_green() {
+    let rig = Rig::new("main-ci");
+    let server = rig.root.join("forge.py");
+    write(
+        &server,
+        r#"import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        case = self.path.split("/api/v1/repos/")[1].split("/")[1]
+        code, body = 200, {
+            "green": '{"state":"success","sha":"abc","total_count":1}',
+            "red": '{"state":"failure","sha":"abc","total_count":1}',
+            "pending": '{"state":"pending","sha":"abc","total_count":1}',
+            "other": '{"state":"success","sha":"def","total_count":1}',
+            "nostate": '{"sha":"abc"}',
+            "none": '{"state":"","sha":"abc","total_count":0}',
+            "page": "<html>hello</html>",
+            "moved": "",
+            "missing": "",
+        }[case]
+        if case == "moved": code = 302
+        if case == "missing": code = 404
+        self.send_response(code)
+        if code == 302: self.send_header("location", "http://elsewhere.invalid/")
+        self.end_headers()
+        self.wfile.write(body.encode())
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
+"#,
+    );
+    let mut forge = Command::new("python3")
+        .arg(&server)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3");
+    let mut port = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(forge.stdout.take().expect("stdout")),
+        &mut port,
+    )
+    .expect("port");
+    let common = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/common.sh");
+    let mut seen = Vec::new();
+    for case in [
+        "green", "red", "pending", "other", "nostate", "none", "page", "moved", "missing",
+    ] {
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                r#". "$0"; rc=0; main_ci abc || rc=$?; echo "$rc $ci_why""#,
+            ])
+            .arg(&common)
+            .env("CIDA_WORK_ROOT", rig.root.join("work"))
+            .env(
+                "CIDA_FORGE_URL",
+                format!("http://127.0.0.1:{}", port.trim()),
+            )
+            .env("CIDA_ITEM_REPO", format!("org/{case}"))
+            .env("CIDA_ITEM_ID", "x")
+            .env_remove("CIDA_MAIN_CI_CMD")
+            .output()
+            .expect("bash");
+        seen.push(format!(
+            "{case} {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ));
+    }
+    let _ = forge.kill();
+    let _ = forge.wait();
+    for (line, start) in seen.iter().zip([
+        "green 0",
+        "red 1 is red",
+        "pending 2 has CI in state 'pending'",
+        "other 2 has a CI status answer that is not understood",
+        "nostate 2 has a CI status answer that is not understood",
+        "none 2 has no check reported",
+        "page 2 has a CI status answer that is not understood",
+        "moved 2 has a CI status behind a redirect to http://elsewhere.invalid/",
+        "missing 2 has a CI status answered with HTTP 404",
+    ]) {
+        assert!(line.starts_with(start), "{seen:#?}");
+    }
 }
 
 #[test]

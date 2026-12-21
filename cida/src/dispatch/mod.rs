@@ -138,8 +138,30 @@ enum Watched {
     },
 }
 
-/// The one secret a job may be given.
+/// The token itself, which `cida run` refuses to start with, and the command that prints it.
 pub const FORGE_TOKEN: &str = "CIDA_FORGE_TOKEN";
+pub const FORGE_TOKEN_CMD: &str = "CIDA_FORGE_TOKEN_CMD";
+
+/// The token as the command prints it. Without one the landing asks without, and waits if the
+/// forge does not answer that.
+fn forge_token(command: &str) -> Option<String> {
+    let out = Command::new("sh")
+        .args(["-c", command])
+        .env_remove(FORGE_TOKEN_CMD)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output();
+    let token = out
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && !t.contains('\n'));
+    if token.is_none() {
+        eprintln!("cida run: {FORGE_TOKEN_CMD} gave no token");
+    }
+    token
+}
 
 /// Single-process dispatcher loop owning sensors, holds, publication serialization, leases, and
 /// child execution.
@@ -165,8 +187,9 @@ pub struct Dispatcher {
     short_since: Option<Instant>,
     /// The pressure counters could not be read at the last pass (said once).
     pressure_unknown: bool,
-    /// `CIDA_FORGE_TOKEN` of this process. No job inherits it; a landing gets it on its stdin.
-    forge_token: Option<String>,
+    /// `CIDA_FORGE_TOKEN_CMD`: prints the forge token. Run for a landing, which gets the token on
+    /// its stdin; no job sees the command or an environment with the token.
+    forge_token_cmd: Option<String>,
     /// Stopping on purpose: nothing new starts.
     draining: bool,
     /// Optional external stop flag (e.g. signal handler or test harness).
@@ -216,7 +239,9 @@ impl Dispatcher {
             memory,
             ledger_errors: 0,
             pressure_unknown: false,
-            forge_token: std::env::var(FORGE_TOKEN).ok().filter(|t| !t.is_empty()),
+            forge_token_cmd: std::env::var(FORGE_TOKEN_CMD)
+                .ok()
+                .filter(|t| !t.is_empty()),
             draining: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -1297,11 +1322,12 @@ impl Dispatcher {
             c
         };
 
-        cmd.env_remove(FORGE_TOKEN);
+        cmd.env_remove(FORGE_TOKEN).env_remove(FORGE_TOKEN_CMD);
         let token = self
-            .forge_token
-            .clone()
-            .filter(|_| item.kind == ItemKind::Landing);
+            .forge_token_cmd
+            .as_deref()
+            .filter(|_| item.kind == ItemKind::Landing)
+            .and_then(forge_token);
         if token.is_some() {
             cmd.env("CIDA_FORGE_TOKEN_STDIN", "1");
         }

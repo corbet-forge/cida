@@ -6,10 +6,9 @@
 #
 # No script waits before reporting a failure: the engine spaces the retries.
 
-# The forge token is for reading main's CI status and nothing else: it leaves the environment here,
-# so no session, check or publishing command started by these scripts inherits it.
-# The dispatcher hands a landing the token on stdin, so that no environment on the way holds it.
-forge_token=${CIDA_FORGE_TOKEN:-}
+# The forge token is for reading main's CI status and nothing else. The dispatcher hands it to a
+# landing on stdin, so that no environment on the way ever holds it.
+forge_token=
 if [ "${CIDA_FORGE_TOKEN_STDIN:-}" = 1 ]; then
   IFS= read -r forge_token || true
 fi
@@ -102,28 +101,65 @@ contained() {
   return 1
 }
 
-# main_ci <sha>: is main's own CI red at this commit? 0 not red, 1 red, 2 unknown.
-#   CIDA_MAIN_CI_CMD  shell command that answers it, given CIDA_ITEM_REPO and CIDA_MAIN_COMMIT
-# Without it the forge's commit status is read (CIDA_FORGE_TOKEN if it needs one). A forge that is
-# a directory has no CI.
+# main_ci <sha>: is main's own CI green at exactly this commit? 0 green, 1 red, 2 anything else;
+# ci_why says which. Only a clearly understood success is green.
+#   CIDA_MAIN_CI_CMD    shell command that answers it (0 green, 1 red), given CIDA_ITEM_REPO and
+#                       CIDA_MAIN_COMMIT
+#   CIDA_FORGE_API_URL  the forge's own address for questions (default: CIDA_FORGE_URL); a redirect
+#                       is refused, the token goes to this host only
+# A repository with no checks says so in its own declaration: .ci/jobs.json with "jobs": {}.
+# A forge that is a directory has no CI.
 main_ci() {
-  local rc=0 out
+  local rc=0 out body code moved state count api
+  ci_why=
   if [ -n "${CIDA_MAIN_CI_CMD:-}" ]; then
     CIDA_MAIN_COMMIT=$1 CIDA_FORGE_TOKEN=$forge_token bash -c "$CIDA_MAIN_CI_CMD" < /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
+    case $rc in
+      0) return 0 ;;
+      1) ci_why="is red"; return 1 ;;
+    esac
+    ci_why="has a CI status that could not be asked for (exit $rc)"
+    return 2
   fi
-  case ${CIDA_FORGE_URL:-} in
+  api=${CIDA_FORGE_API_URL:-${CIDA_FORGE_URL:-}}
+  case $api in
+    /* | file://*) return 0 ;;
     http://* | https://*) ;;
-    *) return 0 ;;
+    *) ci_why="has a CI status that cannot be asked at '$api'"; return 2 ;;
   esac
   # The token goes in on stdin, never on a command line.
   out=$(if [ -n "$forge_token" ]; then printf 'header = "Authorization: token %s"\n' "$forge_token"; fi |
-    curl -q --config - -fsS -m 30 "${CIDA_FORGE_URL%/}/api/v1/repos/$REPO/commits/$1/status") || return 2
-  case $(jq -r '.state // ""' <<< "$out") in
-    failure | error) return 1 ;;
+    curl -q --config - -sS -m 30 -w '\n%{http_code} %{redirect_url}' \
+      "${api%/}/api/v1/repos/$REPO/commits/$1/status") || {
+    ci_why="has a CI status with no answer from $api"
+    return 2
+  }
+  body=${out%$'\n'*}
+  read -r code moved <<< "${out##*$'\n'}"
+  case $code in
+    200) ;;
+    3*) ci_why="has a CI status behind a redirect to ${moved:-elsewhere}; name the forge's own address"; return 2 ;;
+    *) ci_why="has a CI status answered with HTTP $code"; return 2 ;;
   esac
-  return 0
+  state=$(jq -er --arg sha "$1" 'select(type == "object" and has("state") and .sha == $sha) | .state | strings' \
+    <<< "$body" 2>/dev/null) || {
+    ci_why="has a CI status answer that is not understood"
+    return 2
+  }
+  case $state in
+    success) return 0 ;;
+    failure | error) ci_why="is red"; return 1 ;;
+  esac
+  count=$(jq -r '.total_count // empty' <<< "$body")
+  if [ "$count" = 0 ]; then
+    if git -C "$KEEP" show "$1:.ci/jobs.json" 2>/dev/null | jq -e '.jobs == {}' > /dev/null 2>&1; then
+      return 0
+    fi
+    ci_why="has no check reported, and the repository does not declare that it has none"
+    return 2
+  fi
+  ci_why="has CI in state '${state:-unknown}'"
+  return 2
 }
 
 # Cleaning up never changes a job's verdict: a failing command in an EXIT trap would.

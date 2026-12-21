@@ -184,6 +184,15 @@ pub fn run_main(args: &[String]) -> i32 {
         eprintln!("cida run: cannot close this process to its jobs: {e}");
         return 1;
     }
+    // An environment keeps what a process was started with, and jobs can read it.
+    if std::env::var_os(super::FORGE_TOKEN).is_some() {
+        eprintln!(
+            "cida run: {} is set; give the dispatcher {} (a command that prints the token) instead",
+            super::FORGE_TOKEN,
+            super::FORGE_TOKEN_CMD
+        );
+        return 2;
+    }
     let mut dispatcher = Dispatcher::new(opts);
     // A stop on purpose: nothing new starts, running jobs are waited for and then left to the
     // next dispatcher.

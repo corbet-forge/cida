@@ -35,6 +35,8 @@ dir=$(mktemp -d "$WORK_ROOT/attempts/$ID.XXXXXX")
 clone=$dir/repo
 git clone -q "$url" "$clone" 2> "$dir/clone.err" || transport "clone failed: $(tail -n 5 "$dir/clone.err")"
 keep_repo
+# Also when stopped half way: the sources and build output do not stay behind.
+trap 'remove_tree "$clone/.cida"; remove_tree "$clone/.cargo-home"' EXIT
 git -C "$clone" fetch -q "$KEEP" '+refs/cida/*:refs/cida/*'
 main=$(git -C "$clone" rev-parse -q --verify refs/remotes/origin/main || true)
 
