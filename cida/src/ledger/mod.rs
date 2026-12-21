@@ -539,17 +539,19 @@ impl Ledger {
                     slice.state
                 )));
             }
+            if let Some(open) = chain::open_work(state, &slice) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "slice {slice_id} already has active work {}",
+                    open.id
+                )));
+            }
             let (tier, streak, base_commit) = match &slice.details {
                 ItemDetails::Slice(sd) => {
-                    if let Some(active) = &sd.active_work_id {
-                        return Err(LedgerError::InvalidTransition(format!(
-                            "slice {slice_id} already has active work {active}"
-                        )));
-                    }
                     (sd.current_tier, sd.failure_streak, sd.base_commit.clone())
                 }
                 _ => unreachable!(),
             };
+            let attempt_number = next_attempt_number(state, Some(slice_id));
 
             let att_id = allocate_id(state, ItemKind::Attempt, None)?;
             let attempt = WorkItem {
@@ -569,7 +571,7 @@ impl Ledger {
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Attempt(AttemptDetails {
-                    attempt_number: 1,
+                    attempt_number,
                     failure_streak: streak,
                     source_tier: tier,
                     builder: None,
@@ -1217,6 +1219,19 @@ impl Ledger {
             }
         }
 
+        // 4b: A slice must not wait on work that ended without a successor.
+        let slice_ids: Vec<String> = state
+            .items
+            .values()
+            .filter(|it| it.kind == ItemKind::Slice && it.state != ItemState::Terminal)
+            .map(|it| it.id.clone())
+            .collect();
+        for sid in slice_ids {
+            if chain::release_ended_work(&mut state, &mut upserts, &sid, now) {
+                report.released_waiting.push(sid);
+            }
+        }
+
         // 5: Release any `Waiting` item whose prerequisites are all landed and has no active child.
         let waiting_ids: Vec<String> = state
             .items
@@ -1554,6 +1569,12 @@ fn apply_outcome_atomic(
     }
 
     upserts.insert(item.id.clone(), item.clone());
+    if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {
+        if let Some(sid) = &item.slice_id {
+            simulated.items.insert(item.id.clone(), item.clone());
+            chain::release_ended_work(&mut simulated, &mut upserts, sid, now);
+        }
+    }
     state.next_id = simulated.next_id;
 
     Ok((
@@ -1904,6 +1925,19 @@ pub fn compute_order_blockers(state: &LedgerState, order: &WorkItem) -> OrderBlo
                     unlanded.insert(sid);
                 }
             },
+        }
+    }
+
+    // A replan order is for splitting or dropping its slice: done only once that happened.
+    if let ItemDetails::Order(od) = &order.details {
+        if let Some(target) = &od.replan_of {
+            if state
+                .items
+                .get(target)
+                .is_some_and(|s| s.state != ItemState::Terminal)
+            {
+                unlanded.insert(target.clone());
+            }
         }
     }
 

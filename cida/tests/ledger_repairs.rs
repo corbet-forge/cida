@@ -235,3 +235,53 @@ fn unknown_builder_maker_cannot_pass_review() {
     let recorded = l.record_outcome(&review.id, land("b", "c"), 3);
     assert!(recorded.is_err(), "independence unknown: {recorded:?}");
 }
+
+#[test]
+fn abandoned_attempt_leaves_the_slice_startable() {
+    let l = Ledger::open(dir("abandoned-attempt"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let first = l.commission_attempt(&s.id, 2).unwrap();
+    l.record_outcome(
+        &first.id,
+        Outcome::Abandoned {
+            reason: "x".into(),
+            by: "y".into(),
+        },
+        3,
+    )
+    .unwrap();
+    l.reconcile(4).unwrap();
+    let again = l.commission_attempt(&s.id, 5);
+    assert!(
+        again.is_ok(),
+        "ready but can never be started: {again:?}; {}",
+        l.why(&s.id, 5).unwrap().summary
+    );
+}
+
+#[test]
+fn replan_order_cannot_finish_while_its_slice_is_whole() {
+    let l = Ledger::open(dir("replan-done"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let mut item = l.commission_attempt(&s.id, 2).unwrap();
+    for _ in 0..3 {
+        item = next(
+            &l,
+            &item.id,
+            Outcome::Failed {
+                class: FailureClass::Build,
+                reason: "x".into(),
+            },
+        );
+    }
+    assert_eq!(item.kind, ItemKind::Order);
+    l.set_order_plan_empty(&item.id, true, 5).unwrap();
+    let done = l.record_outcome(&item.id, Outcome::Done, 6);
+    l.reconcile(7).unwrap();
+    assert!(done.is_err(), "done although the slice was never split");
+    let commission = l.commission_attempt(&s.id, 8);
+    assert!(
+        commission.is_err(),
+        "the replan is still open: {commission:?}"
+    );
+}
