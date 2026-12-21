@@ -57,11 +57,15 @@ not be started (systemd-run exited <n>)` on stderr, no reservation left) — so 
 `systemd-run` is never mistaken for a failing command.
 
 ```text
-cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json]
-cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]
-cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]
-cida admit list [--json] [--state-dir <dir>]
-cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>]
+cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]
+cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]
+cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--tasks-max <n>] -- <command> [args...]
+cida admit list [--json] [--state-dir <dir>] [--config <path>]
+cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]
+cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]
+cida guard requeued [--json] [--state-dir <dir>]
+cida guard clear <work-id> [--state-dir <dir>]
+cida status [--json] [--state-dir <dir>] [--config <path>]   (also: cida guard status ...)
 (internal) cida admit enter --id <id> --state-dir <dir> -- <command...>
 ```
 
@@ -75,6 +79,17 @@ pressure (see below; both default to 0). `--cgroup` names the caller's cgroup (a
 caller's own cgroup from `/proc/self/cgroup` is read. `--json` prints one JSON object with
 `verdict`, `granted`, `reasons`, `peak_source`, `peak_kib` and every input and derived number —
 the same numbers as the text output.
+
+`--repo <org/repo>` and `--work-id <id>` carry the work's identity through: peaks are learned
+per (class, repo) pair (falling back to the class-wide peak), and the work id is what the guard's
+requeue-once mark (`requeue.json`, below) keys on. `--from-requeue` consumes the single requeue
+of a stop-marked `--work-id` (see `guard` below); without it a blind admission of a marked work
+is refused with the `stop-marked` reason, never floored and never waited on. `--wait` blocks
+until admission succeeds on a transient refusal (memory, pressure, refaults, swapping,
+caller-limit, cooldown), re-checking at most every `wait_retry_ms` and waking at once on a
+reservation change; `--wait-timeout-s <sec>` bounds the wait (`--wait-timeout-s` implies
+`--wait`). `--tasks-max <n>` is the process ceiling set on the scope `admit run` creates
+(0 = none; see the settings table).
 
 The decision, in order (all reasons are collected, never just the first): memory pressure
 (`some`, `avg60` at or above its gate, or `avg10` at or above its gate) refuses as `pressure`;
@@ -125,7 +140,14 @@ gate spawns nothing.
 ### Settings
 
 Each limit is settable by flag or by the environment variable `CIDA_ADMIT_<NAME>`; the flag wins.
-Units are in the name.
+Units are in the name. Thresholds are data, not code: `--config <path>` (or
+`CIDA_ADMIT_CONFIG=<path>`) loads one JSON object whose keys are the setting names
+(`reserve_mib`, `pressure_avg10_gate`, `class_defaults_mib`, …); an unknown key or an
+out-of-range value is refused. Precedence is flag > environment > config file > defaults.
+[`admit-config.example.json`](admit-config.example.json) is a complete example, including the
+per-kind starting peaks in `class_defaults_mib` (`agent` 4096 MiB, `builder` 3072 MiB,
+`compile` 4096 MiB, `check`/`review`/`reviewer` 2048 MiB) used for a class with no measurement
+yet — data a host sets once, so starting values can be tuned without a rebuild.
 
 | Setting | Flag | Env | Default | Reasoning |
 |---|---|---|---|---|
@@ -149,6 +171,13 @@ Units are in the name.
 | `stops_file` | `--stops-file` | `CIDA_ADMIT_STOPS_FILE` | `<state_dir>/stops.log` | Where the watcher appends one line per stop, with an ISO-8601 UTC timestamp in front. |
 | `stoppable_classes` | `--stoppable-classes` | `CIDA_ADMIT_STOPPABLE_CLASSES` | `agent,builder,reviewer` | The classes whose scopes the watcher may stop at all, and the only ones that get a stop threshold (`MemoryHigh`) at scope creation. Classes not listed are reserved and run in a scope, but get no `MemoryHigh` and no stop. |
 | `notify_cmd` | `--notify-cmd` | `CIDA_ADMIT_NOTIFY_CMD` | none | The program run once per stop with the stop line as its single argument. Default none (no `notify-send` default any more); a failing or missing notifier is reported and never fails the stop. |
+| `class_defaults_mib` | `--class-defaults kind=mib,...` | `CIDA_ADMIT_CLASS_DEFAULTS` | empty | Declared starting peak per step kind (MiB) for a class with no measurement yet; still data (config key `class_defaults_mib`, see [`admit-config.example.json`](admit-config.example.json)). |
+| `tasks_max` | `--tasks-max` | `CIDA_ADMIT_TASKS_MAX` | 2500 | Process ceiling (`TasksMax`) set on every scope `admit run` creates; 0 = no ceiling. A scope over it is a fault (a fork bomb), stopped at once by the guard — see `guard` below. |
+| `guard_floor_mib` | `--guard-floor-mib` | `CIDA_ADMIT_GUARD_FLOOR_MIB` | 10240 | Free-memory floor (MiB) for guard pressure stops: a PSI event stops a victim only while `MemAvailable` is below this. |
+| `psi_trigger_stall_us` / `psi_trigger_window_us` | `--psi-trigger-stall-us` / `--psi-trigger-window-us` | `CIDA_ADMIT_PSI_TRIGGER_STALL_US` / `CIDA_ADMIT_PSI_TRIGGER_WINDOW_US` | 150000 / 2000000 | The kernel PSI trigger the guard registers on `/proc/pressure/memory`: stall bound and window in microseconds (window 0.5 s–10 s, stall at most the window). |
+| `wait_retry_ms` | `--wait-retry-ms` | `CIDA_ADMIT_WAIT_RETRY_MS` | 5000 | Bounded recheck interval for a blocking `--wait` admission: the waiter wakes at most this often even when no reservation changes (external memory recovery has no file event). |
+| `admit_cooldown_s` | `--admit-cooldown-s` | `CIDA_ADMIT_COOLDOWN_S` | 0 | Minimum seconds between consecutive admissions under `reservations.lock`; 0 disables. A start inside the cooldown is refused with the `cooldown` reason (transient for `--wait`, never floored). |
+| `stops_events_file` | `--stops-events-file` | `CIDA_ADMIT_STOPS_EVENTS_FILE` | `<state_dir>/stops.jsonl` | Where structured stop events are appended as JSON lines (one per stop); read by `cida status`. |
 
 ### State file
 
@@ -383,6 +412,79 @@ cida admit run --class agent --peak-mib 4096 -- claude-go --name w1 -- -p "task"
 | Stopped by the watcher | Exit 143 (TERM) or 137 (KILL); the reason is the line in the stops file (`<state_dir>/stops.log`). |
 | Needs | `cida` on PATH, a systemd user manager (`systemctl --user`), and for stops the watcher unit running (`systemd/cida-admit-watch.service`, enabled by whoever owns the host). Without the watcher a worker is still scoped and reserved, but nothing stops it. |
 | Not for | Anything admit did not start. The watcher cannot be pointed at another process, a service or a session scope. |
+
+### guard: the event-driven guard, victims, requeue-once
+
+`cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]`
+is the long-running guard (ship [`systemd/cida-guard.service`](systemd/cida-guard.service) as a
+user unit, `Restart=always`; nothing is installed by the program). It is fully event-driven —
+no polling interval and no cron: it registers the kernel **PSI trigger** on
+`/proc/pressure/memory` (`some avg10/60` stall `psi_trigger_stall_us` within
+`psi_trigger_window_us`, `--no-psi` opts out — and `--once` never opens the pressure file),
+watches the state directory and, per armed scope, both `<cgroup>/memory.events`
+(`memory.high` crossings) and `<cgroup>/pids.events` (process-ceiling hits), and blocks in
+`poll` until the next real deadline (grace, confirm re-check, pending expiry).
+
+On a **PSI pressure event** while free memory is below the guard floor (`guard_floor_mib`) it
+first sweeps process ceilings (below), then picks one victim — the same protected scopes the
+watcher may stop, identity re-verified before any signal: the stoppable scope most over its
+own reservation (`committed − peak`, largest excess), or when none is over, the youngest
+stoppable scope. One victim per pressure event. `--once` evaluates every armed scope once
+(`--confirm-now` takes the confirm samples back to back) and exits.
+
+The **process ceiling** is immediate, not sampled: `admit run` sets `TasksMax` (`tasks_max`)
+on the scope it creates, and the guard stops a scope in a single sample when `pids.events`
+shows `max` above zero or `pids.current` exceeds `tasks_max` — a fork bomb is a fault, not
+load, so it never waits for `stop_samples`.
+
+Every stop the watcher or the guard sends appends a structured record to `stops.jsonl`
+(`stops_events_file` setting, default `<state_dir>/stops.jsonl`): timestamp (UTC ISO-8601),
+id, unit, class, repo, work-id, the reason (`over_reservation`, `pressure_over_reservation`,
+`pressure_youngest`, `pids_ceiling`), a detail line, committed/current/peak KiB, the
+reservation, pids current/max, and whether the work was requeued or restart-blocked. When the
+stopped scope carried a `--work-id`, the stop also writes the **requeue-once** mark in
+`requeue.json`: the work goes back into its queue exactly once (`requeued`). A blind
+`cida admit`/`admit run` for a marked work-id is refused (`stop-marked`); `--from-requeue`
+consumes the single requeue (`retrying`) and a clean exit of that retry clears the mark. A
+second stop of the same work-id **blocks** it (`blocked`) — never admitted again, not even with
+`--from-requeue` — until `cida guard clear <work-id>` removes the mark. `cida guard requeued
+[--json]` lists the marks; the kernel OOM killer remains the final anchor, not replaced.
+
+### status: one fast lock-free reading for humans and the bar
+
+`cida status [--json]` (identical as `cida guard status [--json]`) is the single fast state
+command, built for a human and for the desktop bar (`cbar`): lock-free (it never takes
+`reservations.lock`) and sleep-free (the probe reads with a zero window), reading `/proc`
+(`meminfo`, `pressure/memory`, ZFS `arcstats`) and the cgroup v2 files of every live
+reservation directly. It reports:
+
+- live admitted workers: id/work-id, class, repository, state (`pending`, `expired`, `armed`,
+  `armed-gone`), whether stoppable, the reservation and stop threshold, current / committed
+  (`anon + shmem + swap`) / peak memory, and pids current against its ceiling (`pids.max`,
+  falling back to the reservation's `tasks_max`);
+- system memory: `MemAvailable`, ARC available/reclaimable/credit, the reserve, total reserved
+  now, the budget, the guard floor, and PSI `some` avg10/avg60;
+- stops today: the count and the structured events from `stops.jsonl` whose timestamp starts
+  with today's UTC date;
+- the requeued/blocked work waiting in `requeue.json` (sorted by work-id).
+
+```text
+$ cida status
+memory: free 54.0 GiB, reserved 3.2 GiB, budget 36.2 GiB (reserve 16.0 GiB, guard floor 10.0 GiB), pressure avg10 0.00 % avg60 0.08 %
+workers: 1
+  step-1 builder [example/repo] armed reserved 3.0 GiB current 2.0 GiB committed 2.2 GiB peak 2.5 GiB pids 42/2500
+stops today: 1
+  2026-12-21T06:59:00Z step-1 builder pressure_youngest 2.2 GiB
+requeued: 1, blocked: 0
+  step-1 (requeued, stops=1, pressure_youngest)
+```
+
+`--json` prints one object (`timestamp`, `memory`, `workers`, `stops_today` as
+`{count, events}`, `requeue`) with the same numbers. Exit 0 when the memory reading is
+readable, 1 when it is unreadable (the report is still printed, `memory.unreadable` set, so
+the bar sees the error), 2 on usage error. The usual settings flags apply (reserve, ARC
+credit, guard floor, …); `--proc-root`/`--cgroup-root` are the hidden test roots, and
+`--now-epoch <secs>` pins “today” for deterministic tests.
 
 ## order
 

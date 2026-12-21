@@ -1,0 +1,270 @@
+//! CLI test: `cida status` (and `cida guard status`) against fake proc/cgroup/state fixtures.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// 2026-12-21T07:00:00Z, pinned so "today" is deterministic.
+const NOW: &str = "1797836400";
+
+struct Fixture {
+    root: PathBuf,
+    proc: PathBuf,
+    cgroup: PathBuf,
+    state: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let n = NEXT.fetch_add(1, AtomicOrdering::SeqCst);
+        let root = std::env::temp_dir().join(format!("cida-status-cli-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        let cgroup = root.join("cgroup");
+        let state = root.join("state");
+        let armed_dir = cgroup
+            .join("user.slice/u")
+            .join("cida-admit-abc123worker.scope");
+        std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+        std::fs::create_dir_all(proc.join("spl/kstat/zfs")).expect("mkdir");
+        std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+        std::fs::create_dir_all(&armed_dir).expect("mkdir");
+        std::fs::create_dir_all(&state).expect("mkdir");
+        std::fs::write(
+            proc.join("meminfo"),
+            "MemTotal: 67108864 kB\nMemAvailable: 56623104 kB\n",
+        )
+        .expect("w");
+        std::fs::write(
+            proc.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("w");
+        std::fs::write(
+            proc.join("spl/kstat/zfs/arcstats"),
+            "24 1 0x01 148 40256 1741276184 152451429050837\nname                            type data\nhits                            4    24580676692\nsize                            4    4294967296\nc_min                           4    1073741824\nc_max                           4    999999999999\n",
+        )
+        .expect("w");
+        std::fs::write(proc.join("sys/kernel/random/boot_id"), "test-boot\n").expect("w");
+        // Armed worker cgroup: 2 GiB current, anon 1.5 GiB + shmem 256 MiB + swap 512 MiB
+        // committed, 2.5 GiB peak, 42 pids with no numeric pids.max (fallback: tasks_max).
+        std::fs::write(armed_dir.join("memory.current"), "2147483648\n").expect("w");
+        std::fs::write(
+            armed_dir.join("memory.stat"),
+            "anon 1610612736\nfile 1048576\nshmem 268435456\n",
+        )
+        .expect("w");
+        std::fs::write(armed_dir.join("memory.swap.current"), "536870912\n").expect("w");
+        std::fs::write(armed_dir.join("memory.peak"), "2684354560\n").expect("w");
+        std::fs::write(armed_dir.join("pids.current"), "42\n").expect("w");
+        std::fs::write(armed_dir.join("pids.max"), "max\n").expect("w");
+        // Reservations: one armed (step-1), one fresh pending.
+        std::fs::write(
+            state.join("reservations.json"),
+            "{\"version\":2,\"boot_id\":\"test-boot\",\"reservations\":[\
+             {\"id\":\"abc123worker\",\"class\":\"builder\",\"peak_kib\":3145728,\"stop_kib\":4718592,\"owner_uid\":1000,\"boot_id\":\"test-boot\",\"unit\":\"cida-admit-abc123worker.scope\",\"granted_at\":1797835800,\"state\":\"armed\",\"invocation_id\":\"inv-1\",\"cgroup\":\"/user.slice/u/cida-admit-abc123worker.scope\",\"cgroup_inode\":42,\"armed_at\":1797835900,\"repo\":\"example/repo\",\"work_id\":\"step-1\",\"tasks_max\":2500},\
+             {\"id\":\"pend1\",\"class\":\"reviewer\",\"peak_kib\":2097152,\"stop_kib\":0,\"owner_uid\":1000,\"boot_id\":\"test-boot\",\"unit\":\"cida-admit-pend1.scope\",\"granted_at\":1797836390,\"state\":\"pending\",\"invocation_id\":null,\"cgroup\":null,\"cgroup_inode\":null,\"armed_at\":null,\"repo\":null,\"work_id\":null,\"tasks_max\":0}\
+             ],\"last_admitted_at\":1797836390}\n",
+        )
+        .expect("w");
+        // One stop yesterday UTC, one today UTC: only today's may appear.
+        std::fs::write(
+            state.join("stops.jsonl"),
+            concat!(
+                "{\"ts\":\"2026-12-20T07:00:00Z\",\"id\":\"old1\",\"unit\":\"cida-admit-old1.scope\",\"class\":\"builder\",\"repo\":\"example/repo\",\"work_id\":\"step-old\",\"why\":\"pids_ceiling\",\"detail\":\"pids\",\"memory_kib\":4194304,\"memory_current_kib\":null,\"memory_peak_kib\":null,\"reserved_kib\":3145728,\"pids_current\":null,\"pids_max\":0,\"requeued\":true,\"restart_blocked\":false}\n",
+                "{\"ts\":\"2026-12-21T06:59:00Z\",\"id\":\"today1\",\"unit\":\"cida-admit-today1.scope\",\"class\":\"builder\",\"repo\":\"example/repo\",\"work_id\":\"step-1\",\"why\":\"pressure_youngest\",\"detail\":\"pressure\",\"memory_kib\":2359296,\"memory_current_kib\":2097152,\"memory_peak_kib\":2621440,\"reserved_kib\":3145728,\"pids_current\":42,\"pids_max\":2500,\"requeued\":true,\"restart_blocked\":false}\n",
+            ),
+        )
+        .expect("w");
+        std::fs::write(
+            state.join("requeue.json"),
+            "{\"version\":1,\"entries\":[\
+             {\"work_id\":\"step-1\",\"class\":\"builder\",\"repo\":\"example/repo\",\"status\":\"requeued\",\"stop_count\":1,\"last_why\":\"pressure_youngest\",\"last_detail\":\"pressure\",\"last_stopped_at\":\"2026-12-21T06:59:00Z\",\"last_memory_kib\":2359296,\"last_pids_current\":42},\
+             {\"work_id\":\"step-2\",\"class\":\"builder\",\"repo\":\"example/repo\",\"status\":\"blocked\",\"stop_count\":2,\"last_why\":\"pids_ceiling\",\"last_detail\":\"pids\",\"last_stopped_at\":\"2026-12-21T06:58:00Z\",\"last_memory_kib\":4194304,\"last_pids_current\":2501}\
+             ]}\n",
+        )
+        .expect("w");
+        Fixture {
+            root,
+            proc,
+            cgroup,
+            state,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let bin = env!("CARGO_BIN_EXE_cida");
+        std::process::Command::new(bin)
+            .args(args)
+            .arg("--proc-root")
+            .arg(&self.proc)
+            .arg("--cgroup-root")
+            .arg(&self.cgroup)
+            .arg("--state-dir")
+            .arg(&self.state)
+            .arg("--now-epoch")
+            .arg(NOW)
+            .output()
+            .expect("run cida")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn worker<'a>(doc: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    doc["workers"]
+        .as_array()
+        .expect("workers array")
+        .iter()
+        .find(|w| w["id"] == serde_json::json!(id))
+        .unwrap_or_else(|| panic!("worker {id} present"))
+}
+
+#[test]
+fn status_json_reports_memory_workers_stops_today_and_requeue() {
+    let fx = Fixture::new();
+    let out = fx.run(&["status", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is one JSON object");
+    assert_eq!(doc["timestamp"], serde_json::json!("2026-12-21T07:00:00Z"));
+    let memory = &doc["memory"];
+    assert_eq!(memory["mem_available_kib"], serde_json::json!(56623104));
+    assert_eq!(memory["arc_available"], serde_json::json!(true));
+    assert_eq!(memory["arc_reclaimable_kib"], serde_json::json!(3145728));
+    assert_eq!(memory["arc_credit_kib"], serde_json::json!(1572864));
+    assert_eq!(memory["reserve_kib"], serde_json::json!(16777216));
+    // armed: peak 3145728 - (anon+shmem 1835008) = 1310720; pending fresh: full 2097152.
+    assert_eq!(memory["reserved_kib"], serde_json::json!(3407872));
+    assert_eq!(memory["budget_kib"], serde_json::json!(38010880));
+    assert_eq!(memory["guard_floor_kib"], serde_json::json!(10485760));
+    assert_eq!(memory["unreadable"], serde_json::Value::Null);
+
+    let armed = worker(&doc, "abc123worker");
+    assert_eq!(armed["class"], serde_json::json!("builder"));
+    assert_eq!(armed["repo"], serde_json::json!("example/repo"));
+    assert_eq!(armed["work_id"], serde_json::json!("step-1"));
+    assert_eq!(armed["state"], serde_json::json!("armed"));
+    assert_eq!(armed["stoppable"], serde_json::json!(true));
+    assert_eq!(armed["reserved_kib"], serde_json::json!(3145728));
+    assert_eq!(armed["stop_kib"], serde_json::json!(4718592));
+    assert_eq!(armed["memory_current_kib"], serde_json::json!(2097152));
+    assert_eq!(armed["memory_committed_kib"], serde_json::json!(2359296));
+    assert_eq!(armed["memory_peak_kib"], serde_json::json!(2621440));
+    assert_eq!(armed["pids_current"], serde_json::json!(42));
+    // pids.max is "max" on disk, so the reservation's own tasks_max is the ceiling.
+    assert_eq!(armed["pids_max"], serde_json::json!(2500));
+    assert_eq!(armed["granted_at"], serde_json::json!(1797835800));
+    assert_eq!(armed["armed_at"], serde_json::json!(1797835900));
+
+    let pending = worker(&doc, "pend1");
+    assert_eq!(pending["state"], serde_json::json!("pending"));
+    assert_eq!(pending["stoppable"], serde_json::json!(false));
+    assert_eq!(pending["memory_current_kib"], serde_json::Value::Null);
+
+    // Only today's stop (2026-12-21 UTC) counts; yesterday's is filtered out.
+    assert_eq!(doc["stops_today"]["count"], serde_json::json!(1));
+    let events = doc["stops_today"]["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["work_id"], serde_json::json!("step-1"));
+    assert_eq!(events[0]["why"], serde_json::json!("pressure_youngest"));
+
+    let requeue = doc["requeue"].as_array().expect("requeue array");
+    assert_eq!(requeue.len(), 2);
+    let statuses: Vec<&str> = requeue
+        .iter()
+        .map(|e| e["status"].as_str().expect("status"))
+        .collect();
+    assert!(statuses.contains(&"requeued"), "{statuses:?}");
+    assert!(statuses.contains(&"blocked"), "{statuses:?}");
+}
+
+#[test]
+fn status_text_reports_the_same_facts_for_humans_and_the_bar() {
+    let fx = Fixture::new();
+    let out = fx.run(&["status"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("memory: free 54.0 GiB"),
+        "memory line:\n{text}"
+    );
+    assert!(text.contains("reserved 3.2 GiB"), "reserved:\n{text}");
+    assert!(text.contains("budget 36.2 GiB"), "budget:\n{text}");
+    assert!(text.contains("workers: 2"), "workers:\n{text}");
+    assert!(text.contains("step-1"), "armed worker:\n{text}");
+    assert!(text.contains("example/repo"), "repo:\n{text}");
+    assert!(text.contains("armed"), "state:\n{text}");
+    assert!(text.contains("pids 42/2500"), "pids:\n{text}");
+    assert!(text.contains("stops today: 1"), "stops:\n{text}");
+    assert!(text.contains("pressure_youngest"), "stop reason:\n{text}");
+    assert!(
+        !text.contains("step-old"),
+        "yesterday's stop must not appear:\n{text}"
+    );
+    assert!(
+        text.contains("requeued: 1, blocked: 1"),
+        "requeue counts:\n{text}"
+    );
+    assert!(text.contains("step-2"), "blocked work:\n{text}");
+    assert!(text.contains("blocked"), "blocked status:\n{text}");
+    assert!(text.contains("stops=2"), "stop count:\n{text}");
+}
+
+#[test]
+fn guard_status_is_identical_to_status() {
+    let fx = Fixture::new();
+    let plain = fx.run(&["status", "--json"]);
+    let guard = fx.run(&["guard", "status", "--json"]);
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(
+        guard.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&guard.stderr)
+    );
+    assert_eq!(plain.stdout, guard.stdout);
+}
+
+#[test]
+fn status_unreadable_memory_exits_1_but_still_prints_the_report() {
+    let fx = Fixture::new();
+    std::fs::remove_file(fx.proc.join("meminfo")).expect("rm meminfo");
+    let out = fx.run(&["status", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("still one JSON object");
+    let unreadable = doc["memory"]["unreadable"]
+        .as_str()
+        .expect("unreadable reason is a string");
+    assert!(unreadable.contains("MemAvailable"), "{unreadable}");
+    assert_eq!(doc["memory"]["mem_available_kib"], serde_json::Value::Null);
+    assert_eq!(doc["memory"]["budget_kib"], serde_json::Value::Null);
+    // Workers and today's stops are still populated from the state directory.
+    assert_eq!(doc["workers"].as_array().expect("workers").len(), 2);
+    assert_eq!(doc["stops_today"]["count"], serde_json::json!(1));
+
+    let out = fx.run(&["status"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("memory: unreadable ("), "text:\n{text}");
+    assert!(text.contains("workers: 2"), "text:\n{text}");
+}
+
+#[test]
+fn status_usage_error_exits_2() {
+    let fx = Fixture::new();
+    let out = fx.run(&["status", "--bogus-flag"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(Path::new(&fx.state).exists());
+}

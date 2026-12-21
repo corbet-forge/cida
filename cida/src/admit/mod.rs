@@ -22,6 +22,7 @@ pub mod probe;
 pub mod requeue;
 pub mod reservations;
 pub mod run;
+pub mod status;
 pub mod units;
 pub mod watch;
 
@@ -1056,7 +1057,7 @@ pub fn default_state_dir(
         .join("admit")
 }
 
-fn state_dir_from(flag: Option<&PathBuf>) -> PathBuf {
+pub(crate) fn state_dir_from(flag: Option<&PathBuf>) -> PathBuf {
     default_state_dir(
         flag,
         std::env::var("CIDA_ADMIT_STATE").ok(),
@@ -1071,11 +1072,11 @@ fn gib(kib: f64) -> f64 {
     kib / 1048576.0
 }
 
-fn format_gib(kib: u64) -> String {
+pub(crate) fn format_gib(kib: u64) -> String {
     format!("{:.1} GiB", gib(kib as f64))
 }
 
-fn format_gib_signed(kib: i128) -> String {
+pub(crate) fn format_gib_signed(kib: i128) -> String {
     format!("{:.1} GiB", gib(kib as f64))
 }
 
@@ -1289,9 +1290,9 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
-const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]";
+const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
 fn guard_usage_err(msg: &str) -> i32 {
     eprintln!("cida guard: {msg}");
@@ -1338,7 +1339,7 @@ fn usage_err(msg: &str) -> i32 {
 }
 
 /// `--flag=value` becomes `--flag value`, so both spellings parse the same way.
-fn expand_equals(args: &[String]) -> Vec<String> {
+pub(crate) fn expand_equals(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for a in args {
         if a.starts_with("--") {
@@ -1353,38 +1354,40 @@ fn expand_equals(args: &[String]) -> Vec<String> {
     out
 }
 
-struct Parsed {
-    class: Option<String>,
-    peak_mib: Option<u64>,
-    peak_kib: Option<u64>,
-    from_cgroup: Option<PathBuf>,
-    want: u64,
-    floor_slots: u64,
-    running_slots: u64,
-    cgroup: Option<PathBuf>,
-    state_dir_flag: Option<PathBuf>,
-    json: bool,
-    proc_root: Option<PathBuf>,
-    cgroup_root: Option<PathBuf>,
-    settings: Settings,
-    confirm_now: bool,
-    systemd_run: Option<String>,
-    systemctl: Option<String>,
-    dry_run: bool,
-    once: bool,
-    log_path: Option<PathBuf>,
-    repo: Option<String>,
-    work_id: Option<String>,
+pub(crate) struct Parsed {
+    pub(crate) class: Option<String>,
+    pub(crate) peak_mib: Option<u64>,
+    pub(crate) peak_kib: Option<u64>,
+    pub(crate) from_cgroup: Option<PathBuf>,
+    pub(crate) want: u64,
+    pub(crate) floor_slots: u64,
+    pub(crate) running_slots: u64,
+    pub(crate) cgroup: Option<PathBuf>,
+    pub(crate) state_dir_flag: Option<PathBuf>,
+    pub(crate) json: bool,
+    pub(crate) proc_root: Option<PathBuf>,
+    pub(crate) cgroup_root: Option<PathBuf>,
+    pub(crate) settings: Settings,
+    pub(crate) confirm_now: bool,
+    pub(crate) systemd_run: Option<String>,
+    pub(crate) systemctl: Option<String>,
+    pub(crate) dry_run: bool,
+    pub(crate) once: bool,
+    pub(crate) log_path: Option<PathBuf>,
+    pub(crate) repo: Option<String>,
+    pub(crate) work_id: Option<String>,
     /// `--from-requeue`: consume the single requeue of a stop-marked `--work-id`.
-    from_requeue: bool,
+    pub(crate) from_requeue: bool,
     /// `--no-psi` (guard): do not register the kernel PSI trigger.
-    no_psi: bool,
-    wait: bool,
-    wait_timeout_s: Option<u64>,
-    config_path: Option<PathBuf>,
+    pub(crate) no_psi: bool,
+    pub(crate) wait: bool,
+    pub(crate) wait_timeout_s: Option<u64>,
+    pub(crate) config_path: Option<PathBuf>,
+    /// `--now-epoch <secs>` (status only): pin the report timestamp.
+    pub(crate) now_epoch: Option<i64>,
 }
 
-fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
+pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
     let record = mode == "record";
     let args = expand_equals(args);
     // Config first (flag or CIDA_ADMIT_CONFIG), then env (inside load_with_env);
@@ -1435,6 +1438,7 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
         wait: false,
         wait_timeout_s: None,
         config_path: None,
+        now_epoch: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1675,6 +1679,13 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
                 let v = value(&mut i)?;
                 settings.stops_file = Some(v);
             }
+            "--now-epoch" if mode == "status" => {
+                let v = value(&mut i)?;
+                p.now_epoch = Some(
+                    v.parse::<i64>()
+                        .map_err(|_| format!("--now-epoch value '{v}' is not a number"))?,
+                );
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
@@ -1699,17 +1710,17 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
     Ok(p)
 }
 
-fn print_line(line: &str) {
+pub(crate) fn print_line(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
-fn proc_root_of(parsed: &Parsed) -> PathBuf {
+pub(crate) fn proc_root_of(parsed: &Parsed) -> PathBuf {
     parsed
         .proc_root
         .clone()
         .unwrap_or_else(|| PathBuf::from("/proc"))
 }
-fn cgroup_root_of(parsed: &Parsed) -> PathBuf {
+pub(crate) fn cgroup_root_of(parsed: &Parsed) -> PathBuf {
     parsed
         .cgroup_root
         .clone()
@@ -2708,6 +2719,7 @@ pub fn guard_main(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("requeued") => return guard_requeued_main(&args[1..]),
         Some("clear") => return guard_clear_main(&args[1..]),
+        Some("status") => return status::status_main(&args[1..]),
         _ => {}
     }
     let parsed = match parse_args(args, "guard") {
