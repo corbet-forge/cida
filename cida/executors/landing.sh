@@ -22,6 +22,14 @@ main_now() {
 before=$(main_now) || refused transport "cannot read main of $REPO"
 ! contained "$commit" "$url" || result outcome landed commit_id "$commit"
 
+# Nothing lands on a red main; a wait, not a fault of this commit.
+if [ -n "$before" ]; then
+  ci=0
+  main_ci "$before" || ci=$?
+  [ "$ci" != 1 ] || refused transport "main of $REPO is red at $before"
+  [ "$ci" = 0 ] || refused transport "cannot read the CI status of main of $REPO at $before"
+fi
+
 mkdir -p "$WORK_ROOT/landing"
 dir=$(mktemp -d "$WORK_ROOT/landing/$ID.XXXXXX")
 log=$LOGS/$(basename "$dir").landing.log

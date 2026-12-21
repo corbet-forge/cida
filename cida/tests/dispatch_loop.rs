@@ -276,21 +276,25 @@ tick_ms = 50
 peak_margin_percent = 100
 
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 30
 allowance_mib = 3072
 
 [executors.review]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 30
 allowance_mib = 1024
 
 [executors.check]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 30
 allowance_mib = 1024
 
 [executors.landing]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 30
 allowance_mib = 1024
@@ -399,6 +403,7 @@ headroom_floor_mib = 4096
 tick_ms = 50
 
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 1
 allowance_mib = 1024
@@ -406,16 +411,19 @@ allowance_mib = 1024
 build_err = "failed:build"
 
 [executors.review]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 10
 allowance_mib = 512
 
 [executors.check]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 10
 allowance_mib = 512
 
 [executors.landing]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 10
 allowance_mib = 512
@@ -567,6 +575,7 @@ peak_margin_percent = 120
 tick_ms = 50
 
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 30
 allowance_mib = 2048
@@ -734,6 +743,7 @@ pressure_window_secs = 1
 tick_ms = 200
 
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 timeout_secs = 10
 allowance_mib = 512
@@ -899,15 +909,19 @@ echo '{{"outcome":"landed"}}' > "$CIDA_RESULT_FILE"
 headroom_floor_mib = 4096
 tick_ms = 50
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 1024
 [executors.review]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 [executors.check]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 [executors.landing]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 "#,
@@ -983,6 +997,7 @@ fn self_check_raises_engine_fault_after_five_seconds() {
 stall_fault_secs = 1
 tick_ms = 250
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 512
 "#,
@@ -1413,9 +1428,11 @@ headroom_floor_mib = 4096
 retry_wait_secs = 0
 tick_ms = 50
 [executors.attempt]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 3072
 [executors.review]
+zones = ["private"]
 command = ["{}"]
 allowance_mib = 1024
 "#,
@@ -1461,7 +1478,7 @@ fn executors_file_expands_config_dir() {
     let toml = h.root.join("executors.toml");
     fs::write(
         &toml,
-        "[executors.check]\ncommand = [\"bash\", \"{config_dir}/check.sh\"]\n",
+        "[executors.check]\nzones = [\"private\"]\ncommand = [\"bash\", \"{config_dir}/check.sh\"]\n",
     )
     .expect("write toml");
     let cfg = ExecutorConfig::load(&toml).expect("load");
@@ -1492,7 +1509,7 @@ fn stale_result_file_is_not_read_as_a_new_jobs_verdict() {
 
     let script = h.write_script("silent_fail.sh", "#!/usr/bin/env bash\nexit 1\n");
     let cfg = ExecutorConfig::from_toml_str(&format!(
-        "[executors.attempt]\ncommand = [\"{}\"]\n",
+        "[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\n",
         script.display()
     ))
     .expect("toml");

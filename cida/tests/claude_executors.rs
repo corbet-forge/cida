@@ -255,6 +255,10 @@ impl Rig {
     }
 
     fn spawn(&self) -> Child {
+        self.spawn_edited("[defaults]", "[defaults]")
+    }
+
+    fn spawn_edited(&self, from: &str, to: &str) -> Child {
         // The shipped file, with the engine's retry waits switched off.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors");
         let shipped = fs::read_to_string(dir.join("claude.toml")).expect("claude.toml");
@@ -262,6 +266,7 @@ impl Rig {
         fs::write(
             &toml,
             shipped
+                .replace(from, to)
                 .replace("{config_dir}", dir.to_str().expect("utf-8 path"))
                 .replace("[defaults]", "[defaults]\nretry_wait_secs = 0"),
         )
@@ -741,7 +746,120 @@ fn work_outside_public_and_private_is_held_before_any_session() {
     assert_eq!(attempts[0].state, ItemState::Held, "{attempts:?}");
     assert!(attempts[0].outcome.is_none(), "not a failed attempt");
     let hold = format!("{:?}", attempts[0].hold);
-    assert!(hold.contains("only public and private"), "{hold}");
+    assert!(hold.contains("executors.attempt.zones"), "{hold}");
+}
+
+/// A change cannot choose what of itself the reviewer is shown.
+#[test]
+fn a_change_cannot_hide_from_the_reviewer() {
+    let rig = Rig::new("hide");
+    let work = rig.root.join("hide");
+    fs::create_dir_all(&work).expect("dir");
+    rig.git(&work, &["init", "-q", "-b", "main"]);
+    write(&work.join("a.sh"), "echo base\n");
+    rig.git(&work, &["add", "-A"]);
+    rig.git(&work, &["commit", "-qm", "base"]);
+    let base = rig.git(&work, &["rev-parse", "HEAD"]);
+    write(&work.join("a.sh"), "echo HIDDEN-SCRIPT-LINE\n");
+    write(&work.join("notes.txt"), "HIDDEN-TEXT-LINE\n");
+    write(&work.join(".gitignore"), "ignored.rs\n");
+    write(&work.join("ignored.rs"), "// HIDDEN-IGNORED-LINE\n");
+    write(
+        &work.join(".gitmodules"),
+        "[submodule \"m\"]\n\tpath = m\n\turl = x\n\tignore = all\n",
+    );
+    fs::write(work.join("blob.bin"), b"\0\x01HIDDEN-BINARY").expect("write");
+    rig.git(&work, &["add", "-A", "-f"]);
+    // Last: git would apply it while the other files are added.
+    write(
+        &work.join(".gitattributes"),
+        "*.sh -diff\n*.txt diff=hidden working-tree-encoding=UTF-16\n",
+    );
+    rig.git(&work, &["add", ".gitattributes"]);
+    rig.git(
+        &work,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base},m"),
+        ],
+    );
+    rig.git(&work, &["commit", "-qm", "change"]);
+    let tip = rig.git(&work, &["rev-parse", "HEAD"]);
+    let env = |key: &str| {
+        let found = rig.env.iter().find(|(k, _)| *k == key);
+        PathBuf::from(found.expect("variable").1.clone())
+    };
+    let keep = env("CIDA_WORK_ROOT").join("keep/org/repo.git");
+    fs::create_dir_all(&keep).expect("dir");
+    rig.git(&keep, &["init", "-q", "--bare"]);
+    rig.git(
+        &work,
+        &[
+            "push",
+            "-q",
+            keep.to_str().expect("path"),
+            "HEAD:refs/cida/t",
+        ],
+    );
+
+    let seen = rig.root.join("request");
+    let result = rig.root.join("result.json");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/review.sh");
+    let status = Command::new("bash")
+        .arg(script)
+        .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+        .env(
+            "CIDA_REVIEW_CMD",
+            format!("cat > '{}'; echo LAND", seen.display()),
+        )
+        .env("CIDA_ITEM_REPO", "org/repo")
+        .env("CIDA_ITEM_ID", "item-1")
+        .env("CIDA_ITEM_ZONE", "public")
+        .env("CIDA_ITEM_BASE_COMMIT", &base)
+        .env("CIDA_ITEM_TIP_COMMIT", &tip)
+        .env("CIDA_RESULT_FILE", &result)
+        .status()
+        .expect("script");
+    assert!(status.success());
+    let said = fs::read_to_string(&result).expect("result");
+    assert!(said.contains("\"land\""), "{said}");
+    let request = fs::read_to_string(&seen).expect("request");
+    for part in [
+        "+echo HIDDEN-SCRIPT-LINE",
+        "+HIDDEN-TEXT-LINE",
+        "+// HIDDEN-IGNORED-LINE",
+        "+\tignore = all",
+        "Subproject commit",
+    ] {
+        assert!(request.contains(part), "{part} missing:\n{request}");
+    }
+    let binary = request
+        .lines()
+        .find(|l| l.starts_with("A blob.bin "))
+        .expect("listed");
+    assert!(
+        binary.contains("size=15") && binary.ends_with(" binary"),
+        "{binary}"
+    );
+    assert!(!request.contains("HIDDEN-BINARY"), "{request}");
+}
+
+/// An executor that names no zones takes nothing.
+#[test]
+fn an_executor_without_zones_takes_nothing() {
+    let rig = Rig::new("no-zones");
+    let slice = rig.add_slice();
+    let mut child = rig.spawn_edited("zones = [\"public\", \"private\"]\n", "");
+    assert!(child.wait().expect("wait").success(), "{}", rig.run_log());
+
+    assert!(!rig.root.join("standin/count").exists(), "a session ran");
+    let attempts = rig.items(ItemKind::Attempt);
+    assert_eq!(attempts.len(), 1, "{slice}: {attempts:?}");
+    assert_eq!(attempts[0].state, ItemState::Held, "{attempts:?}");
+    let beat = fs::read_to_string(rig.root.join("state/heartbeat.json")).expect("heartbeat");
+    assert!(beat.contains("\"heartbeat_at\""), "{beat}");
 }
 
 /// Zones the ledger cannot even store: both scripts refuse them too.
@@ -776,7 +894,7 @@ fn the_landing_publishes_nothing_but_the_reviewed_range() {
     let forge = rig.forge().display().to_string();
     rig.git(&rig.root, &["clone", "-q", &forge, "author"]);
     let author = rig.root.join("author");
-    let mut commit = |name: &str| {
+    let commit = |name: &str| {
         fs::write(author.join(name), name).expect("file");
         rig.git(&author, &["add", name]);
         rig.git(&author, &["commit", "-q", "-m", name]);
@@ -816,4 +934,58 @@ fn the_landing_publishes_nothing_but_the_reviewed_range() {
     let said = land(&main);
     assert!(said.contains("\"landed\""), "{said}");
     assert_eq!(rig.main_tip(), tip);
+}
+
+#[test]
+fn declared_checks_replace_the_command_and_the_ledger_says_what_ran() {
+    let mut rig = Rig::new("declared");
+    let runner = rig.root.join("bin/stand-in-suite");
+    write(
+        &runner,
+        "#!/usr/bin/env bash\necho \"$RUNNER_SUITE_REPO $2\" >> \"$STANDIN_DIR/suite-calls\"\n",
+    );
+    test_exe::make_executable(&runner);
+    rig.env
+        .push(("CIDA_RUNNER_SUITE", runner.to_str().expect("path").into()));
+    rig.set("CIDA_CHECK_CMD", "false");
+    rig.push_to_forge(".ci/jobs.json", "declare checks");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let calls = fs::read_to_string(rig.root.join("standin/suite-calls")).expect("calls");
+    assert_eq!(calls, format!("org/repo {}\n", rig.main_tip()));
+    let checks = rig.items(ItemKind::Check);
+    let ItemDetails::Check(check) = &checks[0].details else {
+        panic!("{checks:?}");
+    };
+    assert!(check.suite.contains("declared CI jobs"), "{}", check.suite);
+}
+
+#[test]
+fn nothing_lands_on_a_red_main() {
+    let mut rig = Rig::new("red-main");
+    let marker = rig.root.join("asked");
+    // Red once, then green: the landing waits and lands the same commit.
+    rig.env.push((
+        "CIDA_MAIN_CI_CMD",
+        format!(
+            "echo \"$CIDA_MAIN_COMMIT\" >> '{m}'; [ $(wc -l < '{m}') -gt 1 ]",
+            m = marker.display()
+        ),
+    ));
+    let initial = rig.main_tip();
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let outcomes = rig.outcomes(ItemKind::Landing);
+    assert!(
+        matches!(&outcomes[0], Outcome::Refused { reason: RefusalReason::Transport, log } if log.contains("is red")),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(marker).expect("asked"),
+        format!("{initial}\n{initial}\n")
+    );
 }

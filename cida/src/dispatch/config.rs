@@ -122,6 +122,11 @@ pub struct KindExecutor {
     /// Argv template executed directly without a shell; placeholders like `{repo}`, `{id}`,
     /// `{result_file}` are expanded per item.
     pub command: Vec<String>,
+    /// The zones of the work this executor may take (`public`, `private`, `confidential`), taken
+    /// from the slice an item belongs to. `unzoned` stands for items without one (a planner's
+    /// order). None declared: it takes nothing.
+    #[serde(default)]
+    pub zones: Vec<String>,
     /// Execution timeout in seconds (`0` disables the timeout; default: 1800).
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
@@ -152,6 +157,24 @@ pub struct KindExecutor {
     /// attempt is recorded as passed (exit 0 kept).
     #[serde(default)]
     pub kept: Option<Vec<String>>,
+}
+
+/// The word in `zones` for an item no slice gives a zone to.
+pub const UNZONED: &str = "unzoned";
+
+impl KindExecutor {
+    pub fn takes(&self, zone: Option<Zone>) -> bool {
+        let word = zone.map_or(UNZONED, Zone::as_str);
+        self.zones.iter().any(|z| z == word)
+    }
+}
+
+/// The zone of the slice `item` is or belongs to.
+pub fn item_zone(item: &WorkItem, owning_slice: Option<&WorkItem>) -> Option<Zone> {
+    match &owning_slice.unwrap_or(item).details {
+        ItemDetails::Slice(sd) => sd.zone,
+        _ => None,
+    }
 }
 
 /// Top-level TOML executor configuration file.
@@ -350,6 +373,13 @@ impl ExecutorConfig {
                     "executors.{kind_name}.allowance_mib must be positive when set"
                 ));
             }
+            for zone in &exec.zones {
+                if zone != UNZONED && Zone::parse(zone).is_none() {
+                    return Err(format!(
+                        "executors.{kind_name}.zones: unknown zone '{zone}' (public, private, confidential, {UNZONED})"
+                    ));
+                }
+            }
             for (code, target) in &exec.exit_codes {
                 if code != "default" && code.parse::<i32>().is_err() {
                     return Err(format!(
@@ -379,6 +409,9 @@ impl ExecutorConfig {
 /// Optional structured JSON written by an executor to `{result_file}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResultPayload {
+    /// Check only: what was run, recorded as the check's suite.
+    #[serde(default)]
+    pub suite: Option<String>,
     pub outcome: Option<String>,
     pub class: Option<String>,
     pub refusal: Option<String>,

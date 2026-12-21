@@ -199,6 +199,12 @@ impl Dispatcher {
             return Ok(());
         };
         let outcome = self.verified(&item, &exec, outcome);
+        if let (ItemKind::Check, Some(suite)) = (job.kind, payload.and_then(|p| p.suite.as_ref())) {
+            if let Err(e) = self.ledger.set_check_suite(&id, suite, now_epoch()) {
+                eprintln!("cida run: cannot record the suite of {id}: {e}");
+                return Err(NotStored);
+            }
+        }
 
         let now = now_epoch();
         let recorded = self

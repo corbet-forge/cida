@@ -80,8 +80,13 @@ impl H {
             let f = self.p(&format!("bin/{k}.sh"));
             fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
             test_exe::make_executable(&f);
-            t += &format!("[executors.{k}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
+            t += &format!("[executors.{k}]\nzones = [\"private\"]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
             if *k == "order" {
+                // An order has no zone of its own.
+                t = t.replace(
+                    "[executors.order]\nzones = [\"private\"]",
+                    "[executors.order]\nzones = [\"unzoned\"]",
+                );
                 t += "max_slices = 3\n";
             }
         }
@@ -251,7 +256,7 @@ fn the_planner_runs_again_only_when_its_slices_change() {
         st.ticks,
         st.faults
     );
-    assert!(h.n("runs-order") <= 2);
+    assert!((1..=2).contains(&h.n("runs-order")));
 }
 #[test]
 fn an_unknown_outcome_word_is_a_failed_attempt_that_counts() {

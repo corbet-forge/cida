@@ -10,6 +10,7 @@ lease_ttl_secs = 120
 lease_renew_secs = 20
 
 [executors.attempt]
+zones = ["public", "private"]
 command = [
   "bash", "{config_dir}/attempt.sh",
   "--model-standard", "claude-sonnet-5-6",
@@ -26,16 +27,19 @@ allowance_mib = 3072
 kept = ["bash", "{config_dir}/kept.sh"]
 
 [executors.review]
+zones = ["public", "private"]
 command = ["bash", "{config_dir}/review.sh", "--model", "claude-opus-5-6", "--effort", "medium"]
 timeout_secs = 2400
 allowance_mib = 2048
 
 [executors.check]
+zones = ["public", "private"]
 command = ["bash", "{config_dir}/check.sh"]
 timeout_secs = 3600
 allowance_mib = 2048
 
 [executors.landing]
+zones = ["public", "private"]
 command = ["bash", "{config_dir}/landing.sh"]
 # Asked before every landing and after one that did not report success: exit 0 contained, 1 not.
 landed = ["bash", "{config_dir}/landed.sh"]

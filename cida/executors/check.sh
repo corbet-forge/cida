@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# One check: the configured command on a fresh checkout of the exact commit.
-#   CIDA_CHECK_CMD  shell command (default: cargo test)
+# One check on a fresh checkout of the exact commit: the CI jobs the repository declares, else a
+# command. Which of the two ran is reported as the check's suite.
+#   CIDA_RUNNER_SUITE  program that runs a commit's declared CI jobs (.ci/) the way a runner does,
+#                      called as <program> <clone> <commit>: exit 0 passed, 1 a job failed, other
+#                      it could not run them (default: runner-suite)
+#   CIDA_CHECK_CMD     shell command where the repository declares nothing (default: cargo test)
 set -euo pipefail
 here=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=common.sh
@@ -15,9 +19,23 @@ trap 'remove_tree "$dir"' EXIT
 fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 ||
   result outcome failed class transport reason "cannot check out $commit, see $log"
 
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target-check/$REPO}
+transport() { result outcome failed class transport reason "$1"; }
+
 rc=0
-(cd "$dir/repo" && bash -c "${CIDA_CHECK_CMD:-cargo test}" < /dev/null) >> "$log" 2>&1 || rc=$?
-echo "check exited $rc" >> "$log"
-[ "$rc" -eq 0 ] && result outcome green
-result outcome red log "$log"
+if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
+  git -C "$dir/repo" cat-file -e "$commit:.ci/jobs.json" 2> /dev/null; then
+  # Declared checks are never replaced by a command of ours.
+  runner=${CIDA_RUNNER_SUITE:-runner-suite}
+  suite="declared CI jobs (.ci), run by ${runner##*/}"
+  command -v "$runner" > /dev/null || transport "$REPO declares checks and there is no $runner to run them"
+  RUNNER_SUITE_REPO=$REPO "$runner" "$dir/repo" "$commit" >> "$log" 2>&1 < /dev/null || rc=$?
+  [ "$rc" -le 1 ] || transport "the declared checks could not run (exit $rc), see $log"
+else
+  command=${CIDA_CHECK_CMD:-cargo test}
+  suite="nothing declared: $command"
+  export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target-check/$REPO}
+  (cd "$dir/repo" && bash -c "$command" < /dev/null) >> "$log" 2>&1 || rc=$?
+fi
+echo "check exited $rc ($suite)" >> "$log"
+[ "$rc" -eq 0 ] && result outcome green suite "$suite"
+result outcome red log "$log" suite "$suite"

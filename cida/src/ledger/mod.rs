@@ -565,6 +565,37 @@ impl Ledger {
     }
 
     /// Demand (or stop demanding) a reviewer of another maker for every review of this order.
+    /// Record what a check actually ran (the repository's declared jobs, or a command).
+    pub fn set_check_suite(
+        &self,
+        check_id: &str,
+        suite: &str,
+        now: i64,
+    ) -> Result<(), LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(check_id)
+                .ok_or_else(|| LedgerError::NotFound(check_id.to_string()))?
+                .clone();
+            let ItemDetails::Check(check) = &mut item.details else {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{check_id} is a {}, not a check",
+                    item.kind
+                )));
+            };
+            check.suite = suite.to_string();
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item],
+                },
+                (),
+            ))
+        })
+    }
+
     pub fn set_order_require_other_maker(
         &self,
         order_id: &str,

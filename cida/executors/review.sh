@@ -45,6 +45,10 @@ mkdir -p "$WORK_ROOT/review"
 dir=$(mktemp -d "$WORK_ROOT/review/$ID.XXXXXX")
 co=$dir/repo
 trap 'remove_tree "$dir"' EXIT
+# What is shown is what the trees hold. .gitattributes of the change could hide a file from the diff
+# or rewrite it on checkout; this file outranks every one of them.
+git init -q "$co"
+printf '* -text -ident -filter !eol !working-tree-encoding !diff\n' > "$co/.git/info/attributes"
 fresh_checkout "$co" "$tip" || invalid "cannot check out $tip"
 rm -rf "$co/.git/FETCH_HEAD" "$co/.git/logs" # no path to the kept commits in the checkout
 if [ "$base" != EMPTY ]; then
@@ -54,6 +58,32 @@ else
   from=$(git -C "$co" hash-object -t tree /dev/null)
 fi
 actual=$(git -C "$co" rev-parse HEAD)
+
+# git with nothing from the account or the change deciding how a difference is shown.
+shown() { git -C "$co" -c core.attributesFile=/dev/null -c core.quotePath=true "$@"; }
+
+# Every changed path as the trees have it, with size and object id; then the text of each.
+# A file with a NUL byte near its start is named only.
+list=$dir/changed
+: > "$list"
+: > "$co/.git/review.diff"
+while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+  read -r _ mode _ oid status <<< "$meta"
+  size=0 what=text
+  if [ "$mode" = 160000 ]; then
+    what="submodule commit"
+  elif [ "$status" = D ]; then
+    what=removed
+  else
+    size=$(shown cat-file -s "$oid")
+    if [ "$(shown cat-file blob "$oid" | head -c 8000 | tr -dc '\0' | wc -c)" -gt 0 ]; then what=binary; fi
+  fi
+  printf '%s %q mode=%s size=%s object=%s %s\n' "$status" "$path" "$mode" "$size" "$oid" "$what" >> "$list"
+  if [ "$what" != binary ]; then
+    shown diff --no-ext-diff --no-textconv --text --no-renames --ignore-submodules=none --submodule=short \
+      "$from" "$tip" -- ":(literal)$path" >> "$co/.git/review.diff"
+  fi
+done < <(shown diff-tree -r --no-renames --ignore-submodules=none -z "$from" "$tip")
 
 prompt=$dir/request.txt
 {
@@ -65,10 +95,13 @@ prompt=$dir/request.txt
   echo "Task: ${CIDA_ITEM_TITLE:-}"
   printf '%s\n' "${CIDA_ITEM_BRIEF:-}"
   echo
-  echo "Diff (cut after 60000 bytes; the full one is in the file .git/review.diff):"
-  git -C "$co" diff --no-ext-diff "$from" "$tip" | head -c 60000 || true
+  echo "Every changed path (status, name, mode, size in bytes, object). This list is complete; Glob and Grep"
+  echo "skip ignored files. A file marked binary is not shown below: answer FIX unless the task calls for it."
+  cat "$list"
+  echo
+  echo "Diff (cut after 60000 bytes; the full one is in the file .git/review.diff, read it if cut):"
+  head -c 60000 "$co/.git/review.diff"
 } > "$prompt"
-git -C "$co" diff --no-ext-diff "$from" "$tip" > "$co/.git/review.diff"
 chmod -R a-w "$co"
 
 out=$LOGS/$(basename "$dir").review.txt

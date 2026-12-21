@@ -65,12 +65,15 @@ git -C "$clone" remote remove origin
 [ -z "$main" ] || git -C "$clone" update-ref refs/remotes/origin/main "$main"
 rm -rf "$clone/.git/FETCH_HEAD" "$clone/.git/logs"
 
-# The dependencies' sources, inside the checkout, because the file tools cannot leave it.
-vendored=
-echo '/.cida/' >> "$clone/.git/info/exclude" # the sources and build output below
+# The dependencies' sources, inside the checkout, because the file tools cannot leave it: a cargo
+# home of the builder's own. The builder can change what is in it and git would not show that, so
+# the check builds with the account's cargo home, not this one.
+export CARGO_HOME=$clone/.cargo-home
+printf '/.cida/\n/.cargo-home/\n' >> "$clone/.git/info/exclude"
+fetched=
 if [ -f "$clone/Cargo.lock" ]; then
-  if (cd "$clone" && cargo vendor --locked --versioned-dirs .cida/vendor > /dev/null 2> "$dir/vendor.err"); then
-    vendored=1
+  if (cd "$clone" && cargo fetch -q --locked > /dev/null 2> "$dir/fetch.err"); then
+    fetched=1
   fi
 fi
 
@@ -107,7 +110,7 @@ prompt=$dir/prompt.txt
   fi
   echo
   echo "Rules: commit your work with git (small commits, with the configured identity and signing; no AI attribution)."
-  [ -z "$vendored" ] || echo "The sources of the dependencies are in .cida/vendor, for reading only; never commit anything there."
+  [ -z "$fetched" ] || echo "The sources of the dependencies are under .cargo-home/registry/src, for reading only. A search from the top passes over that directory: name it."
   echo "Leave the working tree clean. Do not push; publishing is not your step. Stay inside this directory."
   echo "If the repository has a CLAUDE.md, AGENTS.md or .agent/AGENT.md, read it first and follow it."
   echo "When you are done, say in a few lines what you did, or why you could not."
@@ -126,6 +129,7 @@ errlog=$LOGS/$(basename "$dir").session.err
 rc=0
 claude_session "$clone" "$prompt" "$session" "$errlog" "${args[@]}" || rc=$?
 remove_tree "$clone/.cida"
+remove_tree "$clone/.cargo-home"
 
 words=$(jq -r '.result // empty' "$session" 2>/dev/null | tail -c 2000 || true)
 is_error=$(jq -r '.is_error // false' "$session" 2>/dev/null || true)
