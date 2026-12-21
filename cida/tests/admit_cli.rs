@@ -1572,3 +1572,295 @@ fn cli_active_swap_refuses_swapin_reason() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// Slice 02: `cida guard` / `cida admit watch` run single-instance. A held
+// `guard.lock` makes a second long-running guard exit 1 naming the lock
+// before anything is armed or signalled; `--once` (with or without
+// `--dry-run`) and the lock-free readers (`status`, `admit list`) stay usable
+// while the lock is held. After the holder lets go, a fresh guard starts and
+// recovers the seeded pause from `stops.jsonl` (slice 01 composition).
+#[test]
+fn cli_guard_single_instance_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT7: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT7.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "cida-admit-cli-guardlock-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("spl/kstat/zfs")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-s02-test\n").expect("w");
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+    )
+    .expect("w");
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("vmstat"), "pswpin 0\nworkingset_refault_anon 0\n").expect("w");
+    std::fs::write(
+        proc.join("spl/kstat/zfs/arcstats"),
+        "24 1 0x01 148 40256 1741276184 152451429050837\nname type data\nhits 4 0\nsize 4 4294967296\nc_min 4 1073741824\nc_max 4 999999999999\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.current"), "1288192\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.max"), "max\n").expect("w");
+
+    // Fake systemctl for the resume leg: records every kill, answers `show`.
+    let ctl_log = root.join("systemctl.log");
+    let systemctl = root.join("systemctl-fake.sh");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CTL_LOG\"\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
+    )
+    .expect("w");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
+
+    // One armed builder reservation whose cgroup exists with its inode recorded,
+    // paused from before a restart (slice 01 fixture shape).
+    let id = "a".repeat(32);
+    let unit = format!("cida-admit-{id}.scope");
+    let cg_rel = format!("user.slice/user-1000.slice/{unit}");
+    let cg_dir = cgroup.join(&cg_rel);
+    std::fs::create_dir_all(&cg_dir).expect("mkdir cg");
+    std::fs::write(cg_dir.join("memory.stat"), "anon 1048576\nshmem 0\n").expect("w");
+    std::fs::write(cg_dir.join("memory.current"), "1048576\n").expect("w");
+    std::fs::write(cg_dir.join("memory.peak"), "1048576\n").expect("w");
+    std::fs::write(cg_dir.join("memory.events"), "").expect("w");
+    std::fs::write(cg_dir.join("pids.events"), "max 0\n").expect("w");
+    std::fs::write(cg_dir.join("pids.current"), "3\n").expect("w");
+    std::fs::write(cg_dir.join("pids.max"), "2500\n").expect("w");
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&cg_dir).expect("meta").ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 1u64;
+    let owner_uid = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(proc.join("self"))
+                .map(|m| m.uid())
+                .unwrap_or(0)
+        }
+        #[cfg(not(unix))]
+        {
+            0u32
+        }
+    };
+    let reservations = serde_json::json!({
+        "version": 2,
+        "boot_id": "boot-s02-test",
+        "reservations": [{
+            "id": id, "class": "builder", "peak_kib": 2097152, "stop_kib": 3145728,
+            "owner_uid": owner_uid, "boot_id": "boot-s02-test", "unit": unit,
+            "granted_at": 1000,
+            "state": "armed", "invocation_id": "inv-fake-1",
+            "cgroup": format!("/{cg_rel}"), "cgroup_inode": inode,
+            "armed_at": 1000, "repo": serde_json::Value::Null,
+            "work_id": "step-one", "tasks_max": 0
+        }],
+        "last_admitted_at": serde_json::Value::Null
+    });
+    std::fs::write(state.join("reservations.json"), format!("{reservations}\n"))
+        .expect("seed reservations");
+    let pause = serde_json::json!({
+        "ts": "2026-12-21T00:00:00Z", "id": id, "unit": unit, "class": "builder",
+        "repo": serde_json::Value::Null, "work_id": "step-one",
+        "why": "paused_active_swap", "detail": "seeded for the single-instance test",
+        "memory_kib": 777000, "memory_current_kib": serde_json::Value::Null,
+        "memory_peak_kib": serde_json::Value::Null, "reserved_kib": 2097152,
+        "pids_current": serde_json::Value::Null, "pids_max": 0,
+        "requeued": false, "restart_blocked": false
+    });
+    std::fs::write(state.join("stops.jsonl"), format!("{pause}\n")).expect("seed pause");
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    // Run a cida invocation to completion, bounded: a long-running guard
+    // under test must fail fast (exit 1) rather than block this test forever,
+    // so a regression that lets it loop is killed and reported, never hung.
+    fn run_bounded(bin: &str, cmd: &mut std::process::Command) -> std::process::Output {
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cida");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match child.try_wait().expect("try_wait") {
+                Some(_) => {
+                    return child.wait_with_output().expect("wait_with_output");
+                }
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "cida {bin} did not exit within 20 s (a second guard must fail fast, not loop)"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args)
+            .arg("--proc-root")
+            .arg(&proc)
+            .arg("--cgroup-root")
+            .arg(&cgroup)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--systemctl")
+            .arg(&systemctl)
+            .env("CTL_LOG", &ctl_log);
+        run_bounded(bin, &mut cmd)
+    };
+    let lock_path = state.join("guard.lock");
+    let stops_before = std::fs::read_to_string(state.join("stops.jsonl")).expect("stops");
+
+    // Hold the lifetime lock from this test process: a second long-running
+    // guard (and `admit watch`) must fail fast with the named line, signalless.
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .expect("open guard.lock");
+    holder.lock().expect("hold guard.lock");
+    let _ = std::fs::remove_file(&ctl_log);
+
+    let out = run(&["guard", "--no-psi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "second long-running guard must exit 1: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("another guard instance is already running")
+            && stderr.contains(&lock_path.display().to_string()),
+        "the refusal names the lock: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("stops.jsonl")).expect("stops"),
+        stops_before,
+        "a refused guard appends no event (nothing was armed)"
+    );
+    assert!(
+        !ctl_log.exists()
+            || !std::fs::read_to_string(&ctl_log)
+                .expect("ctl log")
+                .contains("kill"),
+        "a refused guard signals nothing"
+    );
+
+    let out = run(&["admit", "watch"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "second long-running admit watch must exit 1: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("another guard instance is already running")
+            && stderr.contains(&lock_path.display().to_string()),
+        "admit watch names the same lock: {stderr}"
+    );
+
+    // `--once` (with or without `--dry-run`) takes no lock and still runs its
+    // one pass while the lock is held.
+    let out = run(&["guard", "--once", "--no-psi", "--dry-run"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "guard --once under a held lock still completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Lock-free readers stay usable under the held lock.
+    let out = run(&["status", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "status under a held guard lock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("status json");
+    assert_eq!(doc["workers"][0]["id"], serde_json::json!(id));
+    assert_eq!(doc["workers"][0]["paused"], serde_json::json!(true));
+    let out = run(&["admit", "list", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "admit list under a held guard lock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("list json");
+    assert_eq!(doc["reservations"][0]["id"], serde_json::json!(id));
+
+    // The live (non-dry) `--once` pass under the held lock also completes; it
+    // resumes the recovered pause here, so it runs after the status check
+    // above (which must still show the worker paused).
+    let out = run(&["guard", "--once", "--no-psi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "guard --once (live) under a held lock still completes: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The live `--once` pass above (still under the held lock) recovered the
+    // seeded pause and resumed it exactly once on the quiet pass (slice 01
+    // behaviour, unaffected by the lock the pass never took).
+    let ctl = std::fs::read_to_string(&ctl_log).unwrap_or_default();
+    assert_eq!(
+        ctl.matches("SIGCONT").count(),
+        1,
+        "exactly one resume SIGCONT: {ctl}"
+    );
+    assert!(ctl.contains(&unit), "the resume named the unit: {ctl}");
+    let events = std::fs::read_to_string(state.join("stops.jsonl")).expect("stops");
+    assert!(
+        events.contains("resumed_swap_quiet"),
+        "the recovered pause was resumed: {events}"
+    );
+
+    // Release the lock (drop): a fresh long-running guard acquires it at once
+    // and starts (killed on timeout by the bounded runner; it must not fail
+    // fast — a refusal here would mean release did not free the lock).
+    drop(holder);
+    let out = run(&["guard", "--once", "--no-psi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "guard --once after release also runs: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

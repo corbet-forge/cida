@@ -335,7 +335,11 @@ a worker still runs scoped and reserved, but nothing can stop it.
 
 `cida admit watch [--dry-run] [--state-dir <d>] [--log <file>]` is the one long-running watcher:
 ship it as the user unit below (`Restart=always`); there is no cron and no periodic re-check
-job. It is event-driven: inotify on the state directory (create/moved-to/delete/close-write of
+job. It is single-instance: like `cida guard` it holds an exclusive non-blocking lock on
+`<state_dir>/guard.lock` for its whole life, so a second long-running watcher or guard over
+the same state directory exits 1 at once naming the lock (nothing armed, nothing signalled);
+`--once` takes no lock, and the kernel releases the lock when the process exits however it
+exits. It is event-driven: inotify on the state directory (create/moved-to/delete/close-write of
 `reservations.json`) and, per armed scope, on `<cgroup>/memory.events`, with a blocking `poll`
 whose timeout is the next real **deadline** — a pending-reservation expiry, or a confirm
 re-check while a scope is over its threshold. When nothing is armed and nothing is pending it
@@ -447,6 +451,16 @@ evaluation pass (ceilings, predicate, pause, resume) and exits; `--dry-run` logs
 without signalling and writes no events; `--confirm-now` keeps its meaning for the
 over-reservation watcher leg. Swap fullness is never read; the kernel's out-of-memory
 handling stays the final anchor.
+
+Single-instance like the watcher: a long-running guard holds `guard.lock` in the state
+directory for its whole life (a long-running `--dry-run` included); a second guard or
+`admit watch` over the same directory fails fast with one line naming the lock and exits 1
+before arming any watch or touching any scope, so two guards never double a pause/resume
+decision. `--once` (with or without `--dry-run`) takes no lock and stays usable for
+inspection while the service runs; `cida status` and `cida admit list` never take it. The
+lock is released by the kernel on exit however the process dies — no pidfile, no stale-lock
+cleanup — and a restarted guard re-acquires it and recovers its paused scopes from
+`stops.jsonl`.
 
 The **process ceiling** is immediate, not sampled: `admit run` sets `TasksMax` (`tasks_max`)
 on the scope it creates, and the guard stops a scope in a single sample when `pids.events`

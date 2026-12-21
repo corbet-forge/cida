@@ -4219,4 +4219,59 @@ mod tests {
         assert_eq!(info.committed_kib, pause.memory_kib);
         assert_eq!(eng.paused.len(), 1);
     }
+
+    #[test]
+    fn lifetime_lock_second_acquire_fails_until_first_dropped() {
+        // The helper behind `guard_main`/`watch_main`: two separate opens of
+        // `guard.lock`, the second `LOCK_EX|LOCK_NB` (`File::try_lock`)
+        // fails while the first descriptor is open and succeeds after it is
+        // dropped — the kernel-side semantics the single-instance guard
+        // relies on, no pidfile involved.
+        let w = World::new("guard-lock-twice");
+        let first = crate::admit::try_guard_lock(&w.state)
+            .expect("first acquire")
+            .expect("first holder");
+        let second = crate::admit::try_guard_lock(&w.state).expect("second attempt");
+        assert!(second.is_none(), "a second holder must be refused");
+        drop(first);
+        let third = crate::admit::try_guard_lock(&w.state)
+            .expect("reacquire after drop")
+            .expect("reacquired holder");
+        drop(third);
+    }
+
+    #[test]
+    fn lock_release_keeps_recovered_pause_for_the_next_engine() {
+        // Restart composition (slice 01 + slice 02): hold and release the
+        // lifetime lock, then a fresh engine still recovers the seeded pause
+        // from `stops.jsonl` and resumes it on the quiet pass — releasing
+        // the lock loses nothing.
+        let (w, r) = one_builder_world("guard-lock-restart");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 888_000);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        {
+            let _held = crate::admit::try_guard_lock(&w.state)
+                .expect("hold")
+                .expect("holder");
+        }
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(
+            eng.paused.contains_key(&r.id),
+            "the pause survived the lock release: {}",
+            String::from_utf8_lossy(&log)
+        );
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(r.unit.clone(), Signal::Cont)],
+            "the restarted engine resumes the recovered pause: {:?}",
+            units.kill_calls()
+        );
+    }
 }

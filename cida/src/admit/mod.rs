@@ -2726,6 +2726,50 @@ fn list_main(args: &[String]) -> i32 {
     0
 }
 
+/// The lifetime lock file every long-running guard/watcher holds for its whole
+/// life: `<state_dir>/guard.lock`, beside its short-held siblings
+/// (`reservations.lock`, `peaks.lock`, `requeue.lock`). It must never reuse
+/// `reservations.lock`: holding that file for life would deadlock every
+/// admission in [`reservations::with_reservations`].
+pub fn guard_lock_path(state_dir: &std::path::Path) -> PathBuf {
+    state_dir.join("guard.lock")
+}
+
+/// Take the single-instance lifetime lock on `<state_dir>/guard.lock`:
+/// create the state dir if needed, open (create if absent) the lock file and
+/// `try_lock()` it (this crate's `File::try_lock`, the non-blocking `flock`
+/// twin of the `File::lock()` in `reservations.rs`). The caller keeps the
+/// returned handle bound for the whole run; the kernel releases the lock when
+/// the descriptor closes / the process dies — on normal exit, error exit,
+/// panic unwind, SIGTERM and SIGKILL alike — so there is deliberately no
+/// cleanup code, no pidfile and no stale-lock detection here (do not "fix"
+/// that), and the file is never unlinked while running (unlinking would
+/// break flock exclusion for later openers).
+///
+/// `Ok(None)` means another guard/watcher already holds it (the caller
+/// prints the one named line and exits 1 before arming any watch or signal
+/// path). `--once` runs never call this: they stay usable for inspection
+/// while the service runs. A long-running `--dry-run` does take it — two
+/// dry-run guards are as useless as two real ones.
+pub fn try_guard_lock(state_dir: &std::path::Path) -> Result<Option<std::fs::File>, String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("cannot create state directory {}: {e}", state_dir.display()))?;
+    let lock_path = guard_lock_path(state_dir);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(Some(lock_file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("cannot lock {}: {e}", lock_path.display()))
+        }
+    }
+}
+
 fn watch_main(args: &[String]) -> i32 {
     let parsed = match parse_args(args, "watch") {
         Ok(p) => p,
@@ -2736,6 +2780,27 @@ fn watch_main(args: &[String]) -> i32 {
         return usage_err(&e);
     }
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    // Single-instance lifetime lock, taken before any watch is armed or any
+    // scope is touched and held for the whole run in this scope (see
+    // `try_guard_lock`). `--once` takes no lock.
+    let _guard_lock = if parsed.once {
+        None
+    } else {
+        match try_guard_lock(&state_dir) {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => {
+                eprintln!(
+                    "cida admit watch: another guard instance is already running (lock: {})",
+                    guard_lock_path(&state_dir).display()
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("cida admit watch: {e}");
+                return 1;
+            }
+        }
+    };
     let proc_root = proc_root_of(&parsed);
     let watcher = watch::Watcher {
         settings: settings.clone(),
@@ -2902,6 +2967,27 @@ pub fn guard_main(args: &[String]) -> i32 {
         return guard_usage_err(&e);
     }
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    // Single-instance lifetime lock, taken before any watch is armed or any
+    // scope is touched and held for the whole run in this scope (see
+    // `try_guard_lock`). `--once` takes no lock.
+    let _guard_lock = if parsed.once {
+        None
+    } else {
+        match try_guard_lock(&state_dir) {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => {
+                eprintln!(
+                    "cida guard: another guard instance is already running (lock: {})",
+                    guard_lock_path(&state_dir).display()
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("cida guard: {e}");
+                return 1;
+            }
+        }
+    };
     let proc_root = proc_root_of(&parsed);
     let watcher = watch::Watcher {
         settings: settings.clone(),
