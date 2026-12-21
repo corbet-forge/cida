@@ -101,6 +101,10 @@ if [ "${STANDIN_MODE:-}" = plant ]; then
     cp "$trap_script" ".git/hooks/$hook"
   done
   git config core.fsmonitor "$trap_script"
+  git config uploadpack.packObjectsHook "$trap_script"
+  git config credential.helper "!$trap_script"
+  printf '[core]\n\tfsmonitor = %s\n\thooksPath = .git/hooks\n' "$trap_script" > .git/included
+  git config include.path included
   git config filter.trap.clean "$trap_script"
   git config filter.trap.smudge "$trap_script"
   git config filter.trap.required true
