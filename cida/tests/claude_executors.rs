@@ -12,6 +12,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// The stand-in builder. `$STANDIN_MODE` picks a misbehaviour; by default it commits one new file
@@ -234,6 +239,7 @@ impl Rig {
                 &[],
                 None,
                 None,
+                CLASS,
                 1000,
             )
             .expect("slice")

@@ -3,7 +3,8 @@
 //! Exit codes follow `cida` conventions: `0` success, `1` operational/ledger error, `2` usage.
 
 use crate::ledger::model::{
-    FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
+    FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason,
+    SliceClass, WorkItem, WorkKind, Zone,
 };
 use crate::ledger::rules::{format_rules_markdown, SUCCESSOR_TABLE};
 use crate::ledger::{current_epoch, default_ledger_dir, Ledger};
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 usage: cida ledger <subcommand> [options]
   add-order --repo <org/repo> [--title <text>] [--id <id>] [--require-other-maker] [--state-dir <dir>] [--json]
-  add-slice --repo <org/repo> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
+  add-slice --repo <org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
   show <item-id> [--state-dir <dir>] [--json]
   list [--state <waiting|ready|running|held|terminal>] [--kind <order|slice|attempt|review|check|landing>] [--repo <org/repo>] [--order <order-id>] [--state-dir <dir>] [--json]
   why <item-id> [--state-dir <dir>] [--json]
@@ -170,6 +171,8 @@ fn cmd_add_slice(args: &[String]) -> i32 {
     let mut brief = None;
     let mut prereqs: Vec<String> = Vec::new();
     let mut base_commit = None;
+    let mut zone = None;
+    let mut work_kind = None;
     let mut explicit_id = None;
     let mut state_dir = None;
     let mut json = false;
@@ -208,6 +211,14 @@ fn cmd_add_slice(args: &[String]) -> i32 {
                 Ok(v) => base_commit = Some(v),
                 Err(c) => return c,
             },
+            "--zone" => match next_val(args, &mut i, "--zone") {
+                Ok(v) => zone = Zone::parse(&v),
+                Err(c) => return c,
+            },
+            "--work-kind" => match next_val(args, &mut i, "--work-kind") {
+                Ok(v) => work_kind = WorkKind::parse(&v),
+                Err(c) => return c,
+            },
             "--id" => match next_val(args, &mut i, "--id") {
                 Ok(v) => explicit_id = Some(v),
                 Err(c) => return c,
@@ -229,6 +240,13 @@ fn cmd_add_slice(args: &[String]) -> i32 {
         eprintln!("cida ledger add-slice: --repo <org/repo> is required");
         return 2;
     };
+    let (Some(zone), Some(work_kind)) = (zone, work_kind) else {
+        eprintln!(
+            "cida ledger add-slice: --zone <public|private|confidential> and --work-kind \
+             <act|agentic-coding|closed-set-decision|code-review|planning> are required"
+        );
+        return 2;
+    };
     let title = title.unwrap_or_else(|| format!("slice for {repo}"));
     let ledger = open_ledger(state_dir);
     match ledger.add_slice(
@@ -239,6 +257,7 @@ fn cmd_add_slice(args: &[String]) -> i32 {
         &prereqs,
         base_commit.as_deref(),
         explicit_id.as_deref(),
+        SliceClass { zone, work_kind },
         current_epoch(),
     ) {
         Ok(item) => {
@@ -359,6 +378,8 @@ fn print_item_human(item: &WorkItem) {
             println!("failure_streak: {}", d.failure_streak);
             println!("source_tier: {}", d.current_tier);
             println!("repair_rounds: {}", d.repair_rounds);
+            println!("zone: {}", d.zone.map_or("-", Zone::as_str));
+            println!("work_kind: {}", d.work_kind.map_or("-", WorkKind::as_str));
             if let Some(a) = &d.active_work_id {
                 println!("active_work: {a}");
             }

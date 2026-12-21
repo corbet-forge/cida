@@ -15,6 +15,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -68,6 +73,7 @@ fn setup_attempt(ledger: &Ledger, base: &str) -> (String, String, String) {
             &[],
             Some(base),
             None,
+            CLASS,
             101,
         )
         .expect("slice");
@@ -267,6 +273,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 &[],
                 None,
                 None,
+                CLASS,
                 10,
             )
             .unwrap();
@@ -279,6 +286,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 std::slice::from_ref(&s1.id),
                 None,
                 None,
+                CLASS,
                 11,
             )
             .unwrap();
@@ -317,6 +325,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 &[],
                 None,
                 None,
+                CLASS,
                 11,
             )
             .unwrap();
@@ -329,6 +338,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 std::slice::from_ref(&big.id),
                 None,
                 None,
+                CLASS,
                 12,
             )
             .unwrap();
@@ -376,6 +386,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 &[],
                 None,
                 None,
+                CLASS,
                 10,
             )
             .unwrap();
@@ -858,6 +869,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 std::slice::from_ref(&slc),
                 None,
                 None,
+                CLASS,
                 106,
             )
             .unwrap();
@@ -1017,6 +1029,7 @@ fn order_with_one_unlanded_slice_cannot_become_done() {
             &[],
             None,
             None,
+            CLASS,
             11,
         )
         .unwrap();
@@ -1029,6 +1042,7 @@ fn order_with_one_unlanded_slice_cannot_become_done() {
             &[],
             None,
             None,
+            CLASS,
             12,
         )
         .unwrap();
@@ -1158,6 +1172,7 @@ fn diamond_cross_repo_prerequisites_and_why() {
             &[],
             None,
             None,
+            CLASS,
             10,
         )
         .unwrap();
@@ -1170,6 +1185,7 @@ fn diamond_cross_repo_prerequisites_and_why() {
             &[],
             None,
             None,
+            CLASS,
             11,
         )
         .unwrap();
@@ -1182,6 +1198,7 @@ fn diamond_cross_repo_prerequisites_and_why() {
             &[a.id.clone(), b.id.clone()],
             None,
             None,
+            CLASS,
             12,
         )
         .unwrap();
@@ -1237,10 +1254,30 @@ fn leases_renew_expire_and_reconcile_dead_or_rebooted_processes() {
     let ledger = Ledger::with_proc_root(dir.join("store"), &proc_root);
 
     let s1 = ledger
-        .add_slice("corbet-forge/cida", "s1", None, None, &[], None, None, 100)
+        .add_slice(
+            "corbet-forge/cida",
+            "s1",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            100,
+        )
         .unwrap();
     let s2 = ledger
-        .add_slice("corbet-forge/cida", "s2", None, None, &[], None, None, 100)
+        .add_slice(
+            "corbet-forge/cida",
+            "s2",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            100,
+        )
         .unwrap();
 
     // Acquire leases on both slices.
@@ -1310,6 +1347,7 @@ fn compaction_and_truncated_wal_tail_recovery() {
             &[],
             None,
             None,
+            CLASS,
             11,
         )
         .unwrap();
@@ -1322,6 +1360,7 @@ fn compaction_and_truncated_wal_tail_recovery() {
             &[],
             None,
             None,
+            CLASS,
             12,
         )
         .unwrap();
@@ -1340,6 +1379,7 @@ fn compaction_and_truncated_wal_tail_recovery() {
             &[],
             None,
             None,
+            CLASS,
             13,
         )
         .unwrap();
@@ -1371,6 +1411,7 @@ fn compaction_and_truncated_wal_tail_recovery() {
             &[],
             None,
             None,
+            CLASS,
             14,
         )
         .unwrap();
@@ -1460,6 +1501,7 @@ fn review_in_order(ledger: &Ledger, order: &str, builder_session: Option<&str>) 
             &[],
             Some("base1"),
             None,
+            CLASS,
             101,
         )
         .expect("slice");
@@ -1571,6 +1613,7 @@ fn an_order_may_demand_another_maker_also_after_a_replan() {
             &[],
             None,
             None,
+            CLASS,
             120,
         )
         .expect("slice");

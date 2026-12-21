@@ -69,11 +69,50 @@ pub fn dropped(slice: &WorkItem) -> Option<&'static str> {
         .map(Outcome::label)
 }
 
+/// Whether a slice fails to say who may compute it, or what kind of work it is.
+pub fn unclassified(slice: &WorkItem) -> bool {
+    matches!(&slice.details, ItemDetails::Slice(sd) if sd.zone.is_none() || sd.work_kind.is_none())
+}
+
+/// Hold the open slices that are unclassified: they are never started, least of all as public.
+pub fn hold_unclassified(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    now: i64,
+) {
+    let found: Vec<WorkItem> = state
+        .items
+        .values()
+        .filter(|it| it.state != ItemState::Terminal && it.hold.is_none() && unclassified(it))
+        .cloned()
+        .collect();
+    for mut slice in found {
+        let hold = HoldRecord {
+            reason: "slice has no zone or kind of work".to_string(),
+            owner: Some("cida".to_string()),
+            detail: Some(
+                "add it again with --zone and --work-kind, then supersede this one".to_string(),
+            ),
+            since: now,
+            cause: HoldCause::Unclassified,
+        };
+        slice.state = ItemState::Held;
+        slice.hold = Some(hold.clone());
+        slice.updated_at = now;
+        let id = slice.id.clone();
+        store(state, upserts, slice);
+        hold_chain(state, upserts, &id, &hold, now);
+    }
+}
+
 /// Why a ready item may not be started: its slice is held or finished.
 pub fn blocked_by_slice(state: &LedgerState, item: &WorkItem) -> Option<String> {
     let slice = owning_slice(state, item)?;
     if let Some(outcome) = &slice.outcome {
         return Some(format!("slice {} is {}", slice.id, outcome.label()));
+    }
+    if unclassified(slice) {
+        return Some(format!("slice {} has no zone or kind of work", slice.id));
     }
     slice
         .hold

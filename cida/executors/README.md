@@ -7,7 +7,8 @@ logged in.
 ```
 export CIDA_FORGE_URL=https://forge.example        # a repository is <url>/<org>/<repo>.git
 cida ledger add-order --repo org/repo --title "..."
-cida ledger add-slice --repo org/repo --order ord-... --title "..." --brief "..."
+cida ledger add-slice --repo org/repo --order ord-... --title "..." --brief "..." \
+  --zone private --work-kind agentic-coding
 cida run --executors claude.toml --until-idle
 ```
 

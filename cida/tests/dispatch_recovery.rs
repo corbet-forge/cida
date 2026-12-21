@@ -13,6 +13,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static N: AtomicUsize = AtomicUsize::new(0);
 struct H {
     root: PathBuf,
@@ -146,7 +151,7 @@ impl H {
     }
     fn slice(&self, repo: &str) -> WorkItem {
         self.l()
-            .add_slice(repo, "t", None, None, &[], Some("b0"), None, 1)
+            .add_slice(repo, "t", None, None, &[], Some("b0"), None, CLASS, 1)
             .unwrap()
     }
     fn wait(&self, f: &str) {
@@ -227,7 +232,7 @@ fn the_planner_runs_again_only_when_its_slices_change() {
     let h = H::new("d03");
     let o = h.l().add_order("o/r", "t", None, 1).unwrap();
     h.l()
-        .add_slice("o/r", "t", Some(&o.id), None, &[], None, None, 1)
+        .add_slice("o/r", "t", Some(&o.id), None, &[], None, None, CLASS, 1)
         .unwrap();
     let c = h.cfg(
         "",
@@ -699,7 +704,17 @@ fn a_complete_order_closes_by_itself() {
     let o = h.l().add_order("o/r", "t", None, 1).unwrap();
     let s = h
         .l()
-        .add_slice("o/r", "t", Some(&o.id), None, &[], Some("b0"), None, 1)
+        .add_slice(
+            "o/r",
+            "t",
+            Some(&o.id),
+            None,
+            &[],
+            Some("b0"),
+            None,
+            CLASS,
+            1,
+        )
         .unwrap();
     h.l().set_order_plan_empty(&o.id, true, 1).unwrap();
     let c = h.cfg(

@@ -1,7 +1,9 @@
 //! Replacing a slice by others, and orders that are finished.
 
 use crate::ledger::chain::{self, store};
-use crate::ledger::model::{ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem};
+use crate::ledger::model::{
+    ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, Zone,
+};
 use crate::ledger::store::LedgerState;
 use crate::ledger::{compute_order_blockers, graph, restored_non_held_state};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +13,19 @@ pub fn replan_target(item: &WorkItem) -> Option<&str> {
     match &item.details {
         ItemDetails::Order(od) => od.replan_of.as_deref(),
         _ => None,
+    }
+}
+
+/// The parts of a slice may not be computed by a wider circle than the slice itself.
+pub fn never_wider(state: &LedgerState, slice_id: &str, zone: Zone) -> Result<(), LedgerError> {
+    match state.items.get(slice_id).map(|s| &s.details) {
+        Some(ItemDetails::Slice(sd)) if sd.zone.is_some_and(|own| zone < own) => {
+            Err(LedgerError::InvalidInput(format!(
+                "zone {} would widen who may compute what {slice_id} holds",
+                zone.as_str()
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -79,6 +94,11 @@ pub fn take_over(
             return Err(LedgerError::InvalidTransition(format!(
                 "replacement slice {id} is {label}"
             )));
+        }
+        if let ItemDetails::Slice(sd) = &replacement.details {
+            if let Some(zone) = sd.zone {
+                never_wider(state, &old.id, zone)?;
+            }
         }
     }
 

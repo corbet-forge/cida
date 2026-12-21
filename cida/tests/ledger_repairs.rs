@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static DIRS: AtomicUsize = AtomicUsize::new(0);
 
 fn dir(label: &str) -> PathBuf {
@@ -20,7 +25,7 @@ fn dir(label: &str) -> PathBuf {
 }
 
 fn slice(l: &Ledger, repo: &str, after: &[String], base: Option<&str>) -> WorkItem {
-    l.add_slice(repo, "t", None, None, after, base, None, 1)
+    l.add_slice(repo, "t", None, None, after, base, None, CLASS, 1)
         .expect("slice")
 }
 
@@ -147,7 +152,7 @@ fn records_cut_off_at_a_record_boundary_are_noticed() {
 
     let read = l.get(&s.id);
     assert!(read.is_err(), "an fsynced item vanished silently: {read:?}");
-    let again = l.add_slice("o/other", "t", None, None, &[], None, None, 1);
+    let again = l.add_slice("o/other", "t", None, None, &[], None, None, CLASS, 1);
     assert!(
         again.is_err(),
         "its id must not be given out again: {again:?}"
@@ -701,6 +706,7 @@ fn a_replan_is_left_by_superseding_the_slice() {
             std::slice::from_ref(&first.id),
             None,
             None,
+            CLASS,
             1,
         )
         .unwrap();
@@ -711,8 +717,18 @@ fn a_replan_is_left_by_superseding_the_slice() {
 
     // The planner (or a person) adds the smaller slices to the replan order and names them.
     let small = |title: &str| {
-        l.add_slice("o/lib", title, Some(&replan.id), None, &[], None, None, 4)
-            .unwrap()
+        l.add_slice(
+            "o/lib",
+            title,
+            Some(&replan.id),
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            4,
+        )
+        .unwrap()
     };
     let (one, two) = (small("one"), small("two"));
     let ledger_dir = state_dir.to_str().unwrap();
@@ -785,7 +801,7 @@ fn an_order_closes_itself_when_its_plan_is_complete_and_all_has_landed() {
     let l = Ledger::open(dir("order-closes"));
     let order = |title: &str| l.add_order("o/lib", title, None, 1).unwrap();
     let under = |o: &WorkItem| {
-        l.add_slice("o/lib", "s", Some(&o.id), None, &[], None, None, 1)
+        l.add_slice("o/lib", "s", Some(&o.id), None, &[], None, None, CLASS, 1)
             .unwrap()
     };
     let outcome = |id: &str| l.get(id).unwrap().unwrap().outcome;
@@ -888,4 +904,145 @@ fn a_fix_verdict_recorded_without_a_range_still_loads() {
     assert!(fields.remove("reviewed_tip").is_some());
     let loaded: Outcome = serde_json::from_value(old).unwrap();
     assert_eq!(loaded, fix("", ""));
+}
+
+fn classed(l: &Ledger, order: Option<&str>, zone: Zone) -> Result<WorkItem, LedgerError> {
+    let class = SliceClass {
+        zone,
+        work_kind: WorkKind::AgenticCoding,
+    };
+    l.add_slice("o/lib", "s", order, None, &[], None, None, class, 1)
+}
+
+/// Take zone and kind of work out of the stored records, as an older ledger wrote them.
+fn forget_classes(state_dir: &std::path::Path) {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("zone");
+                map.remove("work_kind");
+                map.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let path = cida::ledger::store::snapshot_path(state_dir);
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    strip(&mut state);
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+#[test]
+fn a_slice_without_zone_or_kind_is_held_and_never_started() {
+    let state_dir = dir("unclassified");
+    let writer = Ledger::open(state_dir.clone()).with_compact_threshold(1);
+    let s = slice(&writer, "o/lib", &[], None);
+    forget_classes(&state_dir);
+
+    let l = Ledger::open(state_dir);
+    assert!(l.commission_attempt(&s.id, 2).is_err(), "started unasked");
+    l.reconcile(3).unwrap();
+    let why = l.why(&s.id, 4).unwrap();
+    assert_eq!(why.state, ItemState::Held, "{}", why.summary);
+    assert!(why.summary.contains("zone"), "{}", why.summary);
+    assert!(l.unhold(&s.id, 5).is_err(), "it still says nothing");
+
+    // The way out: the same work, said properly.
+    let again = slice(&l, "o/lib", &[], None);
+    l.record_outcome(
+        &s.id,
+        Outcome::Superseded {
+            by: vec![again.id.clone()],
+        },
+        6,
+    )
+    .unwrap();
+    l.commission_attempt(&again.id, 7).unwrap();
+}
+
+#[test]
+fn work_on_an_unclassified_slice_cannot_be_leased() {
+    let state_dir = dir("unclassified-chain");
+    let writer = Ledger::open(state_dir.clone()).with_compact_threshold(1);
+    let s = slice(&writer, "o/lib", &[], None);
+    let attempt = writer.commission_attempt(&s.id, 2).unwrap();
+    forget_classes(&state_dir);
+
+    let l = Ledger::open(state_dir);
+    assert!(l.acquire_lease(&attempt.id, "w", 0, 60, 3).is_err());
+    l.reconcile(4).unwrap();
+    assert_eq!(l.get(&attempt.id).unwrap().unwrap().state, ItemState::Held);
+}
+
+#[test]
+fn the_parts_of_a_slice_are_not_computed_more_widely_than_the_slice() {
+    let l = Ledger::open(dir("never-wider"));
+    let big = classed(&l, None, Zone::Private).unwrap();
+    let replan = replan_of(&l, &big.id);
+    let refused = classed(&l, Some(&replan.id), Zone::Public);
+    assert!(
+        matches!(refused, Err(LedgerError::InvalidInput(_))),
+        "{refused:?}"
+    );
+    classed(&l, Some(&replan.id), Zone::Confidential).unwrap();
+
+    let elsewhere = classed(&l, None, Zone::Public).unwrap();
+    let superseded = l.record_outcome(
+        &big.id,
+        Outcome::Superseded {
+            by: vec![elsewhere.id.clone()],
+        },
+        5,
+    );
+    assert!(superseded.is_err(), "{superseded:?}");
+}
+
+#[test]
+fn replacements_named_by_supersede_slice_keep_zone_and_kind() {
+    let l = Ledger::open(dir("inherited-class"));
+    let big = classed(&l, None, Zone::Confidential).unwrap();
+    l.supersede_slice(&big.id, &[replacement("n1", vec![])], 3)
+        .unwrap();
+    let ItemDetails::Slice(sd) = l.get("n1").unwrap().unwrap().details else {
+        panic!("no slice");
+    };
+    assert_eq!(
+        (sd.zone, sd.work_kind),
+        (Some(Zone::Confidential), Some(WorkKind::AgenticCoding))
+    );
+}
+
+#[test]
+fn a_new_slice_must_say_its_zone_and_kind_of_work() {
+    let state_dir = dir("cli-class");
+    let ledger_dir = state_dir.to_str().unwrap().to_string();
+    let base = ["add-slice", "--repo", "o/r", "--state-dir", &ledger_dir];
+    let with = |extra: &[&str]| run(&[&base[..], extra].concat());
+    assert_eq!(with(&[]), 2);
+    assert_eq!(with(&["--zone", "private"]), 2);
+    assert_eq!(with(&["--work-kind", "act"]), 2);
+    assert_eq!(with(&["--zone", "open", "--work-kind", "act"]), 2);
+    assert_eq!(with(&["--zone", "public", "--work-kind", "act"]), 0);
+}
+
+#[test]
+fn zone_and_kind_of_work_are_handed_to_the_executor() {
+    let l = Ledger::open(dir("class-vars"));
+    let s = classed(&l, None, Zone::Confidential).unwrap();
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let handed = |item: &WorkItem| {
+        let slice = l.get(&s.id).unwrap().unwrap();
+        let vars = cida::dispatch::config::template_vars(item, Some(&slice), &dir("vars"));
+        let get = |name: &str| {
+            let found = vars.iter().find(|(k, _)| *k == name);
+            found.unwrap_or_else(|| panic!("no {name}")).1.clone()
+        };
+        (get("zone"), get("work_kind"))
+    };
+    let pair = |z: &str, k: &str| (z.to_string(), k.to_string());
+    assert_eq!(handed(&attempt), pair("confidential", "agentic-coding"));
+    let review = next(&l, &attempt.id, passed("c"));
+    assert_eq!(handed(&review), pair("confidential", "code-review"));
 }

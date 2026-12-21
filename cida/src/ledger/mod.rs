@@ -17,7 +17,7 @@ use crate::admit::reservations::{current_boot_id, now_epoch};
 pub use bounds::{BoundReached, DEFAULT_REPAIR_BOUND};
 use model::{
     AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
-    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
+    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport, SliceClass,
     SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
 };
 use rules::{
@@ -369,6 +369,7 @@ impl Ledger {
         prerequisites: &[String],
         base_commit: Option<&str>,
         explicit_id: Option<&str>,
+        class: SliceClass,
         now: i64,
     ) -> Result<WorkItem, LedgerError> {
         if repo.trim().is_empty() {
@@ -420,6 +421,9 @@ impl Ledger {
                         "cannot add slice to terminal order {oid}"
                     )));
                 }
+                if let Some(target) = orders::replan_target(&ord) {
+                    orders::never_wider(state, target, class.zone)?;
+                }
                 let mut ord_mut = ord;
                 if let ItemDetails::Order(od) = &mut ord_mut.details {
                     if !od.commissioned_slices.contains(&id) {
@@ -468,6 +472,8 @@ impl Ledger {
                     latest_ref: None,
                     superseded_by: Vec::new(),
                     repair_rounds: 0,
+                    zone: Some(class.zone),
+                    work_kind: Some(class.work_kind),
                 }),
             };
 
@@ -584,6 +590,11 @@ impl Ledger {
                 return Err(LedgerError::InvalidTransition(format!(
                     "slice {slice_id} already has active work {}",
                     open.id
+                )));
+            }
+            if chain::unclassified(&slice) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "slice {slice_id} has no zone or kind of work"
                 )));
             }
             let (tier, streak) = match &slice.details {
@@ -895,6 +906,15 @@ impl Ledger {
             if item
                 .hold
                 .as_ref()
+                .is_some_and(|h| h.cause == HoldCause::Unclassified)
+            {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} has no zone or kind of work: supersede or abandon it"
+                )));
+            }
+            if item
+                .hold
+                .as_ref()
                 .is_some_and(|h| h.cause == HoldCause::RepairBound)
             {
                 if let ItemDetails::Slice(sd) = &mut item.details {
@@ -1019,6 +1039,14 @@ impl Ledger {
                         latest_ref: None,
                         superseded_by: Vec::new(),
                         repair_rounds: 0,
+                        zone: match &slice.details {
+                            ItemDetails::Slice(sd) => sd.zone,
+                            _ => None,
+                        },
+                        work_kind: match &slice.details {
+                            ItemDetails::Slice(sd) => sd.work_kind,
+                            _ => None,
+                        },
                     }),
                 };
                 simulated.items.insert(child.id.clone(), child.clone());
@@ -1346,6 +1374,8 @@ impl Ledger {
 
         // 4b: Nothing waits for what was abandoned or replaced.
         graph::settle_dependents(&mut state, &mut upserts, now);
+
+        chain::hold_unclassified(&mut state, &mut upserts, now);
 
         // 4c: An order with a complete plan and nothing left to land is done.
         orders::close_finished(&mut state, &mut upserts, now);

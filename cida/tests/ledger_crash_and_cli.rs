@@ -10,6 +10,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -118,6 +123,7 @@ fn crash_between_outcome_and_successor_recovers_exactly_one_successor() {
             &[],
             Some("base0000"),
             None,
+            CLASS,
             101,
         )
         .unwrap();
@@ -162,6 +168,7 @@ fn crash_after_atomic_commit_and_caller_retry_keeps_exactly_one_successor() {
             &[],
             Some("base0000"),
             None,
+            CLASS,
             101,
         )
         .unwrap();
@@ -213,6 +220,7 @@ fn reconcile_reclaims_lease_of_real_sigkilled_os_process() {
             &[],
             None,
             None,
+            CLASS,
             100,
         )
         .unwrap();
@@ -280,6 +288,10 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
     // add-slice (prereq in another repo)
     let out = run(&[
         "add-slice",
+        "--zone",
+        "private",
+        "--work-kind",
+        "agentic-coding",
         "--repo",
         "corbet-forge/cidl",
         "--title",
@@ -292,6 +304,10 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
     // add-slice depending on slc-lib, belonging to ord-1
     let out = run(&[
         "add-slice",
+        "--zone",
+        "private",
+        "--work-kind",
+        "agentic-coding",
         "--repo",
         "corbet-forge/cida",
         "--order",

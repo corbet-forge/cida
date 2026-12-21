@@ -352,6 +352,9 @@ pub enum HoldCause {
     AbandonedPrerequisite,
     /// The slice's repair rounds are used up; lifting it grants new ones.
     RepairBound,
+    /// The slice says neither who may compute it nor what kind of work it is; lifted only by
+    /// superseding or abandoning it.
+    Unclassified,
 }
 
 /// Details specific to an `Order` item.
@@ -367,6 +370,73 @@ pub struct OrderDetails {
     /// session ids say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_other_maker: bool,
+}
+
+/// Who may compute a piece of work, from the widest circle to the narrowest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Zone {
+    Public,
+    Private,
+    Confidential,
+}
+
+impl Zone {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Zone::Public => "public",
+            Zone::Private => "private",
+            Zone::Confidential => "confidential",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Zone> {
+        [Zone::Public, Zone::Private, Zone::Confidential]
+            .into_iter()
+            .find(|z| z.as_str() == s)
+    }
+}
+
+/// The kind of work a model is asked to do, by the ids of the model profiles (corbet-ai/caip).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkKind {
+    Act,
+    AgenticCoding,
+    ClosedSetDecision,
+    CodeReview,
+    Planning,
+}
+
+impl WorkKind {
+    pub const ALL: [WorkKind; 5] = [
+        WorkKind::Act,
+        WorkKind::AgenticCoding,
+        WorkKind::ClosedSetDecision,
+        WorkKind::CodeReview,
+        WorkKind::Planning,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkKind::Act => "act",
+            WorkKind::AgenticCoding => "agentic-coding",
+            WorkKind::ClosedSetDecision => "closed-set-decision",
+            WorkKind::CodeReview => "code-review",
+            WorkKind::Planning => "planning",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<WorkKind> {
+        WorkKind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// What every new slice says about itself. There is no default for either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceClass {
+    pub zone: Zone,
+    pub work_kind: WorkKind,
 }
 
 /// Details specific to a `Slice` item.
@@ -390,6 +460,13 @@ pub struct SliceDetails {
     /// Retries and repairs so far, over all paths; bounded.
     #[serde(default)]
     pub repair_rounds: u32,
+    /// Who may compute this slice. None only in records written before it was demanded; such a
+    /// slice is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Zone>,
+    /// What kind of work building it is. None as for `zone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_kind: Option<WorkKind>,
 }
 
 /// Details specific to an `Attempt` item.

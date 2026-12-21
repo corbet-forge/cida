@@ -7,7 +7,9 @@
 
 use crate::admit::probe::SensorSamplerConfig;
 use crate::admit::DispatchAdmissionRule;
-use crate::ledger::model::{FailureClass, ItemDetails, ItemKind, Outcome, RefusalReason, WorkItem};
+use crate::ledger::model::{
+    FailureClass, ItemDetails, ItemKind, Outcome, RefusalReason, WorkItem, WorkKind, Zone,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -468,6 +470,20 @@ pub fn template_vars(
         }
     }
 
+    // Who may compute this, and what a model is asked to do with it. A review and a plan are
+    // their own kinds of work; building is the slice's.
+    let class = match &owning_slice.unwrap_or(item).details {
+        ItemDetails::Slice(sd) => (sd.zone, sd.work_kind),
+        _ => (None, None),
+    };
+    let zone = class.0.map_or("", Zone::as_str).to_string();
+    let work_kind = match item.kind {
+        ItemKind::Review => Some(WorkKind::CodeReview),
+        ItemKind::Order => Some(WorkKind::Planning),
+        _ => class.1,
+    };
+    let work_kind = work_kind.map_or("", WorkKind::as_str).to_string();
+
     vec![
         ("id", item.id.clone()),
         ("kind", item.kind.as_str().to_string()),
@@ -483,6 +499,8 @@ pub fn template_vars(
         ("tip_commit", tip_commit),
         ("start_commit", start_commit),
         ("required_commits", required_commits),
+        ("zone", zone),
+        ("work_kind", work_kind),
         ("commit_id", commit_id),
         ("commit_ref", commit_ref),
         ("builder_maker", builder_maker),

@@ -22,6 +22,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct ReplayHarness {
@@ -330,6 +335,7 @@ EOF
             &[],
             Some("base0"),
             None,
+            CLASS,
             1000,
         )
         .unwrap();
@@ -344,6 +350,7 @@ EOF
                 &[],
                 Some("base0"),
                 None,
+                CLASS,
                 1000 + i,
             )
             .unwrap();
@@ -445,6 +452,7 @@ EOF
                     &[],
                     Some("base0"),
                     None,
+                    CLASS,
                     1000 + i,
                 )
                 .unwrap()
@@ -460,6 +468,7 @@ EOF
                     &[],
                     Some("base0"),
                     None,
+                    CLASS,
                     1100 + i,
                 )
                 .unwrap()
@@ -477,6 +486,7 @@ EOF
                     &[],
                     Some("base0"),
                     None,
+                    CLASS,
                     1200 + i,
                 )
                 .unwrap()
@@ -611,6 +621,7 @@ allowance_mib = 512
             &[],
             Some("base0"),
             None,
+            CLASS,
             1001,
         )
         .unwrap();
@@ -623,6 +634,7 @@ allowance_mib = 512
             &[],
             Some("base0"),
             None,
+            CLASS,
             1002,
         )
         .unwrap();
@@ -804,6 +816,7 @@ EOF
                     &[],
                     Some("base0"),
                     None,
+                    CLASS,
                     1000 + i,
                 )
                 .unwrap()
@@ -916,6 +929,7 @@ EOF
                     &[],
                     Some("base0"),
                     None,
+                    CLASS,
                     1000 + i,
                 )
                 .unwrap()
@@ -1024,6 +1038,7 @@ EOF
             &[],
             None,
             None,
+            CLASS,
             1000,
         )
         .unwrap();
@@ -1117,6 +1132,7 @@ EOF
             &[],
             Some("base0"),
             None,
+            CLASS,
             1000,
         )
         .unwrap();
@@ -1190,6 +1206,7 @@ exit 1
                 &[],
                 Some("base0"),
                 None,
+                CLASS,
                 1000 + i,
             )
             .unwrap();

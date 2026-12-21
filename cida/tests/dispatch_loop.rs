@@ -19,6 +19,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
+    zone: cida::ledger::model::Zone::Private,
+    work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+};
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Harness {
@@ -229,6 +234,7 @@ EOF
                 &[],
                 Some("base0"),
                 None,
+                CLASS,
                 1000 + i,
             )
             .expect("add slice");
@@ -430,6 +436,7 @@ allowance_mib = 512
             &[],
             Some("base0"),
             None,
+            CLASS,
             1000,
         )
         .expect("add slice");
@@ -577,6 +584,7 @@ allowance_mib = 2048
             &[],
             Some("b0"),
             None,
+            CLASS,
             1000,
         )
         .expect("add slice");
@@ -767,7 +775,17 @@ allowance_mib = 512
             // Add the slice after 2.4s so 2 consecutive 1s windows are already sustained!
             if !added && start.elapsed() >= Duration::from_millis(2400) {
                 let l = Ledger::with_proc_root(&ledger_dir_clone, &proc_clone);
-                let _ = l.add_slice("org/p", "vetoed-slice", None, None, &[], None, None, 2000);
+                let _ = l.add_slice(
+                    "org/p",
+                    "vetoed-slice",
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    CLASS,
+                    2000,
+                );
                 added = true;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -867,6 +885,7 @@ echo '{{"outcome":"landed"}}' > "$CIDA_RESULT_FILE"
                 &[],
                 Some("base0"),
                 None,
+                CLASS,
                 1000 + i,
             )
             .expect("add slice");
@@ -953,7 +972,7 @@ fn self_check_raises_engine_fault_after_five_seconds() {
     let h = Harness::new("self-check-e2e");
     let ledger = h.ledger();
     ledger
-        .add_slice("org/r", "stalled", None, None, &[], None, None, 1000)
+        .add_slice("org/r", "stalled", None, None, &[], None, None, CLASS, 1000)
         .expect("add slice");
     let dummy = h.write_script("noop.sh", "#!/usr/bin/env bash\nexit 0\n");
     let toml = format!(
@@ -996,7 +1015,17 @@ fn status_one_screen_reports_items_landed_holds_cpu_delta_and_paging() {
     // - 1 slice waiting on an unlanded prerequisite
     let ledger = h.ledger();
     let s1 = ledger
-        .add_slice("org/a", "landed-1", None, None, &[], None, None, now - 4000)
+        .add_slice(
+            "org/a",
+            "landed-1",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            now - 4000,
+        )
         .expect("s1");
     ledger
         .record_outcome(
@@ -1009,7 +1038,17 @@ fn status_one_screen_reports_items_landed_holds_cpu_delta_and_paging() {
         .expect("land s1");
 
     let s2 = ledger
-        .add_slice("org/a", "landed-2", None, None, &[], None, None, now - 4000)
+        .add_slice(
+            "org/a",
+            "landed-2",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            now - 4000,
+        )
         .expect("s2");
     ledger
         .record_outcome(
@@ -1030,6 +1069,7 @@ fn status_one_screen_reports_items_landed_holds_cpu_delta_and_paging() {
             &[],
             None,
             None,
+            CLASS,
             now - 20000,
         )
         .expect("s3");
@@ -1052,6 +1092,7 @@ fn status_one_screen_reports_items_landed_holds_cpu_delta_and_paging() {
             &[],
             None,
             None,
+            CLASS,
             now - 50000,
         )
         .expect("s4");
@@ -1066,7 +1107,17 @@ fn status_one_screen_reports_items_landed_holds_cpu_delta_and_paging() {
         .expect("land s4");
 
     let s_held = ledger
-        .add_slice("org/b", "held-one", None, None, &[], None, None, now - 500)
+        .add_slice(
+            "org/b",
+            "held-one",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            now - 500,
+        )
         .expect("s_held");
     ledger
         .hold(
@@ -1087,6 +1138,7 @@ fn status_one_screen_reports_items_landed_holds_cpu_delta_and_paging() {
             std::slice::from_ref(&s_held.id),
             None,
             None,
+            CLASS,
             now - 100,
         )
         .expect("s_wait");
@@ -1290,6 +1342,7 @@ fn smaller_job_runs_while_large_job_is_held_and_config_validates() {
             &[],
             Some("b0"),
             None,
+            CLASS,
             1000,
         )
         .expect("s1");
@@ -1313,7 +1366,17 @@ fn smaller_job_runs_while_large_job_is_held_and_config_validates() {
 
     // Slice 2: Ready Attempt needing 3 GiB (too large for 2 GiB room).
     let s2 = ledger
-        .add_slice("org/r2", "too-big", None, None, &[], Some("b0"), None, 1003)
+        .add_slice(
+            "org/r2",
+            "too-big",
+            None,
+            None,
+            &[],
+            Some("b0"),
+            None,
+            CLASS,
+            1003,
+        )
         .expect("s2");
     let att2 = ledger.commission_attempt(&s2.id, 1004).expect("att2");
 
@@ -1411,7 +1474,7 @@ fn stale_result_file_is_not_read_as_a_new_jobs_verdict() {
     let h = Harness::new("stale-result");
     let ledger = h.ledger();
     let slice = ledger
-        .add_slice("org/r", "s", None, None, &[], Some("b0"), None, 1000)
+        .add_slice("org/r", "s", None, None, &[], Some("b0"), None, CLASS, 1000)
         .expect("slice");
     let att = ledger.commission_attempt(&slice.id, 1001).expect("att");
 
