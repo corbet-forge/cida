@@ -1,12 +1,14 @@
 //! The shipped `executors/claude.toml`, driven by the real `cida run` binary, with a local bare
 //! repository as the forge and a stand-in for the `claude` command.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use cida::ledger::model::{
     FailureClass, ItemDetails, ItemKind, Outcome, RefusalReason, SourceTier, WorkItem,
 };
 use cida::ledger::Ledger;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,7 +121,7 @@ impl Rig {
 
         let standin = root.join("bin/claude");
         write(&standin, STANDIN);
-        fs::set_permissions(&standin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        test_exe::make_executable(&standin);
 
         // Fake sensors: plenty of memory, no pressure.
         let proc = root.join("proc");

@@ -14,3 +14,6 @@ pub mod ledger;
 pub mod order;
 pub mod push;
 pub mod wait;
+
+#[cfg(test)]
+mod test_exe;

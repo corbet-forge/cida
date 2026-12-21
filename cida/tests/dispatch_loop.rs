@@ -2,6 +2,9 @@
 //! one-screen report, using stand-in shell script executors and file-fed fake `/proc` & cgroup
 //! sensors.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use cida::admit::probe::{parse_proc_stat, CpuUtilization, SensorSampler, SensorSamplerConfig};
 use cida::admit::{decide_dispatch, DispatchAdmissionRule, PeakSource, Settings};
 use cida::dispatch::config::ExecutorConfig;
@@ -13,7 +16,6 @@ use cida::dispatch::{DispatchOptions, Dispatcher};
 use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, SourceTier};
 use cida::ledger::Ledger;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -145,9 +147,7 @@ impl Harness {
     fn write_script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.bin_dir.join(name);
         fs::write(&path, body).expect("write script");
-        let mut perms = fs::metadata(&path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod");
+        test_exe::make_executable(&path);
         path
     }
 
@@ -754,6 +754,11 @@ allowance_mib = 512
     let stop_feeder = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_feeder_t = Arc::clone(&stop_feeder);
     let feeder = std::thread::spawn(move || {
+        // Replaced by rename, never rewritten in place: a reader must not see a cut file.
+        let replace = |name: &str, text: String| {
+            let tmp = proc_clone.join("feeder.tmp");
+            let _ = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, proc_clone.join(name)));
+        };
         let mut pswpout = 0u64;
         let mut total_us = 0u64;
         let mut added = false;
@@ -761,12 +766,9 @@ allowance_mib = 512
         while !stop_feeder_t.load(Ordering::Acquire) {
             pswpout += 5120; // 20 MiB every 200ms = 100 MiB/s >> 10 MiB/s
             total_us += 10_000; // 5% full PSI
-            let _ = fs::write(
-                proc_clone.join("vmstat"),
-                format!("pswpin 0\npswpout {pswpout}\n"),
-            );
-            let _ = fs::write(
-                proc_clone.join("pressure/memory"),
+            replace("vmstat", format!("pswpin 0\npswpout {pswpout}\n"));
+            replace(
+                "pressure/memory",
                 format!(
                     "some avg10=3.00 avg60=3.00 avg300=1.00 total={total_us}\n\
                      full avg10=3.00 avg60=3.00 avg300=1.00 total={total_us}\n"

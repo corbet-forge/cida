@@ -1,5 +1,8 @@
 //! CLI test: the built binary against fake /proc and cgroup roots via the hidden --proc-root/--cgroup-root flags.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 #[test]
 fn cli_binary_against_fake_roots_allow_and_refuse() {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -220,12 +223,8 @@ fn cli_run_creates_own_scope_and_records_peak() {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CTL_LOG\"\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
     )
     .expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for f in [&systemd_run, &systemctl] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+    for f in [&systemd_run, &systemctl] {
+        test_exe::make_executable(f);
     }
 
     let bin = env!("CARGO_BIN_EXE_cida");
@@ -407,11 +406,7 @@ fn cli_run_creates_own_scope_and_records_peak() {
     // reservation (still pending) -> exit 5, no reservation left.
     let fail_run = root.join("systemd-run-exit1.sh");
     std::fs::write(&fail_run, "#!/bin/sh\nexit 1\n").expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fail_run, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
+    test_exe::make_executable(&fail_run);
     let out = run_admit(&[], &["/bin/true"], &fail_run);
     assert_eq!(
         out.status.code(),
@@ -763,12 +758,8 @@ fn cli_run_tasksmax_repo_and_list_metrics() {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CTL_LOG\"\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (compile)\";;\nActiveState) echo active;;\nesac\n",
     )
     .expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for f in [&systemd_run, &systemctl] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+    for f in [&systemd_run, &systemctl] {
+        test_exe::make_executable(f);
     }
 
     let bin = env!("CARGO_BIN_EXE_cida");
@@ -906,12 +897,7 @@ fn cli_run_tasksmax_repo_and_list_metrics() {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$REC_LOG\"\nunit=\"\"\nfor a in \"$@\"; do case \"$a\" in --unit=*) unit=${a#--unit=};; esac; done\ncg=\"/user.slice/user-1000.slice/$unit\"\ndir=\"$FAKE_CG_ROOT$cg\"\nmkdir -p \"$dir\"\nprintf 'anon 1048576\\nshmem 0\\n' > \"$dir/memory.stat\"\nprintf '1048576\\n' > \"$dir/memory.current\"\nprintf '2097152\\n' > \"$dir/memory.peak\"\nprintf 'max\\n' > \"$dir/pids.max\"\nprintf '3\\n' > \"$dir/pids.current\"\nprintf 'max 0\\n' > \"$dir/pids.events\"\n: > \"$dir/memory.events\"\nprintf '0::%s\\n' \"$cg\" > \"$FAKE_PROC_ROOT/self/cgroup\"\nwhile [ $# -gt 0 ]; do case \"$1\" in -*=*) shift;; -*p) shift 2;; --unit=*) shift;; --description=*) shift;; -p) shift 2;; --*) shift;; *) break;; esac; done\nexec \"$@\"\n",
     )
     .expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&systemd_run_max, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-    }
+    test_exe::make_executable(&systemd_run_max);
     let _ = std::fs::remove_file(&list_out);
     let out = std::process::Command::new(bin)
         .args([
@@ -1066,12 +1052,8 @@ fn cli_guard_requeue_marks_end_to_end() {
         "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
     )
     .expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for f in [&systemd_run, &systemctl] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+    for f in [&systemd_run, &systemctl] {
+        test_exe::make_executable(f);
     }
     let rec_log = root.join("systemd-run.log");
 
@@ -1376,12 +1358,8 @@ fn cli_admit_run_wait_json_single_verdict() {
         "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
     )
     .expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for f in [&systemd_run, &systemctl] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+    for f in [&systemd_run, &systemctl] {
+        test_exe::make_executable(f);
     }
 
     // Hold the budget with a pending reservation, cleared after 600 ms.
@@ -1651,12 +1629,7 @@ fn cli_guard_single_instance_lock() {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CTL_LOG\"\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
     )
     .expect("w");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-    }
+    test_exe::make_executable(&systemctl);
 
     // One armed builder reservation whose cgroup exists with its inode recorded,
     // paused from before a restart (slice 01 fixture shape).

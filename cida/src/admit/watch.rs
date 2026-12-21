@@ -2210,12 +2210,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&notify_script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&notify_script);
         let mut watcher = w.opt_in_watcher(false);
         watcher.settings.notify_cmd = Some(notify_script.to_string_lossy().into_owned());
         let mut log: Vec<u8> = Vec::new();
