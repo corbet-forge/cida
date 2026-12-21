@@ -148,6 +148,19 @@ fn status_json_reports_memory_workers_stops_today_and_requeue() {
     assert_eq!(memory["reserved_kib"], serde_json::json!(3407872));
     assert_eq!(memory["budget_kib"], serde_json::json!(54788096));
     assert_eq!(memory["guard_floor_kib"], serde_json::json!(10485760));
+    assert_eq!(memory["psi_full_avg10"], serde_json::json!(0.0));
+    assert_eq!(memory["psi_full_avg60"], serde_json::json!(0.0));
+    // First run against this state dir: no previous swap-cache reading, so the
+    // rates are null and swap is not active. The run still writes the cache
+    // for the next invocation.
+    assert_eq!(memory["swapin_per_s"], serde_json::Value::Null);
+    assert_eq!(memory["refault_anon_per_s"], serde_json::Value::Null);
+    assert_eq!(memory["swap_active"], serde_json::json!(false));
+    assert_eq!(memory["swapin_gate_per_s"], serde_json::json!(2560.0));
+    assert_eq!(
+        memory["guard_swapin_gate_per_s"],
+        serde_json::json!(12800.0)
+    );
     assert_eq!(memory["unreadable"], serde_json::Value::Null);
 
     let armed = worker(&doc, "abc123worker");
@@ -166,9 +179,13 @@ fn status_json_reports_memory_workers_stops_today_and_requeue() {
     assert_eq!(armed["pids_max"], serde_json::json!(2500));
     assert_eq!(armed["granted_at"], serde_json::json!(1797835800));
     assert_eq!(armed["armed_at"], serde_json::json!(1797835900));
+    assert_eq!(armed["paused"], serde_json::json!(false));
+    assert_eq!(armed["paused_at"], serde_json::Value::Null);
 
     let pending = worker(&doc, "pend1");
     assert_eq!(pending["state"], serde_json::json!("pending"));
+    assert_eq!(pending["paused"], serde_json::json!(false));
+    assert_eq!(pending["paused_at"], serde_json::Value::Null);
     assert_eq!(pending["stoppable"], serde_json::json!(false));
     assert_eq!(pending["memory_current_kib"], serde_json::Value::Null);
 
@@ -201,6 +218,15 @@ fn status_text_reports_the_same_facts_for_humans_and_the_bar() {
     );
     assert!(text.contains("reserved 3.2 GiB"), "reserved:\n{text}");
     assert!(text.contains("budget 52.2 GiB"), "budget:\n{text}");
+    assert!(
+        text.contains("swapin: not available"),
+        "swapin line:\n{text}"
+    );
+    assert!(
+        text.contains("refaults-anon: not available"),
+        "refaults-anon line:\n{text}"
+    );
+    assert!(text.contains("pressure-full avg10 0.00 %"), "full:\n{text}");
     assert!(text.contains("workers: 2"), "workers:\n{text}");
     assert!(text.contains("step-1"), "armed worker:\n{text}");
     assert!(text.contains("example/repo"), "repo:\n{text}");
@@ -259,6 +285,87 @@ fn status_unreadable_memory_exits_1_but_still_prints_the_report() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("memory: unreadable ("), "text:\n{text}");
     assert!(text.contains("workers: 2"), "text:\n{text}");
+}
+
+#[test]
+fn status_seeded_swap_cache_reports_rates_and_paused_worker() {
+    let fx = Fixture::new();
+    // Previous reading 10 s before the pinned now: pswpin 1000, anon 200.
+    // Current counters below advance them by 2000 / 500 over 10 s.
+    std::fs::write(
+        fx.state.join("status-swap-cache.json"),
+        "{\"recorded_at_epoch_s\":1797836390,\"pswpin\":1000,\"workingset_refault_anon\":200}\n",
+    )
+    .expect("write swap cache");
+    std::fs::write(
+        fx.proc.join("vmstat"),
+        "workingset_refault_anon 700\npswpin 3000\n",
+    )
+    .expect("write vmstat");
+    // The armed worker was paused for sustained active swap, unresumed.
+    let stops = fx.state.join("stops.jsonl");
+    let mut content = std::fs::read_to_string(&stops).expect("read stops");
+    content.push_str(
+        "{\"ts\":\"2026-12-21T06:50:00Z\",\"id\":\"abc123worker\",\"unit\":\"cida-admit-abc123worker.scope\",\"class\":\"builder\",\"repo\":\"example/repo\",\"work_id\":\"step-1\",\"why\":\"paused_active_swap\",\"detail\":\"sustained active swap\",\"memory_kib\":2359296,\"memory_current_kib\":null,\"memory_peak_kib\":null,\"reserved_kib\":3145728,\"pids_current\":null,\"pids_max\":0,\"requeued\":false,\"restart_blocked\":false}\n",
+    );
+    std::fs::write(&stops, content).expect("write stops");
+
+    let out = fx.run(&["status", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is one JSON object");
+    assert_eq!(doc["memory"]["swapin_per_s"], serde_json::json!(200.0));
+    assert_eq!(doc["memory"]["refault_anon_per_s"], serde_json::json!(50.0));
+    assert_eq!(doc["memory"]["swap_active"], serde_json::json!(false));
+    let armed = worker(&doc, "abc123worker");
+    assert_eq!(armed["state"], serde_json::json!("armed"));
+    assert_eq!(armed["paused"], serde_json::json!(true));
+    assert_eq!(
+        armed["paused_at"],
+        serde_json::json!("2026-12-21T06:50:00Z")
+    );
+    // The cache now holds this reading for the next invocation.
+    let cache: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.state.join("status-swap-cache.json")).expect("read cache"),
+    )
+    .expect("cache is JSON");
+    assert_eq!(cache["recorded_at_epoch_s"], serde_json::json!(1797836400));
+    assert_eq!(cache["pswpin"], serde_json::json!(3000));
+
+    // Second invocation 10 s later, counters advanced again: the cache the
+    // first invocation wrote (recorded at the pinned now) yields the rates.
+    std::fs::write(
+        fx.proc.join("vmstat"),
+        "workingset_refault_anon 1200\npswpin 5000\n",
+    )
+    .expect("rewrite vmstat");
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let out = std::process::Command::new(bin)
+        .args(["status"])
+        .arg("--proc-root")
+        .arg(&fx.proc)
+        .arg("--cgroup-root")
+        .arg(&fx.cgroup)
+        .arg("--state-dir")
+        .arg(&fx.state)
+        .arg("--now-epoch")
+        .arg("1797836410")
+        .output()
+        .expect("run cida");
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // pswpin 3000 -> 5000 over 10 s = 200/s; anon 700 -> 1200 = 50/s.
+    assert!(text.contains("swapin 200/s"), "swapin rate:\n{text}");
+    assert!(text.contains("refaults-anon 50/s"), "anon rate:\n{text}");
+    assert!(
+        text.contains("paused since 2026-12-21T06:50:00Z"),
+        "paused worker:\n{text}"
+    );
 }
 
 #[test]

@@ -1,11 +1,16 @@
 //! `cida status`: the one fast, lock-free state reading, for a human and for the
 //! desktop bar (`cbar`). Live admitted workers (kind, repository, work id, reservation,
-//! current/committed/peak memory, process count against its ceiling, state), the system
-//! memory facts (free memory, ARC credit, total reserved, budget, guard floor,
-//! PSI pressure), today's stops, and the requeued/blocked work waiting. The
-//! budget follows the admission policy (owner policy 2026-12-21): available +
-//! credited ARC − reserved, with no reserve subtracted; `reserve_kib` is still
-//! reported, now always 0, for JSON compatibility.
+//! current/committed/peak memory, process count against its ceiling, state, and
+//! whether the guard has paused the worker), the system memory facts (free memory,
+//! ARC credit, total reserved, budget, guard floor, PSI pressure including the
+//! `full` line, and the active-swap rates), today's stops, and the requeued/blocked
+//! work waiting. The budget follows the admission policy (owner policy
+//! 2026-12-21): available + credited ARC − reserved, with no reserve subtracted;
+//! `reserve_kib` is still reported, now always 0, for JSON compatibility, and
+//! `guard_floor_kib` is still reported as a deprecated data echo. Swap is reported
+//! as activity only (`pswpin`/s, anonymous refaults/s, PSI `full`), never as
+//! fullness, and a worker the guard paused for sustained active swap is shown as
+//! paused from the stop events.
 //!
 //! Lock-free and sleep-free by construction: the probe is called with a zero window
 //! (never sleeps), reservations and the requeue marks are read with the lock-free
@@ -14,12 +19,13 @@
 //! (`memory.unreadable`), never a panic: the bar still sees the workers and stops.
 
 use crate::admit::peaks;
-use crate::admit::probe::{Probe as _, ProcProbe};
-use crate::admit::requeue::{self, RequeueEntry, StopEvent};
+use crate::admit::probe::{parse_vmstat_pswpin, parse_vmstat_refault_anon, Probe as _, ProcProbe};
+use crate::admit::requeue::{self, RequeueEntry, StopEvent, StopReason};
 use crate::admit::reservations::{self, ResState, Reservation};
 use crate::admit::{format_gib, Settings};
+use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// One live admitted worker: what it is, what it reserved, and what its cgroup
@@ -46,6 +52,13 @@ pub struct WorkerStatus {
     pub pids_max: Option<u64>,
     pub granted_at: i64,
     pub armed_at: Option<i64>,
+    /// Whether the guard has paused this worker for sustained active swap and
+    /// has not resumed it since (latest `paused_active_swap` event for this id
+    /// with no later `resumed_swap_quiet` event). Orthogonal to `state`:
+    /// `state` stays `armed` while paused.
+    pub paused: bool,
+    /// ISO-8601 time of the pause event, when `paused` is true.
+    pub paused_at: Option<String>,
 }
 
 /// The system memory facts of one reading. When the memory reading is unreadable,
@@ -63,6 +76,24 @@ pub struct MemoryStatus {
     pub guard_floor_kib: u64,
     pub psi_some_avg10: Option<f64>,
     pub psi_some_avg60: Option<f64>,
+    /// PSI `full` avg10/avg60 in percent (`None`/`false`-adjacent when unreadable).
+    pub psi_full_avg10: Option<f64>,
+    pub psi_full_avg60: Option<f64>,
+    /// Swap-ins per second from the swap-rate cache, a delta over the previous
+    /// reading; `None` when no usable previous reading exists.
+    pub swapin_per_s: Option<f64>,
+    /// Anonymous working-set refaults per second, likewise from the cache;
+    /// `None` when no usable previous reading exists or the counter is absent.
+    pub refault_anon_per_s: Option<f64>,
+    /// The data-driven swap gates the bar can show without config knowledge:
+    /// admission's quiet-swap gate and the guard's pause gate, in pages/s.
+    pub swapin_gate_per_s: f64,
+    pub guard_swapin_gate_per_s: f64,
+    /// The Slice-02 active-swap predicate on this reading: swap-ins at or above
+    /// `swapin_gate_per_s` together with anonymous refaults above zero or PSI
+    /// `full` avg10 at or above `pressure_full_gate`. False when the rates or
+    /// the memory reading are unavailable.
+    pub swap_active: bool,
     pub unreadable: Option<String>,
 }
 
@@ -108,11 +139,33 @@ fn worker_state(
     }
 }
 
+/// The paused state of every armed worker id, derived lock-free from the stop
+/// events: the latest `paused_active_swap` event for an id with no later
+/// `resumed_swap_quiet` event for that id means paused (value: that event's
+/// `ts`). Events for ids that are not armed workers are ignored by the caller;
+/// an unreadable events file yields an empty map.
+fn paused_by_id(events: &[StopEvent]) -> HashMap<String, String> {
+    let mut paused: HashMap<String, String> = HashMap::new();
+    for ev in events {
+        match ev.why {
+            StopReason::PausedActiveSwap => {
+                paused.insert(ev.id.clone(), ev.ts.clone());
+            }
+            StopReason::ResumedSwapQuiet => {
+                paused.remove(&ev.id);
+            }
+            _ => {}
+        }
+    }
+    paused
+}
+
 fn worker_status(
     r: &Reservation,
     settings: &Settings,
     now_epoch: i64,
     cgroup_root: &Path,
+    paused_at: Option<&str>,
 ) -> WorkerStatus {
     let dir = r
         .cgroup
@@ -143,7 +196,104 @@ fn worker_status(
         pids_max,
         granted_at: r.granted_at,
         armed_at: r.armed_at,
+        paused: paused_at.is_some(),
+        paused_at: paused_at.map(str::to_string),
     }
+}
+
+/// The last-reading cache for the swap rates: `status-swap-cache.json` in the
+/// state dir, `{recorded_at_epoch_s, pswpin, workingset_refault_anon}`. One-shot
+/// status invocations cannot carry a `RollingProbe`, so the previous reading is
+/// kept here and the rates are deltas over the elapsed seconds. A missing or
+/// corrupt file reads as no previous reading, never a panic; the write is
+/// best-effort (tmp + rename, last writer wins) and never fails the report.
+struct SwapCache {
+    recorded_at_epoch_s: i64,
+    pswpin: Option<u64>,
+    workingset_refault_anon: Option<u64>,
+}
+
+fn swap_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("status-swap-cache.json")
+}
+
+fn read_swap_cache(state_dir: &Path) -> Option<SwapCache> {
+    let text = std::fs::read_to_string(swap_cache_path(state_dir)).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let obj = doc.as_object()?;
+    Some(SwapCache {
+        recorded_at_epoch_s: obj.get("recorded_at_epoch_s")?.as_i64()?,
+        pswpin: obj.get("pswpin").and_then(serde_json::Value::as_u64),
+        workingset_refault_anon: obj
+            .get("workingset_refault_anon")
+            .and_then(serde_json::Value::as_u64),
+    })
+}
+
+fn write_swap_cache(state_dir: &Path, cache: &SwapCache) {
+    let doc = serde_json::json!({
+        "recorded_at_epoch_s": cache.recorded_at_epoch_s,
+        "pswpin": cache.pswpin,
+        "workingset_refault_anon": cache.workingset_refault_anon,
+    });
+    let target = swap_cache_path(state_dir);
+    let tmp = state_dir.join(format!(".status-swap-cache.json.tmp{}", std::process::id()));
+    if std::fs::write(&tmp, format!("{doc}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    }
+}
+
+/// The swap rates of this reading against the previous cached reading: the
+/// delta over the elapsed seconds, per counter, when a previous cache exists
+/// and is younger than 300 s and both counters are non-decreasing; a counter
+/// that reset (or is absent) gives no rate for that counter. `None`/`None`
+/// without a previous reading — the first-ever run therefore has no rates,
+/// which is correct, not an error.
+fn cached_swap_rates(
+    settings: &Settings,
+    state_dir: &Path,
+    proc_root: &Path,
+    now_epoch: i64,
+    psi_full_avg10: Option<f64>,
+) -> (Option<f64>, Option<f64>, bool) {
+    // The current raw counters, read directly in this call (lock-free, no sleep).
+    let vmstat = std::fs::read_to_string(proc_root.join("vmstat")).ok();
+    let cur_pswpin = vmstat.as_deref().and_then(parse_vmstat_pswpin);
+    let cur_refault_anon = vmstat.as_deref().and_then(parse_vmstat_refault_anon);
+    let previous = read_swap_cache(state_dir);
+    // Always record this reading for the next invocation, best-effort: a
+    // failed write (read-only state dir, a race) never fails the report.
+    write_swap_cache(
+        state_dir,
+        &SwapCache {
+            recorded_at_epoch_s: now_epoch,
+            pswpin: cur_pswpin,
+            workingset_refault_anon: cur_refault_anon,
+        },
+    );
+    let Some(prev) = previous else {
+        return (None, None, false);
+    };
+    let elapsed = now_epoch - prev.recorded_at_epoch_s;
+    if elapsed <= 0 || elapsed > 300 {
+        return (None, None, false);
+    }
+    let secs = elapsed as f64;
+    let rate = |old: Option<u64>, new: Option<u64>| match (old, new) {
+        (Some(a), Some(b)) if b >= a => Some((b - a) as f64 / secs),
+        _ => None,
+    };
+    let swapin_per_s = rate(prev.pswpin, cur_pswpin);
+    let refault_anon_per_s = rate(prev.workingset_refault_anon, cur_refault_anon);
+    let swap_active = match (swapin_per_s, refault_anon_per_s, psi_full_avg10) {
+        (Some(rate), refault_anon, Some(full)) => {
+            rate >= settings.swapin_gate_per_s
+                && (matches!(refault_anon, Some(r) if r > 0.0)
+                    || full >= settings.pressure_full_gate)
+        }
+        _ => false,
+    };
+    (swapin_per_s, refault_anon_per_s, swap_active)
 }
 
 /// Collect one lock-free, sleep-free state report. `now_epoch` pins the timestamp
@@ -177,6 +327,13 @@ pub fn collect_status(
                     .min(u64::MAX as u128) as u64;
             let budget_kib =
                 snap.mem_available as i128 + arc_credit_kib as i128 - reserved_kib as i128;
+            let (swapin_per_s, refault_anon_per_s, swap_active) = cached_swap_rates(
+                settings,
+                state_dir,
+                proc_root,
+                now_epoch,
+                Some(snap.psi_full_avg10),
+            );
             MemoryStatus {
                 mem_available_kib: Some(snap.mem_available),
                 arc_available: snap.arc_available(),
@@ -188,6 +345,13 @@ pub fn collect_status(
                 guard_floor_kib,
                 psi_some_avg10: Some(snap.psi_some_avg10),
                 psi_some_avg60: Some(snap.psi_some_avg60),
+                psi_full_avg10: Some(snap.psi_full_avg10),
+                psi_full_avg60: Some(snap.psi_full_avg60),
+                swapin_per_s,
+                refault_anon_per_s,
+                swapin_gate_per_s: settings.swapin_gate_per_s,
+                guard_swapin_gate_per_s: settings.guard_swapin_gate_per_s,
+                swap_active,
                 unreadable: None,
             }
         }
@@ -202,20 +366,41 @@ pub fn collect_status(
             guard_floor_kib,
             psi_some_avg10: None,
             psi_some_avg60: None,
+            psi_full_avg10: None,
+            psi_full_avg60: None,
+            swapin_per_s: None,
+            refault_anon_per_s: None,
+            swapin_gate_per_s: settings.swapin_gate_per_s,
+            guard_swapin_gate_per_s: settings.guard_swapin_gate_per_s,
+            swap_active: false,
             unreadable: Some(reason),
         },
     };
 
+    // Stop events are loaded once: today's stops for the report, and the
+    // paused map for the workers (file order; latest pause wins, a later
+    // resume clears it). An unreadable events file reads as empty.
+    let all_events = requeue::read_stop_events(&requeue::stops_events_path(settings, state_dir));
+    let paused = paused_by_id(&all_events);
     let workers: Vec<WorkerStatus> = res
         .items
         .iter()
-        .map(|r| worker_status(r, settings, now_epoch, cgroup_root))
+        .map(|r| {
+            // Only an armed worker can be shown paused; a pending reservation
+            // is never a paused worker (its pause event, if any, is for a
+            // previous life of that id).
+            let paused_at = if r.state == ResState::Armed {
+                paused.get(&r.id).map(String::as_str)
+            } else {
+                None
+            };
+            worker_status(r, settings, now_epoch, cgroup_root, paused_at)
+        })
         .collect();
-    let stops_today: Vec<StopEvent> =
-        requeue::read_stop_events(&requeue::stops_events_path(settings, state_dir))
-            .into_iter()
-            .filter(|ev| ev.ts.starts_with(&today_utc))
-            .collect();
+    let stops_today: Vec<StopEvent> = all_events
+        .into_iter()
+        .filter(|ev| ev.ts.starts_with(&today_utc))
+        .collect();
     let mut requeue_entries = requeue::peek_requeue(state_dir);
     requeue_entries.sort_by(|a, b| a.work_id.cmp(&b.work_id));
 
@@ -243,6 +428,13 @@ fn opt_f64(v: Option<f64>) -> serde_json::Value {
     }
 }
 
+/// A rate as the human line prints it, without the unit: whole rates without a
+/// decimal tail (`200`), fractional rates with one decimal (`50.5`).
+fn format_rate_value(rate: f64) -> String {
+    let text = format!("{rate:.1}");
+    text.strip_suffix(".0").unwrap_or(&text).to_string()
+}
+
 impl StatusReport {
     /// The JSON document for the desktop bar: `timestamp`, `memory`, `workers`,
     /// `stops_today` (a `count` plus the events) and `requeue`.
@@ -264,6 +456,13 @@ impl StatusReport {
                 "guard_floor_kib": m.guard_floor_kib,
                 "psi_some_avg10": opt_f64(m.psi_some_avg10),
                 "psi_some_avg60": opt_f64(m.psi_some_avg60),
+                "psi_full_avg10": opt_f64(m.psi_full_avg10),
+                "psi_full_avg60": opt_f64(m.psi_full_avg60),
+                "swapin_per_s": opt_f64(m.swapin_per_s),
+                "refault_anon_per_s": opt_f64(m.refault_anon_per_s),
+                "swapin_gate_per_s": m.swapin_gate_per_s,
+                "guard_swapin_gate_per_s": m.guard_swapin_gate_per_s,
+                "swap_active": m.swap_active,
                 "unreadable": match &m.unreadable {
                     Some(r) => serde_json::json!(r),
                     None => serde_json::Value::Null,
@@ -286,6 +485,11 @@ impl StatusReport {
                 "pids_max": opt_u64(w.pids_max),
                 "granted_at": w.granted_at,
                 "armed_at": w.armed_at,
+                "paused": w.paused,
+                "paused_at": match &w.paused_at {
+                    Some(ts) => serde_json::json!(ts),
+                    None => serde_json::Value::Null,
+                },
             })).collect::<Vec<_>>(),
             "stops_today": {
                 "count": self.stops_today.len(),
@@ -303,14 +507,24 @@ impl StatusReport {
         if let Some(reason) = &m.unreadable {
             out.push_str(&format!("memory: unreadable ({reason})\n"));
         } else {
+            // Rate segments: a number with "/s" when the cache holds a previous
+            // reading, otherwise "swapin: not available" (no "/s" tail). The
+            // guard-floor figure stays in the JSON `guard_floor_kib` echo for
+            // compatibility but is no longer printed on this line.
+            let swapin = match m.swapin_per_s {
+                Some(rate) => format!("swapin {}/s", format_rate_value(rate)),
+                None => "swapin: not available".to_string(),
+            };
+            let refaults_anon = match m.refault_anon_per_s {
+                Some(rate) => format!("refaults-anon {}/s", format_rate_value(rate)),
+                None => "refaults-anon: not available".to_string(),
+            };
             out.push_str(&format!(
-                "memory: free {}, reserved {}, budget {} (guard floor {}), pressure avg10 {:.2} % avg60 {:.2} %\n",
+                "memory: free {}, reserved {}, budget {}, {swapin}, {refaults_anon}, pressure-full avg10 {:.2} %\n",
                 format_gib(m.mem_available_kib.unwrap_or(0)),
                 format_gib(m.reserved_kib),
                 crate::admit::format_gib_signed(m.budget_kib.unwrap_or(0)),
-                format_gib(m.guard_floor_kib),
-                m.psi_some_avg10.unwrap_or(0.0),
-                m.psi_some_avg60.unwrap_or(0.0),
+                m.psi_full_avg10.unwrap_or(0.0),
             ));
         }
         out.push_str(&format!("workers: {}\n", self.workers.len()));
@@ -337,11 +551,20 @@ impl StatusReport {
                 (Some(cur), None) => format!("{cur}/-"),
                 _ => "-/-".to_string(),
             };
+            let paused_suffix = if w.paused {
+                match &w.paused_at {
+                    Some(ts) => format!(" paused since {ts}"),
+                    None => " paused".to_string(),
+                }
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {label} {}{} {} reserved {} current {} committed {} peak {} pids {}\n",
+                "  {label} {}{} {}{} reserved {} current {} committed {} peak {} pids {}\n",
                 w.class,
                 repo,
                 w.state,
+                paused_suffix,
                 format_gib(w.reserved_kib),
                 current,
                 committed,
@@ -672,5 +895,392 @@ mod tests {
             "collect_status took {elapsed:?} while the lock was held"
         );
         handle.join().expect("writer");
+    }
+
+    fn write_vmstat(proc: &Path, pswpin: u64, refault_anon: u64) {
+        std::fs::write(
+            proc.join("vmstat"),
+            format!("workingset_refault_anon {refault_anon}\npswpin {pswpin}\n"),
+        )
+        .expect("write vmstat");
+    }
+
+    fn write_swap_cache(state: &Path, recorded_at_epoch_s: i64, pswpin: u64, refault_anon: u64) {
+        std::fs::write(
+            state.join("status-swap-cache.json"),
+            serde_json::json!({
+                "recorded_at_epoch_s": recorded_at_epoch_s,
+                "pswpin": pswpin,
+                "workingset_refault_anon": refault_anon,
+            })
+            .to_string(),
+        )
+        .expect("write swap cache");
+    }
+
+    fn read_swap_cache_doc(state: &Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(state.join("status-swap-cache.json"))
+            .expect("swap cache file written");
+        serde_json::from_str(&text).expect("swap cache is valid JSON")
+    }
+
+    fn setup_armed(name: &str) -> (TempDir, TempDir, TempDir) {
+        let state = TempDir::new(name);
+        let proc = TempDir::new(&format!("{name}-proc"));
+        let cg = TempDir::new(&format!("{name}-cg"));
+        write_fake_proc(proc.path());
+        write_armed_cgroup(cg.path(), "w1");
+        reservations::save(
+            state.path(),
+            &reservations::Reservations {
+                boot_id: "b".to_string(),
+                last_admitted_at: None,
+                items: vec![armed_reservation("w1")],
+            },
+        )
+        .expect("save reservations");
+        (state, proc, cg)
+    }
+
+    fn pause_event(id: &str, why: requeue::StopReason, ts: &str) -> requeue::StopEvent {
+        requeue::StopEvent {
+            ts: ts.to_string(),
+            id: id.to_string(),
+            unit: reservations::unit_for(id),
+            class: "builder".to_string(),
+            repo: Some("example/repo".to_string()),
+            work_id: Some("step-1".to_string()),
+            why,
+            detail: "swap".to_string(),
+            memory_kib: 2097152,
+            memory_current_kib: None,
+            memory_peak_kib: None,
+            reserved_kib: 3145728,
+            pids_current: None,
+            pids_max: 0,
+            requeued: false,
+            restart_blocked: false,
+        }
+    }
+
+    #[test]
+    fn swap_cache_absent_rates_null_and_cache_written() {
+        let (state, proc, cg) = setup_armed("cache-absent");
+        write_vmstat(proc.path(), 1000, 200);
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert_eq!(report.memory.swapin_per_s, None);
+        assert_eq!(report.memory.refault_anon_per_s, None);
+        assert!(!report.memory.swap_active);
+        let cache = read_swap_cache_doc(state.path());
+        assert_eq!(cache["recorded_at_epoch_s"], serde_json::json!(NOW));
+        assert_eq!(cache["pswpin"], serde_json::json!(1000));
+        assert_eq!(cache["workingset_refault_anon"], serde_json::json!(200));
+        let doc = report.to_json();
+        assert_eq!(doc["memory"]["swapin_per_s"], serde_json::Value::Null);
+        assert_eq!(doc["memory"]["refault_anon_per_s"], serde_json::Value::Null);
+        assert_eq!(doc["memory"]["swap_active"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn swap_cache_seeded_gives_exact_rates_and_is_rewritten() {
+        let (state, proc, cg) = setup_armed("cache-seeded");
+        write_vmstat(proc.path(), 3000, 700);
+        write_swap_cache(state.path(), NOW - 10, 1000, 200);
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        // pswpin +2000 over 10 s = 200/s; anon +500 over 10 s = 50/s.
+        assert_eq!(report.memory.swapin_per_s, Some(200.0));
+        assert_eq!(report.memory.refault_anon_per_s, Some(50.0));
+        let cache = read_swap_cache_doc(state.path());
+        assert_eq!(cache["recorded_at_epoch_s"], serde_json::json!(NOW));
+        assert_eq!(cache["pswpin"], serde_json::json!(3000));
+        assert_eq!(cache["workingset_refault_anon"], serde_json::json!(700));
+        let text = report.format_text();
+        assert!(text.contains("swapin 200/s"), "{text}");
+        assert!(text.contains("refaults-anon 50/s"), "{text}");
+        assert!(text.contains("pressure-full avg10 0.00 %"), "{text}");
+        assert!(!text.contains("guard floor"), "{text}");
+    }
+
+    #[test]
+    fn swap_cache_stale_gives_null_rates() {
+        let (state, proc, cg) = setup_armed("cache-stale");
+        write_vmstat(proc.path(), 3000, 700);
+        write_swap_cache(state.path(), NOW - 301, 1000, 200);
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert_eq!(report.memory.swapin_per_s, None);
+        assert_eq!(report.memory.refault_anon_per_s, None);
+        assert!(!report.memory.swap_active);
+        // The stale cache is still replaced by the current reading.
+        let cache = read_swap_cache_doc(state.path());
+        assert_eq!(cache["recorded_at_epoch_s"], serde_json::json!(NOW));
+    }
+
+    #[test]
+    fn swap_cache_counter_reset_gives_null_rates() {
+        let (state, proc, cg) = setup_armed("cache-reset");
+        write_vmstat(proc.path(), 100, 20);
+        write_swap_cache(state.path(), NOW - 10, 5000, 900);
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert_eq!(report.memory.swapin_per_s, None);
+        assert_eq!(report.memory.refault_anon_per_s, None);
+        assert!(!report.memory.swap_active);
+    }
+
+    #[test]
+    fn swap_cache_corrupt_gives_null_rates_and_is_rewritten() {
+        let (state, proc, cg) = setup_armed("cache-corrupt");
+        write_vmstat(proc.path(), 3000, 700);
+        std::fs::write(state.path().join("status-swap-cache.json"), "not json")
+            .expect("write corrupt cache");
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert_eq!(report.memory.swapin_per_s, None);
+        assert_eq!(report.memory.refault_anon_per_s, None);
+        let cache = read_swap_cache_doc(state.path());
+        assert_eq!(cache["recorded_at_epoch_s"], serde_json::json!(NOW));
+        assert_eq!(cache["pswpin"], serde_json::json!(3000));
+    }
+
+    fn swap_active_case(name: &str, cur_pswpin: u64, cur_anon: u64, psi_full_avg10: f64) -> bool {
+        let (state, proc, cg) = setup_armed(name);
+        write_vmstat(proc.path(), cur_pswpin, cur_anon);
+        // Cache 10 s ago at pswpin 1000 / anon 200; gate is 100/s below.
+        write_swap_cache(state.path(), NOW - 10, 1000, 200);
+        std::fs::write(
+            proc.path().join("pressure/memory"),
+            format!(
+                "some avg10=1.00 avg60=2.00 total=9\nfull avg10={psi_full_avg10:.2} avg60=0.00 total=7\n"
+            ),
+        )
+        .expect("write pressure");
+        let settings = Settings {
+            swapin_gate_per_s: 100.0,
+            ..Settings::default()
+        };
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert_eq!(report.memory.swapin_gate_per_s, 100.0);
+        assert_eq!(
+            report.memory.guard_swapin_gate_per_s,
+            settings.guard_swapin_gate_per_s
+        );
+        report.memory.swap_active
+    }
+
+    #[test]
+    fn swap_active_predicate_follows_the_sensor_rule() {
+        // At gate (100/s) with anon refaults advancing: active.
+        assert!(swap_active_case("active-anon", 2000, 300, 0.0));
+        // At gate alone (no anon advance, no full pressure): not active.
+        assert!(!swap_active_case("active-alone", 2000, 200, 0.0));
+        // At gate with PSI full confirming (no anon advance): active.
+        assert!(swap_active_case("active-full", 2000, 200, 5.0));
+        // Below gate (50/s) even with full pressure and anon refaults: not active.
+        assert!(!swap_active_case("active-below", 1500, 300, 5.0));
+    }
+
+    #[test]
+    fn budget_subtracts_no_reserve_and_reports_zero() {
+        let (state, proc, cg) = setup_armed("budget");
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert_eq!(report.memory.reserve_kib, 0);
+        assert_eq!(report.memory.budget_kib, Some(56623104 + 1572864 - 1310720));
+        assert_eq!(report.memory.psi_full_avg10, Some(0.0));
+        assert_eq!(report.memory.psi_full_avg60, Some(0.0));
+        let doc = report.to_json();
+        assert_eq!(doc["memory"]["reserve_kib"], serde_json::json!(0));
+        assert_eq!(doc["memory"]["psi_full_avg10"], serde_json::json!(0.0));
+        assert_eq!(doc["memory"]["psi_full_avg60"], serde_json::json!(0.0));
+        assert_eq!(
+            doc["memory"]["swapin_gate_per_s"],
+            serde_json::json!(settings.swapin_gate_per_s)
+        );
+        assert_eq!(
+            doc["memory"]["guard_swapin_gate_per_s"],
+            serde_json::json!(settings.guard_swapin_gate_per_s)
+        );
+    }
+
+    #[test]
+    fn paused_worker_from_pause_event_without_resume() {
+        let (state, proc, cg) = setup_armed("paused");
+        let settings = Settings::default();
+        requeue::append_stop_event(
+            &requeue::stops_events_path(&settings, state.path()),
+            &pause_event(
+                "w1",
+                requeue::StopReason::PausedActiveSwap,
+                "2026-12-21T06:50:00Z",
+            ),
+        )
+        .expect("append pause");
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        let w = &report.workers[0];
+        assert_eq!(w.state, "armed");
+        assert!(w.paused);
+        assert_eq!(w.paused_at.as_deref(), Some("2026-12-21T06:50:00Z"));
+        let doc = report.to_json();
+        assert_eq!(doc["workers"][0]["paused"], serde_json::json!(true));
+        assert_eq!(
+            doc["workers"][0]["paused_at"],
+            serde_json::json!("2026-12-21T06:50:00Z")
+        );
+        let text = report.format_text();
+        assert!(text.contains("paused since 2026-12-21T06:50:00Z"), "{text}");
+    }
+
+    #[test]
+    fn paused_cleared_by_resume_and_set_by_later_pause() {
+        // Pause then resume: not paused.
+        let (state, proc, cg) = setup_armed("paused-resumed");
+        let settings = Settings::default();
+        let path = requeue::stops_events_path(&settings, state.path());
+        requeue::append_stop_event(
+            &path,
+            &pause_event(
+                "w1",
+                requeue::StopReason::PausedActiveSwap,
+                "2026-12-21T06:40:00Z",
+            ),
+        )
+        .expect("append pause");
+        requeue::append_stop_event(
+            &path,
+            &pause_event(
+                "w1",
+                requeue::StopReason::ResumedSwapQuiet,
+                "2026-12-21T06:45:00Z",
+            ),
+        )
+        .expect("append resume");
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert!(!report.workers[0].paused);
+        assert_eq!(report.workers[0].paused_at, None);
+
+        // Resume then pause: paused, with the later pause timestamp.
+        let (state, proc, cg) = setup_armed("paused-again");
+        let settings = Settings::default();
+        let path = requeue::stops_events_path(&settings, state.path());
+        requeue::append_stop_event(
+            &path,
+            &pause_event(
+                "w1",
+                requeue::StopReason::ResumedSwapQuiet,
+                "2026-12-21T06:40:00Z",
+            ),
+        )
+        .expect("append resume");
+        requeue::append_stop_event(
+            &path,
+            &pause_event(
+                "w1",
+                requeue::StopReason::PausedActiveSwap,
+                "2026-12-21T06:55:00Z",
+            ),
+        )
+        .expect("append pause");
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert!(report.workers[0].paused);
+        assert_eq!(
+            report.workers[0].paused_at.as_deref(),
+            Some("2026-12-21T06:55:00Z")
+        );
+    }
+
+    #[test]
+    fn paused_ignores_unknown_ids_and_unreadable_events() {
+        // A pause event for an unknown id does not pause the listed worker.
+        let (state, proc, cg) = setup_armed("paused-unknown");
+        let settings = Settings::default();
+        requeue::append_stop_event(
+            &requeue::stops_events_path(&settings, state.path()),
+            &pause_event(
+                "other",
+                requeue::StopReason::PausedActiveSwap,
+                "2026-12-21T06:50:00Z",
+            ),
+        )
+        .expect("append pause");
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert!(!report.workers[0].paused);
+        assert_eq!(report.workers[0].paused_at, None);
+
+        // An unreadable events file (a directory where the file belongs):
+        // every worker reads as not paused.
+        let (state, proc, cg) = setup_armed("paused-unreadable");
+        let events_dir = state.path().join("events-dir");
+        std::fs::create_dir_all(&events_dir).expect("mkdir events dir");
+        let settings = Settings {
+            stops_events_file: Some(events_dir.to_string_lossy().into_owned()),
+            ..Settings::default()
+        };
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        assert!(!report.workers[0].paused);
+        assert_eq!(report.workers[0].paused_at, None);
+        assert!(report.stops_today.is_empty());
+    }
+
+    #[test]
+    fn paused_pending_worker_is_not_shown_paused() {
+        let state = TempDir::new("paused-pending");
+        let proc = TempDir::new("paused-pending-proc");
+        let cg = TempDir::new("paused-pending-cg");
+        write_fake_proc(proc.path());
+        write_armed_cgroup(cg.path(), "w1");
+        let mut pending = armed_reservation("p1");
+        pending.state = ResState::Pending;
+        pending.cgroup = None;
+        pending.cgroup_inode = None;
+        pending.armed_at = None;
+        pending.invocation_id = None;
+        pending.work_id = None;
+        pending.repo = None;
+        pending.tasks_max = 0;
+        pending.granted_at = NOW - 10;
+        reservations::save(
+            state.path(),
+            &reservations::Reservations {
+                boot_id: "b".to_string(),
+                last_admitted_at: None,
+                items: vec![armed_reservation("w1"), pending],
+            },
+        )
+        .expect("save reservations");
+        let settings = Settings::default();
+        let path = requeue::stops_events_path(&settings, state.path());
+        requeue::append_stop_event(
+            &path,
+            &pause_event(
+                "p1",
+                requeue::StopReason::PausedActiveSwap,
+                "2026-12-21T06:50:00Z",
+            ),
+        )
+        .expect("append pause for pending");
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        let paused_pending = report
+            .workers
+            .iter()
+            .find(|w| w.id == "p1")
+            .expect("pending worker listed");
+        assert_eq!(paused_pending.state, "pending");
+        assert!(!paused_pending.paused);
+        assert_eq!(paused_pending.paused_at, None);
+    }
+
+    #[test]
+    fn human_line_without_cache_says_swapin_not_available() {
+        let (state, proc, cg) = setup_armed("human-nocache");
+        write_vmstat(proc.path(), 1000, 200);
+        let settings = Settings::default();
+        let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+        let text = report.format_text();
+        assert!(text.contains("swapin: not available"), "{text}");
+        assert!(text.contains("refaults-anon: not available"), "{text}");
+        assert!(text.contains("pressure-full avg10 0.00 %"), "{text}");
     }
 }

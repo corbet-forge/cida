@@ -476,19 +476,25 @@ command, built for a human and for the desktop bar (`cbar`): lock-free (it never
 reservation directly. It reports:
 
 - live admitted workers: id/work-id, class, repository, state (`pending`, `expired`, `armed`,
-  `armed-gone`), whether stoppable, the reservation and stop threshold, current / committed
+  `armed-gone`), whether the guard has paused the worker for sustained active swap
+  (`paused`, `paused_at`, derived lock-free from the stop events), whether stoppable, the reservation and stop threshold, current / committed
   (`anon + shmem + swap`) / peak memory, and pids current against its ceiling (`pids.max`,
   falling back to the reservation's `tasks_max`);
 - system memory: `MemAvailable`, ARC available/reclaimable/credit, total reserved
-  now, the budget (available + credited ARC − reserved, no reserve subtracted), the guard floor (deprecated, still reported), and PSI
-`some` avg10/avg60;
+  now, the budget (available + credited ARC − reserved, no reserve subtracted), the guard floor (deprecated, still reported as `guard_floor_kib` but no longer printed on the human line), PSI
+`some` and `full` avg10/avg60, and the active-swap activity: swap-ins per second and
+anonymous refaults per second (deltas against the previous reading kept in
+`status-swap-cache.json` in the state dir; `null` with no previous reading), the
+`swapin_gate_per_s`/`guard_swapin_gate_per_s` data gates, and `swap_active` (the
+Slice-02 predicate: swap-ins at the gate together with anonymous refaults or PSI
+`full`). Swap fullness is never reported;
 - stops today: the count and the structured events from `stops.jsonl` whose timestamp starts
   with today's UTC date;
 - the requeued/blocked work waiting in `requeue.json` (sorted by work-id).
 
 ```text
 $ cida status
-memory: free 54.0 GiB, reserved 3.2 GiB, budget 52.2 GiB (guard floor 10.0 GiB), pressure avg10 0.00 % avg60 0.08 %
+memory: free 54.0 GiB, reserved 3.2 GiB, budget 52.2 GiB, swapin 200/s, refaults-anon 50/s, pressure-full avg10 0.00 %
 workers: 1
   step-1 builder [example/repo] armed reserved 3.0 GiB current 2.0 GiB committed 2.2 GiB peak 2.5 GiB pids 42/2500
 stops today: 1
