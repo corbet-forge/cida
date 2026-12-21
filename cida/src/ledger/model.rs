@@ -342,6 +342,8 @@ pub enum HoldCause {
     Manual,
     /// Taken over from the held slice the item works for; lifted with it.
     Slice,
+    /// A prerequisite was abandoned; lifted only by superseding or abandoning the dependent.
+    AbandonedPrerequisite,
 }
 
 /// Details specific to an `Order` item.

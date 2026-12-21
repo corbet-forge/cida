@@ -6,6 +6,7 @@
 
 mod chain;
 pub mod cli;
+mod graph;
 pub mod model;
 pub mod rules;
 pub mod store;
@@ -405,8 +406,12 @@ impl Ledger {
                 updated_order = Some(ord_mut);
             }
 
+            let dedup_prereqs = graph::resolve(state, &dedup_prereqs);
+            let hold = graph::hold_for_abandoned(state, &dedup_prereqs, now);
             let all_met = dedup_prereqs.iter().all(|pid| item_is_landed(state, pid));
-            let initial_state = if all_met {
+            let initial_state = if hold.is_some() {
+                ItemState::Held
+            } else if all_met {
                 ItemState::Ready
             } else {
                 ItemState::Waiting
@@ -422,7 +427,7 @@ impl Ledger {
                 slice_id: Some(id),
                 prerequisites: dedup_prereqs,
                 lease: None,
-                hold: None,
+                hold,
                 outcome: None,
                 successor_ids: Vec::new(),
                 peak_kib: None,
@@ -849,6 +854,15 @@ impl Ledger {
                     )));
                 }
             }
+            if item
+                .hold
+                .as_ref()
+                .is_some_and(|h| h.cause == HoldCause::AbandonedPrerequisite)
+            {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} waits on an abandoned prerequisite: supersede or abandon it"
+                )));
+            }
             item.hold = None;
             if !pending {
                 item.state = restored_non_held_state(state, &item);
@@ -1033,6 +1047,8 @@ impl Ledger {
             }
             chain::store(&mut simulated, &mut upserts, slice.clone());
             chain::drop_chain(&mut simulated, &mut upserts, slice_id, now);
+            graph::settle_dependents(&mut simulated, &mut upserts, now);
+            graph::no_cycle(&simulated)?;
 
             state.next_id = simulated.next_id;
             Ok((
@@ -1264,7 +1280,10 @@ impl Ledger {
             chain::drop_chain(&mut state, &mut upserts, &sid, now);
         }
 
-        // 4b: A slice must not wait on work that ended without a successor.
+        // 4b: Nothing waits for what was abandoned or replaced.
+        graph::settle_dependents(&mut state, &mut upserts, now);
+
+        // 4c: A slice must not wait on work that ended without a successor.
         let slice_ids: Vec<String> = state
             .items
             .values()
@@ -1629,6 +1648,11 @@ fn apply_outcome_atomic(
     if item.kind == ItemKind::Slice {
         simulated.items.insert(item.id.clone(), item.clone());
         chain::drop_chain(&mut simulated, &mut upserts, &item.id, now);
+    }
+    if item.kind == ItemKind::Slice || landed_slice.is_some() {
+        simulated.items.insert(item.id.clone(), item.clone());
+        graph::settle_dependents(&mut simulated, &mut upserts, now);
+        graph::no_cycle(&simulated)?;
     }
     if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {
         if let Some(sid) = &item.slice_id {

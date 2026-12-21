@@ -387,3 +387,80 @@ fn hold_on_a_running_item_survives_a_lost_run() {
     let after = l.get(&attempt.id).unwrap().unwrap();
     assert_eq!(after.state, ItemState::Held, "{after:?}");
 }
+
+#[test]
+fn dependents_of_an_abandoned_slice_are_held() {
+    let l = Ledger::open(dir("abandoned-prerequisite"));
+    let first = slice(&l, "o/lib", &[], None);
+    let dependent = slice(&l, "o/app", std::slice::from_ref(&first.id), None);
+    l.record_outcome(&first.id, abandoned(), 3).unwrap();
+    l.reconcile(4).unwrap();
+    let why = l.why(&dependent.id, 5).unwrap();
+    assert_eq!(why.state, ItemState::Held, "{}", why.summary);
+    assert!(why.summary.contains(&first.id), "{}", why.summary);
+    assert!(
+        l.unhold(&dependent.id, 6).is_err(),
+        "it would only wait for ever"
+    );
+
+    let later = slice(&l, "o/app", std::slice::from_ref(&first.id), None);
+    assert_eq!(later.state, ItemState::Held, "added after the fact");
+}
+
+fn replacement(id: &str, after: Vec<String>) -> NewSliceSpec {
+    NewSliceSpec {
+        id: Some(id.into()),
+        title: "part".into(),
+        brief: None,
+        prerequisites: after,
+    }
+}
+
+#[test]
+fn supersede_refuses_a_prerequisite_cycle() {
+    let l = Ledger::open(dir("supersede-cycle"));
+    let big = slice(&l, "o/lib", &[], None);
+    let dependent = slice(&l, "o/app", std::slice::from_ref(&big.id), None);
+    let superseded =
+        l.supersede_slice(&big.id, &[replacement("n1", vec![dependent.id.clone()])], 3);
+    assert!(superseded.is_err(), "cycle accepted: {superseded:?}");
+    assert!(l.get("n1").unwrap().is_none());
+}
+
+#[test]
+fn slice_added_after_a_superseded_one_waits_on_its_replacements() {
+    let l = Ledger::open(dir("after-superseded"));
+    let big = slice(&l, "o/lib", &[], None);
+    l.supersede_slice(&big.id, &[replacement("n1", vec![])], 3)
+        .unwrap();
+    l.record_outcome(
+        "n1",
+        Outcome::Landed {
+            commit_id: "x".into(),
+        },
+        4,
+    )
+    .unwrap();
+    let dependent = slice(&l, "o/app", std::slice::from_ref(&big.id), None);
+    l.reconcile(5).unwrap();
+    let why = l.why(&dependent.id, 6).unwrap();
+    assert_eq!(why.state, ItemState::Ready, "{}", why.summary);
+}
+
+#[test]
+fn replacing_a_slice_by_name_moves_its_dependents() {
+    let l = Ledger::open(dir("supersede-named"));
+    let big = slice(&l, "o/lib", &[], None);
+    let dependent = slice(&l, "o/app", std::slice::from_ref(&big.id), None);
+    let small = slice(&l, "o/lib", &[], None);
+    l.record_outcome(
+        &big.id,
+        Outcome::Superseded {
+            by: vec![small.id.clone()],
+        },
+        3,
+    )
+    .unwrap();
+    let after = l.get(&dependent.id).unwrap().unwrap();
+    assert_eq!(after.prerequisites, vec![small.id.clone()]);
+}
