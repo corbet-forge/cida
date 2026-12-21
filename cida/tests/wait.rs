@@ -1,6 +1,9 @@
 //! The cases of the old `fleet-wait.test.sh`, against the new program: the facts that need no network (landed, rejected, lock-free, the
 //! refusals), against a throwaway origin.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -302,13 +305,7 @@ esac
 "#,
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script, perms).unwrap();
-        }
+        test_exe::make_executable(&script);
         Self {
             tmp: root.to_path_buf(),
             bin,

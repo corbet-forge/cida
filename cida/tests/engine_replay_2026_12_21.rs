@@ -4,6 +4,9 @@
 //! using stand-in executors and synthetic `/proc` + cgroup sensors, and asserts that `cida`
 //! either makes full progress or raises the fault within seconds.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use cida::admit::probe::{SensorSampler, SensorSamplerConfig};
 use cida::admit::reservations::{
     now_epoch, peek_reservations, save, ResState, Reservation, Reservations,
@@ -16,7 +19,6 @@ use cida::dispatch::{DispatchOptions, Dispatcher};
 use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, SourceTier};
 use cida::ledger::Ledger;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -150,9 +152,7 @@ impl ReplayHarness {
     fn write_script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.bin_dir.join(name);
         fs::write(&path, body).expect("write script");
-        let mut perms = fs::metadata(&path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod");
+        test_exe::make_executable(&path);
         path
     }
 

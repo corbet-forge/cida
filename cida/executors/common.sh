@@ -31,6 +31,15 @@ result() {
   exit 0
 }
 
+# Which work may go to a Claude session: the slice's zone, asked before anything starts. Anything
+# else holds the item for a person; it is not a failed attempt.
+zone_gate() {
+  case ${CIDA_ITEM_ZONE:-} in
+    public | private) ;;
+    *) result outcome held reason "zone '${CIDA_ITEM_ZONE:-unset}': only public and private work may go to a Claude session" ;;
+  esac
+}
+
 # claude_session <dir> <prompt-file> <out.json> <err> <args...>: one new headless session in <dir>.
 # A session started from inside another Claude Code session must not inherit its identity.
 claude_session() {

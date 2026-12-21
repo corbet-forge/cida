@@ -232,6 +232,38 @@ impl Default for Settings {
     }
 }
 
+/// One `CIDA_ADMIT_*` setting. Tests give their values with `test_env`, per thread: setting the
+/// process's environment would change what tests running beside them read.
+fn env_var(name: &str) -> Result<String, std::env::VarError> {
+    #[cfg(test)]
+    if let Some(value) = test_env::given(name) {
+        return value.ok_or(std::env::VarError::NotPresent);
+    }
+    std::env::var(name)
+}
+
+#[cfg(test)]
+mod test_env {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static GIVEN: RefCell<HashMap<String, Option<String>>> = RefCell::default();
+    }
+
+    pub fn given(name: &str) -> Option<Option<String>> {
+        GIVEN.with(|g| g.borrow().get(name).cloned())
+    }
+
+    pub fn set_var(name: &str, value: impl Into<String>) {
+        GIVEN.with(|g| g.borrow_mut().insert(name.to_string(), Some(value.into())));
+    }
+
+    pub fn remove_var(name: &str) {
+        GIVEN.with(|g| g.borrow_mut().insert(name.to_string(), None));
+    }
+}
+
 impl Settings {
     fn validate(&self) -> Result<(), String> {
         let bad = |what: &str| Err(format!("{what} is out of range"));
@@ -303,7 +335,7 @@ impl Settings {
     pub fn from_env() -> Result<Settings, String> {
         let mut s = Settings::default();
         let take_u64 = |env: &str, slot: &mut u64| -> Result<(), String> {
-            match std::env::var(env) {
+            match env_var(env) {
                 Ok(v) if !v.trim().is_empty() => {
                     *slot = v
                         .trim()
@@ -315,7 +347,7 @@ impl Settings {
             }
         };
         let take_f64 = |env: &str, slot: &mut f64| -> Result<(), String> {
-            match std::env::var(env) {
+            match env_var(env) {
                 Ok(v) if !v.trim().is_empty() => {
                     *slot = v
                         .trim()
@@ -338,7 +370,7 @@ impl Settings {
         take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
         take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
         take_u64("CIDA_ADMIT_PEAK_MARGIN_PERCENT", &mut s.peak_margin_percent)?;
-        match std::env::var("CIDA_ADMIT_PEAK_WINDOW") {
+        match env_var("CIDA_ADMIT_PEAK_WINDOW") {
             Ok(v) if !v.trim().is_empty() => {
                 s.peak_window = v
                     .trim()
@@ -349,7 +381,7 @@ impl Settings {
         }
         take_u64("CIDA_ADMIT_RESERVATION_TTL_S", &mut s.reservation_ttl_s)?;
         take_u64("CIDA_ADMIT_STOP_FACTOR_PERCENT", &mut s.stop_factor_percent)?;
-        match std::env::var("CIDA_ADMIT_STOP_SAMPLES") {
+        match env_var("CIDA_ADMIT_STOP_SAMPLES") {
             Ok(v) if !v.trim().is_empty() => {
                 s.stop_samples = v
                     .trim()
@@ -360,19 +392,19 @@ impl Settings {
         }
         take_u64("CIDA_ADMIT_GROWTH_WINDOW_S", &mut s.growth_window_s)?;
         take_u64("CIDA_ADMIT_CONFIRM_INTERVAL_MS", &mut s.confirm_interval_ms)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_FILE") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOPS_FILE") {
             if !v.trim().is_empty() {
                 s.stops_file = Some(v);
             }
         }
         take_u64("CIDA_ADMIT_GRACE_S", &mut s.grace_s)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOP_OVER_RESERVATION") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOP_OVER_RESERVATION") {
             if !v.trim().is_empty() {
                 s.stop_over_reservation =
                     Self::parse_bool_env("CIDA_ADMIT_STOP_OVER_RESERVATION", &v)?;
             }
         }
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPPABLE_CLASSES") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOPPABLE_CLASSES") {
             if !v.trim().is_empty() {
                 s.stoppable_classes = v
                     .split(',')
@@ -381,7 +413,7 @@ impl Settings {
                     .collect();
             }
         }
-        if let Ok(v) = std::env::var("CIDA_ADMIT_NOTIFY_CMD") {
+        if let Ok(v) = env_var("CIDA_ADMIT_NOTIFY_CMD") {
             if !v.trim().is_empty() {
                 s.notify_cmd = Some(v);
             }
@@ -414,14 +446,14 @@ impl Settings {
         )?;
         take_u64("CIDA_ADMIT_WAIT_RETRY_MS", &mut s.wait_retry_ms)?;
         take_u64("CIDA_ADMIT_COOLDOWN_S", &mut s.admit_cooldown_s)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
             if !v.trim().is_empty() {
                 s.stops_events_file = Some(v);
             }
         }
         take_u64("CIDA_NIX_CHECK_MIB", &mut s.nix_check_mib)?;
         take_u64("CIDA_NIX_BUILD_MIB", &mut s.nix_build_mib)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_CLASS_DEFAULTS") {
+        if let Ok(v) = env_var("CIDA_ADMIT_CLASS_DEFAULTS") {
             if !v.trim().is_empty() {
                 s.class_defaults_mib = Self::parse_class_defaults(&v)?;
             }
@@ -708,7 +740,7 @@ impl Settings {
     pub fn load_with_env(config_path: Option<&std::path::Path>) -> Result<Settings, String> {
         let path = match config_path {
             Some(p) => Some(p.to_path_buf()),
-            None => std::env::var("CIDA_ADMIT_CONFIG")
+            None => env_var("CIDA_ADMIT_CONFIG")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(std::path::PathBuf::from),
@@ -727,7 +759,7 @@ impl Settings {
         };
         // Env overlay (the same variables `from_env` reads, plus the new ones).
         let take_u64 = |env: &str, slot: &mut u64| -> Result<(), String> {
-            match std::env::var(env) {
+            match env_var(env) {
                 Ok(v) if !v.trim().is_empty() => {
                     *slot = v
                         .trim()
@@ -739,7 +771,7 @@ impl Settings {
             }
         };
         let take_f64 = |env: &str, slot: &mut f64| -> Result<(), String> {
-            match std::env::var(env) {
+            match env_var(env) {
                 Ok(v) if !v.trim().is_empty() => {
                     *slot = v
                         .trim()
@@ -762,7 +794,7 @@ impl Settings {
         take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
         take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
         take_u64("CIDA_ADMIT_PEAK_MARGIN_PERCENT", &mut s.peak_margin_percent)?;
-        match std::env::var("CIDA_ADMIT_PEAK_WINDOW") {
+        match env_var("CIDA_ADMIT_PEAK_WINDOW") {
             Ok(v) if !v.trim().is_empty() => {
                 s.peak_window = v
                     .trim()
@@ -773,7 +805,7 @@ impl Settings {
         }
         take_u64("CIDA_ADMIT_RESERVATION_TTL_S", &mut s.reservation_ttl_s)?;
         take_u64("CIDA_ADMIT_STOP_FACTOR_PERCENT", &mut s.stop_factor_percent)?;
-        match std::env::var("CIDA_ADMIT_STOP_SAMPLES") {
+        match env_var("CIDA_ADMIT_STOP_SAMPLES") {
             Ok(v) if !v.trim().is_empty() => {
                 s.stop_samples = v
                     .trim()
@@ -784,19 +816,19 @@ impl Settings {
         }
         take_u64("CIDA_ADMIT_GROWTH_WINDOW_S", &mut s.growth_window_s)?;
         take_u64("CIDA_ADMIT_CONFIRM_INTERVAL_MS", &mut s.confirm_interval_ms)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_FILE") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOPS_FILE") {
             if !v.trim().is_empty() {
                 s.stops_file = Some(v);
             }
         }
         take_u64("CIDA_ADMIT_GRACE_S", &mut s.grace_s)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOP_OVER_RESERVATION") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOP_OVER_RESERVATION") {
             if !v.trim().is_empty() {
                 s.stop_over_reservation =
                     Self::parse_bool_env("CIDA_ADMIT_STOP_OVER_RESERVATION", &v)?;
             }
         }
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPPABLE_CLASSES") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOPPABLE_CLASSES") {
             if !v.trim().is_empty() {
                 s.stoppable_classes = v
                     .split(',')
@@ -805,7 +837,7 @@ impl Settings {
                     .collect();
             }
         }
-        if let Ok(v) = std::env::var("CIDA_ADMIT_NOTIFY_CMD") {
+        if let Ok(v) = env_var("CIDA_ADMIT_NOTIFY_CMD") {
             if !v.trim().is_empty() {
                 s.notify_cmd = Some(v);
             }
@@ -838,14 +870,14 @@ impl Settings {
         )?;
         take_u64("CIDA_ADMIT_WAIT_RETRY_MS", &mut s.wait_retry_ms)?;
         take_u64("CIDA_ADMIT_COOLDOWN_S", &mut s.admit_cooldown_s)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
+        if let Ok(v) = env_var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
             if !v.trim().is_empty() {
                 s.stops_events_file = Some(v);
             }
         }
         take_u64("CIDA_NIX_CHECK_MIB", &mut s.nix_check_mib)?;
         take_u64("CIDA_NIX_BUILD_MIB", &mut s.nix_build_mib)?;
-        if let Ok(v) = std::env::var("CIDA_ADMIT_CLASS_DEFAULTS") {
+        if let Ok(v) = env_var("CIDA_ADMIT_CLASS_DEFAULTS") {
             if !v.trim().is_empty() {
                 s.class_defaults_mib = Self::parse_class_defaults(&v)?;
             }
@@ -1292,7 +1324,7 @@ pub fn default_state_dir(
 pub(crate) fn state_dir_from(flag: Option<&PathBuf>) -> PathBuf {
     default_state_dir(
         flag,
-        std::env::var("CIDA_ADMIT_STATE").ok(),
+        env_var("CIDA_ADMIT_STATE").ok(),
         std::env::var("XDG_STATE_HOME").ok(),
         std::env::var("HOME").ok(),
     )
@@ -3399,13 +3431,12 @@ pub fn main_entry(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::test_env;
     use super::*;
-    use std::sync::Mutex;
 
     // The env-mutating precedence tests below share `CIDA_ADMIT_*` variables
     // and run in parallel by default; this lock serializes them (assertions
     // unchanged) so one test's env cannot leak into another's load.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn settings() -> Settings {
         Settings::default()
@@ -4815,14 +4846,13 @@ mod tests {
             .collect();
         let p = parse_args(&args, "admit").expect("flag");
         assert_eq!(p.settings.pressure_full_gate, 3.5);
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let saved = std::env::var("CIDA_ADMIT_PRESSURE_FULL_GATE").ok();
-        std::env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", "4.25");
+        test_env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", "4.25");
         let s = Settings::from_env().expect("env");
         assert_eq!(s.pressure_full_gate, 4.25);
         match saved {
-            Some(v) => std::env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", v),
-            None => std::env::remove_var("CIDA_ADMIT_PRESSURE_FULL_GATE"),
+            Some(v) => test_env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", v),
+            None => test_env::remove_var("CIDA_ADMIT_PRESSURE_FULL_GATE"),
         }
     }
 
@@ -4875,11 +4905,10 @@ mod tests {
         assert_eq!(p.settings.guard_resume_swapin_per_s, 99.5);
         assert_eq!(p.settings.guard_pause_cooldown_s, 7);
         // Env overlay (serialized with the other env tests).
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let saved_gate = std::env::var("CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S").ok();
         let saved_window = std::env::var("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S").ok();
-        std::env::set_var("CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S", "4321.25");
-        std::env::set_var("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S", "33");
+        test_env::set_var("CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S", "4321.25");
+        test_env::set_var("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S", "33");
         let s = Settings::from_env().expect("env");
         assert_eq!(s.guard_swapin_gate_per_s, 4321.25);
         assert_eq!(s.guard_swapin_window_s, 33);
@@ -4888,8 +4917,8 @@ mod tests {
             ("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S", saved_window),
         ] {
             match saved {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
+                Some(v) => test_env::set_var(key, v),
+                None => test_env::remove_var(key),
             }
         }
     }
@@ -4984,14 +5013,13 @@ mod tests {
         let p = parse_args(&args, "admit").expect("flag");
         assert_eq!(p.settings.swapin_gate_per_s, 999.5);
         // Env overlay (serialized with the other env tests).
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let saved = std::env::var("CIDA_ADMIT_SWAPIN_GATE_PER_S").ok();
-        std::env::set_var("CIDA_ADMIT_SWAPIN_GATE_PER_S", "4321.25");
+        test_env::set_var("CIDA_ADMIT_SWAPIN_GATE_PER_S", "4321.25");
         let s = Settings::from_env().expect("env");
         assert_eq!(s.swapin_gate_per_s, 4321.25);
         match saved {
-            Some(v) => std::env::set_var("CIDA_ADMIT_SWAPIN_GATE_PER_S", v),
-            None => std::env::remove_var("CIDA_ADMIT_SWAPIN_GATE_PER_S"),
+            Some(v) => test_env::set_var("CIDA_ADMIT_SWAPIN_GATE_PER_S", v),
+            None => test_env::remove_var("CIDA_ADMIT_SWAPIN_GATE_PER_S"),
         }
     }
 
@@ -5079,7 +5107,6 @@ mod tests {
 
     #[test]
     fn load_with_env_precedence_env_over_config() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         // Guard against an ambient CIDA_ADMIT_* leaking in from the test runner.
         let keys = [
             "CIDA_ADMIT_CONFIG",
@@ -5092,25 +5119,25 @@ mod tests {
             .map(|k| (k.to_string(), std::env::var(k).ok()))
             .collect();
         for k in keys {
-            std::env::remove_var(k);
+            test_env::remove_var(k);
         }
         let dir = std::env::temp_dir().join(format!("cida-admit-cfgprec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let cfg = dir.join("cfg.json");
         std::fs::write(&cfg, r#"{"reserve_mib": 8192, "tasks_max": 111}"#).expect("w");
-        std::env::set_var("CIDA_ADMIT_RESERVE_MIB", "4096");
-        std::env::set_var("CIDA_ADMIT_CLASS_DEFAULTS", "agent=1111");
+        test_env::set_var("CIDA_ADMIT_RESERVE_MIB", "4096");
+        test_env::set_var("CIDA_ADMIT_CLASS_DEFAULTS", "agent=1111");
         let s = Settings::load_with_env(Some(&cfg)).expect("load");
         assert_eq!(s.reserve_mib, 4096, "env beats config");
         assert_eq!(s.tasks_max, 111, "config beats default");
         assert_eq!(s.class_defaults_mib["agent"], 1111);
-        std::env::remove_var("CIDA_ADMIT_RESERVE_MIB");
-        std::env::remove_var("CIDA_ADMIT_CLASS_DEFAULTS");
+        test_env::remove_var("CIDA_ADMIT_RESERVE_MIB");
+        test_env::remove_var("CIDA_ADMIT_CLASS_DEFAULTS");
         for (k, v) in saved {
             match v {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
+                Some(v) => test_env::set_var(&k, v),
+                None => test_env::remove_var(&k),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -5121,7 +5148,6 @@ mod tests {
 
     #[test]
     fn cli_flags_beat_env_and_config() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let keys = [
             "CIDA_ADMIT_CONFIG",
             "CIDA_ADMIT_RESERVE_MIB",
@@ -5132,7 +5158,7 @@ mod tests {
             .map(|k| (k.to_string(), std::env::var(k).ok()))
             .collect();
         for k in keys {
-            std::env::remove_var(k);
+            test_env::remove_var(k);
         }
         let dir = std::env::temp_dir().join(format!("cida-admit-cliprec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5143,8 +5169,8 @@ mod tests {
             r#"{"reserve_mib": 8192, "class_defaults_mib": {"agent": 1}}"#,
         )
         .expect("w");
-        std::env::set_var("CIDA_ADMIT_RESERVE_MIB", "4096");
-        std::env::set_var("CIDA_ADMIT_CLASS_DEFAULTS", "agent=2222");
+        test_env::set_var("CIDA_ADMIT_RESERVE_MIB", "4096");
+        test_env::set_var("CIDA_ADMIT_CLASS_DEFAULTS", "agent=2222");
         let args: Vec<String> = [
             "--class",
             "agent",
@@ -5167,8 +5193,8 @@ mod tests {
         assert_eq!(p.settings.class_defaults_mib["check"], 4444);
         for (k, v) in saved {
             match v {
-                Some(v) => std::env::set_var(&k, v),
-                None => std::env::remove_var(&k),
+                Some(v) => test_env::set_var(&k, v),
+                None => test_env::remove_var(&k),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -5806,13 +5832,12 @@ mod tests {
                 .stop_over_reservation
         );
 
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let saved = std::env::var("CIDA_ADMIT_STOP_OVER_RESERVATION").ok();
         let saved_cfg = std::env::var("CIDA_ADMIT_CONFIG").ok();
-        std::env::remove_var("CIDA_ADMIT_CONFIG");
+        test_env::remove_var("CIDA_ADMIT_CONFIG");
 
         for val in ["true", "1", "yes", "on", "TRUE"] {
-            std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", val);
+            test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", val);
             assert!(
                 Settings::from_env()
                     .expect("env true")
@@ -5821,7 +5846,7 @@ mod tests {
             );
         }
         for val in ["false", "0", "no", "off"] {
-            std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", val);
+            test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", val);
             assert!(
                 !Settings::from_env()
                     .expect("env false")
@@ -5829,7 +5854,7 @@ mod tests {
                 "expected false for {val}"
             );
         }
-        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "maybe");
+        test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "maybe");
         assert!(Settings::from_env().is_err());
 
         // Precedence: flag > env > config > default.
@@ -5844,7 +5869,7 @@ mod tests {
         std::fs::write(&cfg_true, r#"{"stop_over_reservation": true}"#).expect("w");
         std::fs::write(&cfg_false, r#"{"stop_over_reservation": false}"#).expect("w");
 
-        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "false");
+        test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "false");
         let p = parse_args(
             &[
                 "--class".into(),
@@ -5857,7 +5882,7 @@ mod tests {
         .expect("env beats config true");
         assert!(!p.settings.stop_over_reservation);
 
-        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "true");
+        test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "true");
         let p = parse_args(
             &[
                 "--class".into(),
@@ -5881,7 +5906,7 @@ mod tests {
         .expect("flag off beats env true");
         assert!(!p.settings.stop_over_reservation);
 
-        std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "false");
+        test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", "false");
         let p = parse_args(
             &[
                 "--class".into(),
@@ -5895,12 +5920,12 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&cfg_dir);
         match saved {
-            Some(v) => std::env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", v),
-            None => std::env::remove_var("CIDA_ADMIT_STOP_OVER_RESERVATION"),
+            Some(v) => test_env::set_var("CIDA_ADMIT_STOP_OVER_RESERVATION", v),
+            None => test_env::remove_var("CIDA_ADMIT_STOP_OVER_RESERVATION"),
         }
         match saved_cfg {
-            Some(v) => std::env::set_var("CIDA_ADMIT_CONFIG", v),
-            None => std::env::remove_var("CIDA_ADMIT_CONFIG"),
+            Some(v) => test_env::set_var("CIDA_ADMIT_CONFIG", v),
+            None => test_env::remove_var("CIDA_ADMIT_CONFIG"),
         }
     }
 
@@ -6005,7 +6030,6 @@ mod tests {
 
     #[test]
     fn psi_flag_parity_in_watch_and_guard_last_wins_and_gate_rejects() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         for mode in ["watch", "guard"] {
             let empty = parse_args(&[], mode).expect("empty");
             assert!(!empty.no_psi, "{mode}: default no_psi is false");
@@ -6049,7 +6073,6 @@ mod tests {
 
     #[test]
     fn admit_watch_arms_psi_trigger_by_default_and_after_no_psi_psi() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let (root, state, proc, cgroup) = watch_test_world("arms");
         let units = units::FakeUnits::new();
 
@@ -6093,7 +6116,6 @@ mod tests {
     #[test]
     fn admit_watch_no_psi_arms_no_trigger_but_evaluates_ceilings_and_over_reservation() {
         use std::os::unix::fs::MetadataExt as _;
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let (root, state, proc, cgroup) = watch_test_world("no-psi");
         let uid = reservations::self_uid(&proc);
 
@@ -6242,7 +6264,6 @@ mod tests {
 
     #[test]
     fn admit_watch_once_never_arms_psi_trigger_and_exits_0() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let (root, state, proc, cgroup) = watch_test_world("once");
         // Remove pressure/memory completely to verify `--once` never opens it
         // for PSI trigger registration.
@@ -6272,7 +6293,6 @@ mod tests {
     fn guard_once_with_a_missing_pressure_file_is_one_clean_pass() {
         // `--once` never opens the pressure file (enable_psi is off for once),
         // so an absent/broken PSI file cannot make it fail: one pass, exit 0.
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let (root, state, proc, cgroup) = watch_test_world("guard-once-nopsi");
         let _ = std::fs::remove_file(proc.join("pressure/memory"));
         let units = units::FakeUnits::new();
@@ -6302,7 +6322,6 @@ mod tests {
     fn lost_pressure_trigger_makes_the_entry_exit_1() {
         // The daemon entry maps the loop's lost-trigger error to exit 1 (the
         // unit restarts it); it is never a silent 0.
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let (root, state, proc, cgroup) = watch_test_world("entry-lost-trigger");
         let units = units::FakeUnits::new();
         let mut waiter = events::FakeWaiter::new();

@@ -614,13 +614,7 @@ mod tests {
         for d in [&shim, &real] {
             let p = d.join("nix");
             std::fs::write(&p, "x").expect("w");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mut perms = std::fs::metadata(&p).expect("stat").permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&p, perms).expect("chmod");
-            }
+            crate::test_exe::make_executable(&p);
         }
         let path_env = format!("{}:{}", shim.display(), real.display());
         let found = find_real_nix(&path_env, Some(&shim), None).expect("found");

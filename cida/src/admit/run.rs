@@ -962,11 +962,7 @@ mod tests {
         // A fake systemd-run that exits 1 without running its arguments.
         let fake = w.root.join("systemd-run-fail.sh");
         std::fs::write(&fake, "#!/bin/sh\nexit 1\n").expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+        crate::test_exe::make_executable(&fake);
         let probe = crate::admit::probe::FixedProbe { snapshot: snap() };
         let settings = Settings::default();
         let req = w.request();
@@ -1032,12 +1028,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&systemctl);
         // fake cgroup files, read by enter after the command ends: a small RAM peak
         // and a large committed size (anon + swap), memory.high correctly applied.
         // Like a real scope after its command has ended: nothing is resident or swapped any
@@ -1049,12 +1040,7 @@ mod tests {
         std::fs::write(dir.join("memory.high"), format!("{}\n", stop_kib * 1024)).expect("w");
         let cmd_script = w.root.join("cmd.sh");
         std::fs::write(&cmd_script, script_body).expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cmd_script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&cmd_script);
         let _ = command;
         let settings = Settings::default();
         let code = enter_scope(
@@ -1144,12 +1130,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&systemctl);
         std::fs::write(dir.join("memory.stat"), "anon 1048576\nshmem 0\n").expect("w");
         std::fs::write(dir.join("memory.peak"), "1048576\n").expect("w");
         // no memory.high file at all
@@ -1164,12 +1145,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cmd_script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&cmd_script);
         let settings = Settings::default();
         let code = enter_scope(
             &id,
@@ -1235,12 +1211,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&systemctl);
         std::fs::write(dir.join("memory.stat"), "anon 1048576\nshmem 0\n").expect("w");
         std::fs::write(dir.join("memory.peak"), "1048576\n").expect("w");
         std::fs::write(dir.join("memory.high"), format!("{}\n", stop_kib * 1024)).expect("w");
@@ -1255,12 +1226,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cmd_script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&cmd_script);
         let settings = Settings::default();
         let code = enter_scope(
             &id,
@@ -1366,12 +1332,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&systemctl);
         std::fs::write(dir.join("memory.stat"), "anon 1048576\nshmem 0\n").expect("w");
         std::fs::write(dir.join("memory.peak"), "2097152\n").expect("w");
         std::fs::write(dir.join("pids.max"), "max\n").expect("w");
@@ -1387,12 +1348,7 @@ mod tests {
             ),
         )
         .expect("w");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cmd_script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        crate::test_exe::make_executable(&cmd_script);
         let settings = Settings::default();
         let code = enter_scope(
             &id,

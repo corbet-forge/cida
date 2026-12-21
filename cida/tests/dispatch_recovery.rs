@@ -1,5 +1,8 @@
 //! What `cida run` must survive: restarts, kills, broken result files, an unreachable or damaged
 //! ledger and jobs that report nonsense. Executors are small shell scripts in a temporary root.
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use cida::admit::Settings;
 use cida::dispatch::config::ExecutorConfig;
 use cida::dispatch::{DispatchOptions, DispatchStats, Dispatcher};
@@ -7,7 +10,6 @@ use cida::ledger::model::*;
 use cida::ledger::store::log_path;
 use cida::ledger::Ledger;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,7 +79,7 @@ impl H {
         for (k, body, timeout) in ex {
             let f = self.p(&format!("bin/{k}.sh"));
             fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
-            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            test_exe::make_executable(&f);
             t += &format!("[executors.{k}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
         }
         let c = self.p("ex.toml");
@@ -92,7 +94,7 @@ impl H {
             format!("#!/usr/bin/env bash\nR={}\n{test}\n", self.root.display()),
         )
         .unwrap();
-        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        test_exe::make_executable(&f);
         let mut t = fs::read_to_string(cfg).unwrap();
         t += &format!("landed = [\"{}\"]\n", f.display());
         fs::write(cfg, t).unwrap();

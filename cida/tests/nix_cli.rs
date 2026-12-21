@@ -5,7 +5,10 @@
 //! cgroup roots via the hidden --proc-root/--cgroup-root flags, with a fixture `nix` script
 //! standing in for the real binary at the end of PATH.
 
-use std::path::{Path, PathBuf};
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 static NIX_NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -68,7 +71,7 @@ impl World {
              exit \"${FIXTURE_EXIT:-0}\"\n",
         )
         .expect("w fixture");
-        make_executable(&fixture);
+        test_exe::make_executable(&fixture);
         World {
             root,
             proc,
@@ -105,13 +108,6 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut perms = std::fs::metadata(path).expect("stat").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).expect("chmod");
 }
 
 const BIG: u64 = 64 * 1024 * 1024; // 64 GiB available: everything books

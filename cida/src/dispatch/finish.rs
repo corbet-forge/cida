@@ -130,6 +130,24 @@ impl Dispatcher {
             .or_else(|| payload.and_then(|p| p.peak_kib).filter(|&k| k > 0))
             .or_else(|| done.vm_hwm_kib.filter(|&k| k > 0));
 
+        // "held": the executor refuses to run this item at all. That is no attempt and no verdict.
+        if let Some(refusal) =
+            payload.filter(|p| done.exit_code == 0 && p.outcome.as_deref() == Some("held"))
+        {
+            let why = refusal.reason.clone().unwrap_or_default();
+            let now = now_epoch();
+            self.release(job);
+            match self.ledger.hold(&id, &why, Some("cida-run"), None, now) {
+                Ok(_) => {
+                    self.stats.faults += 1;
+                    let fault = event("executor_refused", &id, job, &why, now);
+                    self.emit_fault(&fault);
+                }
+                Err(e) => eprintln!("cida run: cannot hold {id}: {e}"),
+            }
+            return Ok(());
+        }
+
         if let Some(reason) = check_not_run(&item, done, &payload_res) {
             self.check_again(job, &item, &reason);
             return Ok(());

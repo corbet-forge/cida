@@ -2,6 +2,9 @@
 //! its plan says what happens to that push: `ok`, `hangup` (applied, then the connection dies before any response byte), `reject` (never
 //! arrives) or `foreign` (another writer moves the ref to a different commit, the push is refused). Plus the guards the old test lacked.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -87,8 +90,7 @@ impl Forge {
         for (name, body) in [("pre-receive", pre), ("reference-transaction", tx)] {
             let p = origin.join("hooks").join(name);
             fs::write(&p, body).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            test_exe::make_executable(&p);
         }
         Forge {
             tmp,
@@ -305,10 +307,9 @@ fn main_push_waits_for_the_landing_or_the_rejection() {
     );
     git(&f.work, &["fetch", "-q", "origin"]);
     let hook = f.origin.join("hooks/post-receive");
-    use std::os::unix::fs::PermissionsExt;
     let write_hook = |body: &str| {
         fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        test_exe::make_executable(&hook);
     };
     // the lander: the queue ref is merged into main (here a fast-forward) and deleted
     write_hook(&format!("git update-ref refs/heads/main {}", f.tip));
@@ -390,8 +391,7 @@ fn a_hung_fetch_ends_the_wait_with_a_failure() {
         format!("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = fetch ] && exec sleep 60; done\nexec {} \"$@\"\n", real.trim()),
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    test_exe::make_executable(&stub);
     let started = std::time::Instant::now();
     let out = Command::new(env!("CARGO_BIN_EXE_cida"))
         .current_dir(&f.work)
