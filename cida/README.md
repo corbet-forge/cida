@@ -66,7 +66,7 @@ cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--r
 cida admit list [--json] [--state-dir <dir>] [--config <path>]
 cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]
 cida admit release --id <id> [--state-dir <dir>] [--config <path>]
-cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]
+cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]
 cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]
 cida guard requeued [--json] [--state-dir <dir>]
 cida guard clear <work-id> [--state-dir <dir>]
@@ -364,13 +364,13 @@ a worker still runs scoped and reserved, but nothing can stop it.
 
 ### watch: stopping a runaway of our own, event-driven
 
-`cida admit watch [--dry-run] [--state-dir <d>] [--log <file>]` is the one long-running watcher:
-ship it as the user unit below (`Restart=always`); there is no cron and no periodic re-check
-job. It is single-instance: like `cida guard` it holds an exclusive non-blocking lock on
-`<state_dir>/guard.lock` for its whole life, so a second long-running watcher or guard over
-the same state directory exits 1 at once naming the lock (nothing armed, nothing signalled);
-`--once` takes no lock, and the kernel releases the lock when the process exits however it
-exits. It is event-driven: inotify on the state directory (create/moved-to/delete/close-write of
+`cida admit watch` is an alias for `cida guard` (ship [`systemd/cida-guard.service`](systemd/cida-guard.service)
+only; see the `guard` section below): it accepts the same flags and runs the identical event-driven
+daemon, with no cron and no periodic re-check job. It is single-instance: it holds an exclusive
+non-blocking lock on `<state_dir>/guard.lock` for its whole life, so a second long-running `admit watch`
+or `guard` over the same state directory exits 1 at once naming the lock (nothing armed, nothing
+signalled); `--once` takes no lock, and the kernel releases the lock when the process exits however
+it exits. It is event-driven: inotify on the state directory (create/moved-to/delete/close-write of
 `reservations.json`) and, per armed scope, on `<cgroup>/memory.events`, with a blocking `poll`
 whose timeout is the next real **deadline** — a pending-reservation expiry, or a confirm
 re-check while a scope is over its threshold. When nothing is armed and nothing is pending it
@@ -428,16 +428,18 @@ that signal (143 after TERM, 137 after KILL). The reason is the one line in the 
 journal holds. The worker's observed size is recorded as its class peak, so the next declared
 or measured peak is larger. A lead that gets 143 or 137 from `admit run` reads that file.
 
-Ship [`systemd/cida-admit-watch.service`](systemd/cida-admit-watch.service) as a user unit
-(`ExecStart=/usr/bin/env cida admit watch`, `Restart=always`, `RestartSec=2`, `Nice=10`, no
-resource limits); nothing is installed or enabled by the program. The unit sets
+Ship [`systemd/cida-guard.service`](systemd/cida-guard.service) only (`ExecStart=/usr/bin/env cida guard`,
+`Restart=always`, `RestartSec=2`, `Nice=10`, no resource limits); nothing is installed or
+enabled by the program. `cida admit watch` accepts the same flags (`--dry-run`, `--once`,
+`--confirm-now`, `--no-psi`, `--psi`, `--log`, `--state-dir`, `--config`) and runs the same daemon,
+so no separate watch unit is shipped. The unit sets
 `Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin` so `/usr/bin/env cida`
 finds the binary: `cida` must be on one of those paths (or edit `ExecStart` to a full path).
-At startup the watcher creates the state directory if needed and arms its inotify watch
-before its first read; a watch that cannot be armed makes it exit 1 (the unit restarts it)
-rather than block forever unwatched, and in loop mode it exits only on error (a failed
-`poll` is an exit-1 error, an interrupted one is retried). Leads should start workers
-through `cida admit run`.
+At startup the daemon creates the state directory if needed and arms its inotify watch (and PSI
+trigger unless `--no-psi` or `--once`) before its first read; a watch or trigger that cannot be
+armed makes it exit 1 (the unit restarts it) rather than block forever unwatched, and in loop mode
+it exits only on error (a failed `poll` is an exit-1 error, an interrupted one is retried). Leads
+should start workers through `cida admit run`.
 
 ### For leads: starting a worker through `cida admit run`
 
@@ -453,14 +455,16 @@ cida admit run --class agent --peak-mib 4096 -- claude-go --name w1 -- -p "task"
 | Scope not started | Exit 5 (`the scope could not be started (systemd-run exited <n>)`): `systemd-run` failed before `enter` armed anything; not the command's status, and no reservation is left. |
 | Started | The command runs in its own scope `cida-admit-<id>.scope` and holds a reservation until it ends. Other leads' decisions count what is still unused of its declared peak. |
 | Stopped by the watcher | Exit 143 (TERM) or 137 (KILL); the reason is the line in the stops file (`<state_dir>/stops.log`). |
-| Needs | `cida` on PATH, a systemd user manager (`systemctl --user`), and for stops the watcher unit running (`systemd/cida-admit-watch.service`, enabled by whoever owns the host). Without the watcher a worker is still scoped and reserved, but nothing stops it. |
+| Needs | `cida` on PATH, a systemd user manager (`systemctl --user`), and for stops/pauses the guard unit running (`systemd/cida-guard.service`, enabled by whoever owns the host). Without the guard a worker is still scoped and reserved, but nothing stops or pauses it. |
 | Not for | Anything admit did not start. The watcher cannot be pointed at another process, a service or a session scope. |
 
 ### guard: the event-driven guard, victims, requeue-once
 
 `cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]`
 is the long-running guard (ship [`systemd/cida-guard.service`](systemd/cida-guard.service) as a
-user unit, `Restart=always`; nothing is installed by the program). It is fully event-driven —
+user unit, `Restart=always`; nothing is installed by the program). `cida admit watch` is an alias
+for `cida guard` with identical flags (including `--no-psi` and `--psi`) and PSI behaviour. It is
+fully event-driven —
 no polling interval and no cron: it registers the kernel **PSI trigger** on
 `/proc/pressure/memory` (`some avg10/60` stall `psi_trigger_stall_us` within
 `psi_trigger_window_us`, `--no-psi` opts out — and `--once` never opens the pressure file),
@@ -485,8 +489,8 @@ over-reservation watcher leg (which runs only when `stop_over_reservation` /
 `--stop-over-reservation` is enabled). Swap fullness is never read; the kernel's out-of-memory
 handling stays the final anchor.
 
-Single-instance like the watcher: a long-running guard holds `guard.lock` in the state
-directory for its whole life (a long-running `--dry-run` included); a second guard or
+Single-instance: a long-running guard or `admit watch` holds `guard.lock` in the state
+directory for its whole life (a long-running `--dry-run` included); a second `guard` or
 `admit watch` over the same directory fails fast with one line naming the lock and exits 1
 before arming any watch or touching any scope, so two guards never double a pause/resume
 decision. `--once` (with or without `--dry-run`) takes no lock and stays usable for

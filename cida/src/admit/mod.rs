@@ -1460,7 +1460,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1745,7 +1745,7 @@ pub(crate) struct Parsed {
     pub(crate) work_id: Option<String>,
     /// `--from-requeue`: consume the single requeue of a stop-marked `--work-id`.
     pub(crate) from_requeue: bool,
-    /// `--no-psi` (guard): do not register the kernel PSI trigger.
+    /// `--no-psi` / `--psi` (watch/guard): do not register the kernel PSI trigger.
     pub(crate) no_psi: bool,
     pub(crate) wait: bool,
     pub(crate) wait_timeout_s: Option<u64>,
@@ -1871,7 +1871,8 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
             "--confirm-now" if mode == "watch" || mode == "guard" => p.confirm_now = true,
             "--dry-run" if mode == "watch" || mode == "guard" => p.dry_run = true,
             "--once" if mode == "watch" || mode == "guard" => p.once = true,
-            "--no-psi" if mode == "guard" => p.no_psi = true,
+            "--no-psi" if mode == "watch" || mode == "guard" => p.no_psi = true,
+            "--psi" if mode == "watch" || mode == "guard" => p.no_psi = false,
             "--log" if mode == "watch" || mode == "guard" => {
                 p.log_path = Some(PathBuf::from(value(&mut i)?))
             }
@@ -3056,15 +3057,13 @@ pub fn try_guard_lock_dir(
     }
 }
 
-fn watch_main(args: &[String]) -> i32 {
-    let parsed = match parse_args(args, "watch") {
-        Ok(p) => p,
-        Err(e) => return usage_err(&e),
-    };
-    let settings = parsed.settings.clone();
-    if let Err(e) = settings.validate() {
-        return usage_err(&e);
-    }
+fn daemon_with_waiter(
+    parsed: &Parsed,
+    prog_name: &str,
+    waiter: &mut dyn events::Waiter,
+    units: &dyn units::Units,
+    max_iters: Option<usize>,
+) -> i32 {
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
     // Single-instance lifetime lock, taken before any watch is armed or any
     // scope is touched and held for the whole run in this scope (see
@@ -3078,28 +3077,52 @@ fn watch_main(args: &[String]) -> i32 {
             Ok(Some(file)) => Some(file),
             Ok(None) => {
                 eprintln!(
-                    "cida admit watch: another guard instance is already running (lock: {})",
+                    "{prog_name}: another guard instance is already running (lock: {})",
                     guard_lock_path(&state_dir).display()
                 );
                 return 1;
             }
             Err(e) => {
-                eprintln!("cida admit watch: {e}");
+                eprintln!("{prog_name}: {e}");
                 return 1;
             }
         }
     };
-    let proc_root = proc_root_of(&parsed);
+    let proc_root = proc_root_of(parsed);
     let watcher = watch::Watcher {
-        settings: settings.clone(),
-        state_dir: state_dir.clone(),
-        cgroup_root: cgroup_root_of(&parsed),
+        settings: parsed.settings.clone(),
+        state_dir,
+        cgroup_root: cgroup_root_of(parsed),
         proc_root: proc_root.clone(),
         boot_id: reservations::current_boot_id(&proc_root),
         dry_run: parsed.dry_run,
         extra_log: parsed.log_path.clone(),
-        enable_psi: false,
+        enable_psi: !parsed.no_psi && !parsed.once,
     };
+    let mut out = std::io::stderr();
+    let mut engine = watch::Engine::new(&watcher, units, &mut out);
+    if parsed.once {
+        engine.run_once(waiter, parsed.confirm_now);
+        0
+    } else {
+        match engine.run_loop_inner(waiter, max_iters) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{prog_name}: {e}");
+                1
+            }
+        }
+    }
+}
+
+fn daemon_main(args: &[String], mode: &str, prog_name: &str, on_usage: fn(&str) -> i32) -> i32 {
+    let parsed = match parse_args(args, mode) {
+        Ok(p) => p,
+        Err(e) => return on_usage(&e),
+    };
+    if let Err(e) = parsed.settings.validate() {
+        return on_usage(&e);
+    }
     let units = units::SystemctlUnits::new(
         parsed
             .systemctl
@@ -3109,24 +3132,32 @@ fn watch_main(args: &[String]) -> i32 {
     let mut waiter = match events::InotifyWaiter::new() {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("cida admit: {e}");
+            eprintln!("{prog_name}: {e}");
             return 1;
         }
     };
-    let mut out = std::io::stderr();
-    let mut engine = watch::Engine::new(&watcher, &units, &mut out);
-    if parsed.once {
-        engine.run_once(&mut waiter, parsed.confirm_now);
-        0
-    } else {
-        match engine.run_loop_inner(&mut waiter, None) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("cida admit watch: {e}");
-                1
-            }
-        }
+    daemon_with_waiter(&parsed, prog_name, &mut waiter, &units, None)
+}
+
+#[cfg(test)]
+fn watch_with_waiter(
+    args: &[String],
+    waiter: &mut dyn events::Waiter,
+    units: &dyn units::Units,
+    max_iters: Option<usize>,
+) -> i32 {
+    let parsed = match parse_args(args, "watch") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    if let Err(e) = parsed.settings.validate() {
+        return usage_err(&e);
     }
+    daemon_with_waiter(&parsed, "cida admit watch", waiter, units, max_iters)
+}
+
+fn watch_main(args: &[String]) -> i32 {
+    daemon_main(args, "watch", "cida admit watch", usage_err)
 }
 
 /// `cida guard requeued [--json] [--state-dir <dir>]`: list the requeue marks.
@@ -3246,76 +3277,7 @@ pub fn guard_main(args: &[String]) -> i32 {
         Some("status") => return status::status_main(&args[1..]),
         _ => {}
     }
-    let parsed = match parse_args(args, "guard") {
-        Ok(p) => p,
-        Err(e) => return guard_usage_err(&e),
-    };
-    let settings = parsed.settings.clone();
-    if let Err(e) = settings.validate() {
-        return guard_usage_err(&e);
-    }
-    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
-    // Single-instance lifetime lock, taken before any watch is armed or any
-    // scope is touched and held for the whole run in this scope (see
-    // `try_guard_lock`). `--once` takes no lock. A long-running `--dry-run`
-    // takes it without creating the state dir (setup_loop would refuse a
-    // missing one; the lock must not shadow that refusal).
-    let _guard_lock = if parsed.once {
-        None
-    } else {
-        match try_guard_lock_dir(&state_dir, !parsed.dry_run) {
-            Ok(Some(file)) => Some(file),
-            Ok(None) => {
-                eprintln!(
-                    "cida guard: another guard instance is already running (lock: {})",
-                    guard_lock_path(&state_dir).display()
-                );
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("cida guard: {e}");
-                return 1;
-            }
-        }
-    };
-    let proc_root = proc_root_of(&parsed);
-    let watcher = watch::Watcher {
-        settings: settings.clone(),
-        state_dir: state_dir.clone(),
-        cgroup_root: cgroup_root_of(&parsed),
-        proc_root: proc_root.clone(),
-        boot_id: reservations::current_boot_id(&proc_root),
-        dry_run: parsed.dry_run,
-        extra_log: parsed.log_path.clone(),
-        enable_psi: !parsed.no_psi && !parsed.once,
-    };
-    let units = units::SystemctlUnits::new(
-        parsed
-            .systemctl
-            .clone()
-            .unwrap_or_else(|| "systemctl".to_string()),
-    );
-    let mut waiter = match events::InotifyWaiter::new() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("cida guard: {e}");
-            return 1;
-        }
-    };
-    let mut out = std::io::stderr();
-    let mut engine = watch::Engine::new(&watcher, &units, &mut out);
-    if parsed.once {
-        engine.run_once(&mut waiter, parsed.confirm_now);
-        0
-    } else {
-        match engine.run_loop_inner(&mut waiter, None) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("cida guard: {e}");
-                1
-            }
-        }
-    }
+    daemon_main(args, "guard", "cida guard", guard_usage_err)
 }
 
 /// The entry point wired into `main.rs`: `cida admit ...`.
@@ -5886,6 +5848,311 @@ mod tests {
             .expect("holder");
         drop(held);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn watch_test_world(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::MetadataExt as _;
+        let n = {
+            static NEXT_W: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            NEXT_W.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        };
+        let root = std::env::temp_dir().join(format!(
+            "cida-admit-watch-parity-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let proc = root.join("proc");
+        let cgroup = root.join("cgroup");
+        std::fs::create_dir_all(&state).expect("mkdir state");
+        std::fs::create_dir_all(proc.join("self")).expect("mkdir proc/self");
+        std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir boot");
+        std::fs::create_dir_all(proc.join("pressure")).expect("mkdir pressure");
+        std::fs::create_dir_all(&cgroup).expect("mkdir cgroup");
+        std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-watch-test\n").expect("w");
+        std::fs::write(
+            proc.join("self/cgroup"),
+            "0::/user.slice/user-1000.slice/watcher.scope\n",
+        )
+        .expect("w");
+        std::fs::write(
+            proc.join("meminfo"),
+            "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+        )
+        .expect("w");
+        std::fs::write(
+            proc.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("w");
+        std::fs::write(proc.join("vmstat"), "pswpin 0\nworkingset_refault_anon 0\n").expect("w");
+        let _ = std::fs::metadata(&proc).expect("meta").uid();
+        (root, state, proc, cgroup)
+    }
+
+    #[test]
+    fn psi_flag_parity_in_watch_and_guard_last_wins_and_gate_rejects() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        for mode in ["watch", "guard"] {
+            let empty = parse_args(&[], mode).expect("empty");
+            assert!(!empty.no_psi, "{mode}: default no_psi is false");
+
+            let no_psi = parse_args(&["--no-psi".into()], mode).expect("--no-psi");
+            assert!(no_psi.no_psi, "{mode}: --no-psi sets true");
+
+            let psi = parse_args(&["--psi".into()], mode).expect("--psi");
+            assert!(!psi.no_psi, "{mode}: --psi sets false");
+
+            let last_psi =
+                parse_args(&["--no-psi".into(), "--psi".into()], mode).expect("--no-psi --psi");
+            assert!(!last_psi.no_psi, "{mode}: last --psi wins");
+
+            let last_no_psi =
+                parse_args(&["--psi".into(), "--no-psi".into()], mode).expect("--psi --no-psi");
+            assert!(last_no_psi.no_psi, "{mode}: last --no-psi wins");
+        }
+
+        for mode in [
+            "admit", "run", "record", "reserve", "release", "list", "status",
+        ] {
+            assert!(
+                parse_args(&["--no-psi".into()], mode).is_err(),
+                "{mode} must reject --no-psi"
+            );
+            assert!(
+                parse_args(&["--psi".into()], mode).is_err(),
+                "{mode} must reject --psi"
+            );
+        }
+        assert_eq!(
+            admit_main(&["--class".into(), "builder".into(), "--no-psi".into()]),
+            2
+        );
+        assert_eq!(
+            admit_main(&["--class".into(), "builder".into(), "--psi".into()]),
+            2
+        );
+    }
+
+    #[test]
+    fn admit_watch_arms_psi_trigger_by_default_and_after_no_psi_psi() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let (root, state, proc, cgroup) = watch_test_world("arms");
+        let units = units::FakeUnits::new();
+
+        // Default `cida admit watch` (no flags, long-running): PSI armed with
+        // the configured stall/window values on <proc_root>/pressure/memory.
+        let mut waiter = events::FakeWaiter::new();
+        let args = vec![
+            "--state-dir".into(),
+            state.to_string_lossy().into_owned(),
+            "--proc-root".into(),
+            proc.to_string_lossy().into_owned(),
+            "--cgroup-root".into(),
+            cgroup.to_string_lossy().into_owned(),
+            "--psi-trigger-stall-us".into(),
+            "200000".into(),
+            "--psi-trigger-window-us".into(),
+            "3000000".into(),
+        ];
+        assert_eq!(watch_with_waiter(&args, &mut waiter, &units, Some(1)), 0);
+        assert_eq!(
+            waiter.pressure_watches,
+            vec![(proc.join("pressure/memory"), 200_000, 3_000_000)],
+            "admit watch must arm PSI trigger with configured stall/window"
+        );
+
+        // `--no-psi --psi` (last wins): PSI armed again.
+        let mut waiter2 = events::FakeWaiter::new();
+        let mut args2 = args.clone();
+        args2.push("--no-psi".into());
+        args2.push("--psi".into());
+        assert_eq!(watch_with_waiter(&args2, &mut waiter2, &units, Some(1)), 0);
+        assert_eq!(
+            waiter2.pressure_watches,
+            vec![(proc.join("pressure/memory"), 200_000, 3_000_000)],
+            "admit watch --no-psi --psi must arm PSI trigger"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admit_watch_no_psi_arms_no_trigger_but_evaluates_ceilings_and_over_reservation() {
+        use std::os::unix::fs::MetadataExt as _;
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let (root, state, proc, cgroup) = watch_test_world("no-psi");
+        let uid = reservations::self_uid(&proc);
+
+        // Scope 1: exceeds pids ceiling (pids.events max 1).
+        let id1 = "1".repeat(32);
+        let unit1 = reservations::unit_for(&id1);
+        let cg1_rel = format!("/user.slice/user-1000.slice/{unit1}");
+        let cg1_dir = cgroup.join(cg1_rel.trim_start_matches('/'));
+        std::fs::create_dir_all(&cg1_dir).expect("mkdir cg1");
+        std::fs::write(cg1_dir.join("memory.stat"), "anon 1048576\nshmem 0\n").expect("w");
+        std::fs::write(cg1_dir.join("memory.current"), "1048576\n").expect("w");
+        std::fs::write(cg1_dir.join("memory.peak"), "1048576\n").expect("w");
+        std::fs::write(cg1_dir.join("memory.events"), "").expect("w");
+        std::fs::write(cg1_dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(cg1_dir.join("pids.current"), "3000\n").expect("w");
+        std::fs::write(cg1_dir.join("pids.max"), "2500\n").expect("w");
+        let ino1 = std::fs::metadata(&cg1_dir).expect("meta").ino();
+
+        // Scope 2: over stop_kib under opt-in --stop-over-reservation with
+        // stop_samples=1.
+        let id2 = "2".repeat(32);
+        let unit2 = reservations::unit_for(&id2);
+        let cg2_rel = format!("/user.slice/user-1000.slice/{unit2}");
+        let cg2_dir = cgroup.join(cg2_rel.trim_start_matches('/'));
+        std::fs::create_dir_all(&cg2_dir).expect("mkdir cg2");
+        let four_gib = 4u64 * 1024 * 1024 * 1024;
+        std::fs::write(
+            cg2_dir.join("memory.stat"),
+            format!("anon {four_gib}\nshmem 0\n"),
+        )
+        .expect("w");
+        std::fs::write(cg2_dir.join("memory.current"), format!("{four_gib}\n")).expect("w");
+        std::fs::write(cg2_dir.join("memory.peak"), format!("{four_gib}\n")).expect("w");
+        std::fs::write(cg2_dir.join("memory.events"), "").expect("w");
+        std::fs::write(cg2_dir.join("pids.events"), "max 0\n").expect("w");
+        std::fs::write(cg2_dir.join("pids.current"), "5\n").expect("w");
+        std::fs::write(cg2_dir.join("pids.max"), "2500\n").expect("w");
+        let ino2 = std::fs::metadata(&cg2_dir).expect("meta").ino();
+
+        let res1 = reservations::Reservation {
+            id: id1.clone(),
+            class: "builder".into(),
+            peak_kib: 2 * 1024 * 1024,
+            stop_kib: 3 * 1024 * 1024,
+            owner_uid: uid,
+            boot_id: "boot-watch-test".into(),
+            unit: unit1.clone(),
+            granted_at: 1000,
+            state: reservations::ResState::Armed,
+            invocation_id: Some("inv1".into()),
+            cgroup: Some(cg1_rel),
+            cgroup_inode: Some(ino1),
+            armed_at: Some(1000),
+            repo: None,
+            work_id: Some("w-ceil".into()),
+            tasks_max: 2500,
+        };
+        let res2 = reservations::Reservation {
+            id: id2.clone(),
+            class: "builder".into(),
+            peak_kib: 2 * 1024 * 1024,
+            stop_kib: 3 * 1024 * 1024,
+            owner_uid: uid,
+            boot_id: "boot-watch-test".into(),
+            unit: unit2.clone(),
+            granted_at: 1000,
+            state: reservations::ResState::Armed,
+            invocation_id: Some("inv2".into()),
+            cgroup: Some(cg2_rel),
+            cgroup_inode: Some(ino2),
+            armed_at: Some(1000),
+            repo: None,
+            work_id: Some("w-over".into()),
+            tasks_max: 2500,
+        };
+        reservations::save(
+            &state,
+            &reservations::Reservations {
+                boot_id: "boot-watch-test".into(),
+                last_admitted_at: None,
+                items: vec![res1.clone(), res2.clone()],
+            },
+        )
+        .expect("save");
+
+        let mut units = units::FakeUnits::new();
+        for r in [&res1, &res2] {
+            units.set(
+                &r.unit,
+                units::UnitFacts {
+                    invocation_id: r.invocation_id.clone().unwrap(),
+                    control_group: r.cgroup.clone().unwrap(),
+                    description: reservations::expected_description(&r.id, &r.class),
+                    active_state: "active".into(),
+                },
+            );
+        }
+
+        let mut waiter = events::FakeWaiter::new();
+        waiter.push(vec![events::Event {
+            path: state.join("reservations.json"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: true,
+            delete: false,
+            close_write: true,
+            pressure: false,
+        }]);
+        let args = vec![
+            "--no-psi".into(),
+            "--stop-over-reservation".into(),
+            "--stop-samples".into(),
+            "1".into(),
+            "--grace-s".into(),
+            "1".into(),
+            "--state-dir".into(),
+            state.to_string_lossy().into_owned(),
+            "--proc-root".into(),
+            proc.to_string_lossy().into_owned(),
+            "--cgroup-root".into(),
+            cgroup.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(watch_with_waiter(&args, &mut waiter, &units, Some(2)), 0);
+        assert!(
+            waiter.pressure_watches.is_empty(),
+            "--no-psi must not arm PSI trigger: {:?}",
+            waiter.pressure_watches
+        );
+        let kills = units.kill_calls();
+        assert!(
+            kills
+                .iter()
+                .any(|(u, s)| u == &unit1 && *s == units::Signal::Term),
+            "ceiling stop fired under --no-psi: {kills:?}"
+        );
+        assert!(
+            kills
+                .iter()
+                .any(|(u, s)| u == &unit2 && *s == units::Signal::Term),
+            "over-reservation opt-in stop fired under --no-psi: {kills:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admit_watch_once_never_arms_psi_trigger_and_exits_0() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let (root, state, proc, cgroup) = watch_test_world("once");
+        // Remove pressure/memory completely to verify `--once` never opens it
+        // for PSI trigger registration.
+        let _ = std::fs::remove_file(proc.join("pressure/memory"));
+        let units = units::FakeUnits::new();
+        let mut waiter = events::FakeWaiter::new();
+        let args = vec![
+            "--once".into(),
+            "--psi".into(),
+            "--state-dir".into(),
+            state.to_string_lossy().into_owned(),
+            "--proc-root".into(),
+            proc.to_string_lossy().into_owned(),
+            "--cgroup-root".into(),
+            cgroup.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(watch_with_waiter(&args, &mut waiter, &units, None), 0);
+        assert!(
+            waiter.pressure_watches.is_empty(),
+            "--once must never arm PSI trigger even with --psi: {:?}",
+            waiter.pressure_watches
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

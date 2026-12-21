@@ -36,8 +36,7 @@ pub struct Watcher {
     /// Extra log file (`--log`), appended one line per stop like the stops file.
     pub extra_log: Option<PathBuf>,
     /// Register the kernel PSI trigger (`/proc/pressure/memory`, `POLLPRI`): `true`
-    /// for `cida guard`, `false` for legacy `admit watch` (whose fake proc roots
-    /// hold regular files that cannot take a trigger) and with `--no-psi`.
+    /// for `cida guard` and `cida admit watch` unless `--no-psi` or `--once` is set.
     pub enable_psi: bool,
 }
 

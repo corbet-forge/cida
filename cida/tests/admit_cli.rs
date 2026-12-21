@@ -2042,3 +2042,109 @@ fn cli_guard_dry_run_lock_refuses_second_but_creates_no_state_dir() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_admit_watch_once_and_psi_flag_parity() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT9: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT9.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "cida-admit-cli-watchparity-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-watch-cli\n").expect("w");
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+    )
+    .expect("w");
+    let pressure_contents =
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    std::fs::write(proc.join("pressure/memory"), pressure_contents).expect("w");
+    std::fs::write(proc.join("vmstat"), "pswpin 0\nworkingset_refault_anon 0\n").expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let run = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .arg("--proc-root")
+            .arg(&proc)
+            .arg("--cgroup-root")
+            .arg(&cgroup)
+            .arg("--state-dir")
+            .arg(&state)
+            .output()
+            .expect("run cida")
+    };
+
+    // Gate mode rejects --no-psi and --psi with exit 2.
+    for flag in ["--no-psi", "--psi"] {
+        let out = run(&["admit", "--class", "builder", flag]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "gate mode must reject {flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `admit watch --once` never opens pressure/memory write-only and exits 0.
+    let out = run(&["admit", "watch", "--once"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "admit watch --once must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(proc.join("pressure/memory")).expect("read"),
+        pressure_contents,
+        "--once must leave pressure/memory untouched"
+    );
+
+    // `admit watch --once --psi` also exempts --once from PSI arming.
+    let out = run(&["admit", "watch", "--once", "--psi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "admit watch --once --psi must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `admit watch --no-psi --dry-run` on a missing state dir refuses (exit 1)
+    // without touching pressure/memory, confirming flag parsing parity.
+    let missing = root.join("missing");
+    let out = std::process::Command::new(bin)
+        .args(["admit", "watch", "--no-psi", "--dry-run"])
+        .arg("--proc-root")
+        .arg(&proc)
+        .arg("--cgroup-root")
+        .arg(&cgroup)
+        .arg("--state-dir")
+        .arg(&missing)
+        .output()
+        .expect("run cida");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "admit watch --no-psi --dry-run missing dir exits 1: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
