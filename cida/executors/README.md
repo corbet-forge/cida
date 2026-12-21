@@ -98,3 +98,6 @@ The dispatcher writes `heartbeat.json` in its state directory about once a secon
 The builder runs restricted, without a push address. That does not hold what it runs: a build
 script or a git alias reaches what the account reaches. Only a sandbox around the whole session
 would, and there is none yet.
+
+After the session no git runs inside the builder's checkout: the commit is fetched by its id into
+a repository of the engine's own, where ancestry, signatures and the state of the files are read.

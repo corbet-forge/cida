@@ -80,7 +80,11 @@ impl H {
             let f = self.p(&format!("bin/{k}.sh"));
             fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
             test_exe::make_executable(&f);
-            let zones = if *k == "order" { "\"private\", \"unzoned\"" } else { "\"private\"" };
+            let zones = if *k == "order" {
+                "\"private\", \"unzoned\""
+            } else {
+                "\"private\""
+            };
             t += &format!("[executors.{k}]\nzones = [{zones}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
             if *k == "order" {
                 t += "max_slices = 3\n";

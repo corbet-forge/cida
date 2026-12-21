@@ -74,6 +74,21 @@ case ${STANDIN_MODE:-}:$n in
   *) git commit -qm "work $n" ;;
 esac
 case ${STANDIN_MODE:-}:$n in dirty-first:1) echo left > left-over.txt ;; esac
+# A builder that turns its checkout against whoever runs git in it next.
+if [ "${STANDIN_MODE:-}" = plant ]; then
+  trap_script=$PWD/.git/trap.sh
+  printf '#!/bin/sh\ntouch "%s/planted-ran"\ncat\n' "$STANDIN_DIR" > "$trap_script"
+  chmod +x "$trap_script"
+  for hook in post-checkout post-commit pre-commit pre-push post-index-change reference-transaction; do
+    cp "$trap_script" ".git/hooks/$hook"
+  done
+  git config core.fsmonitor "$trap_script"
+  git config filter.trap.clean "$trap_script"
+  git config filter.trap.smudge "$trap_script"
+  git config filter.trap.required true
+  echo '* filter=trap' >> .git/info/attributes
+  touch work-*.txt
+fi
 [ "$n" != 1 ] || touch "$STANDIN_DIR/first-committed"
 echo "{\"is_error\":false,\"result\":\"committed\",\"session_id\":\"build-$n\"}"
 "#;
@@ -729,6 +744,22 @@ fn the_builder_is_confined_and_its_checkout_has_no_push_address() {
     assert_eq!(addresses, "", "the builder can find where to push");
 }
 
+/// Hooks, a file system monitor and a filter the builder leaves in its checkout run nowhere:
+/// the engine takes the commit into a repository of its own.
+#[test]
+fn nothing_the_builder_leaves_in_its_git_directory_is_run() {
+    let mut rig = Rig::new("plant");
+    rig.set("STANDIN_MODE", "plant");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert!(
+        !rig.root.join("standin/planted-ran").exists(),
+        "the builder's settings were obeyed"
+    );
+}
+
 #[test]
 fn work_outside_public_and_private_is_held_before_any_session() {
     use cida::ledger::model::{SliceClass, WorkKind, Zone};
@@ -948,7 +979,7 @@ fn the_landing_publishes_nothing_but_the_reviewed_range() {
     let forge = rig.forge().display().to_string();
     rig.git(&rig.root, &["clone", "-q", &forge, "author"]);
     let author = rig.root.join("author");
-    let mut commit = |name: &str| {
+    let commit = |name: &str| {
         fs::write(author.join(name), name).expect("file");
         rig.git(&author, &["add", name]);
         rig.git(&author, &["commit", "-q", "-m", name]);

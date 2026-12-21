@@ -17,9 +17,10 @@ command = [
   "--model-stronger", "claude-opus-5-6",
   "--effort", "medium",
   # git only as far as a commit needs: "git anything" would also allow -c aliases (any command),
-  # send-pack and config; "git commit" alone would allow -F with any file of the account. Reading
-  # commands (status, diff, log) run without a rule, and a rule would let them write with --output.
-  "--allowed-tools", "Read,Edit,Write,Glob,Grep,Bash(git add:*),Bash(git commit -m:*),Bash(git commit -qm:*),Bash(git commit -am:*),Bash(git commit -q -m:*),Bash(git commit -a -m:*),Bash(git mv:*),Bash(git rm:*),Bash(git restore:*),Bash(git rebase origin/main),Bash(git rebase --continue),Bash(cargo:*),Bash(ls:*),Bash(cat:*)",
+  # send-pack and config; "git mv" moves a file into .git before it says no; "git commit" alone
+  # would allow -F with any file of the account. Reading commands (status, diff, log) run without a
+  # rule, and a rule would let them write with --output.
+  "--allowed-tools", "Read,Edit,Write,Glob,Grep,Bash(git add:*),Bash(git commit -m:*),Bash(git commit -qm:*),Bash(git commit -am:*),Bash(git commit -q -m:*),Bash(git commit -a -m:*),Bash(git rm:*),Bash(git restore:*),Bash(git rebase origin/main),Bash(git rebase --continue),Bash(cargo:*),Bash(ls:*),Bash(cat:*)",
 ]
 timeout_secs = 7200
 allowance_mib = 3072

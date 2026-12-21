@@ -1525,3 +1525,75 @@ fn stale_result_file_is_not_read_as_a_new_jobs_verdict() {
         done.outcome
     );
 }
+
+fn marking_attempt(h: &Harness) -> (ExecutorConfig, PathBuf, String) {
+    let marker = h.root.join("ran");
+    let script = h.write_script(
+        "mark.sh",
+        &format!(
+            "#!/usr/bin/env bash\ntouch '{}'\necho '{{\"outcome\":\"failed\",\"class\":\"build\",\"reason\":\"x\"}}' > \"$CIDA_RESULT_FILE\"\n",
+            marker.display()
+        ),
+    );
+    let cfg = ExecutorConfig::from_toml_str(&format!(
+        "[defaults]\nrepair_rounds_max = 1\n[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\n",
+        script.display()
+    ))
+    .expect("config");
+    let slice = h
+        .ledger()
+        .add_slice("org/repo", "s", None, None, &[], None, None, CLASS, 1000)
+        .expect("slice");
+    (cfg, marker, slice.id)
+}
+
+#[test]
+fn an_unreadable_pressure_counter_starts_nothing_until_it_can_be_read() {
+    let h = Harness::new("unknown-pressure");
+    let (cfg, marker, _) = marking_attempt(&h);
+    for (file, content) in [
+        ("vmstat", "pswpin 0\n"),
+        (
+            "pressure/memory",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        ),
+    ] {
+        fs::write(h.proc_root.join(file), content).expect("break");
+        let mut opts = h.base_opts(cfg.clone());
+        opts.max_ticks = Some(4);
+        Dispatcher::new(opts).run().expect("run");
+        assert!(!marker.exists(), "{file}: started blind");
+        h.set_vmstat(0, 0);
+        h.set_pressure(0.0, 0.0, 0);
+    }
+    Dispatcher::new(h.base_opts(cfg)).run().expect("run");
+    assert!(marker.exists());
+}
+
+#[test]
+fn a_lease_the_dispatcher_runs_nothing_for_does_not_stay() {
+    let h = Harness::new("lost-lease");
+    let (cfg, marker, slice) = marking_attempt(&h);
+    let ledger = h.ledger();
+    let attempt = ledger.commission_attempt(&slice, 1001).expect("attempt");
+    let now = cida::admit::reservations::now_epoch();
+    ledger
+        .acquire_lease(
+            &attempt.id,
+            "test-dispatch:99",
+            std::process::id(),
+            3600,
+            now,
+        )
+        .expect("lease");
+    let mut opts = h.base_opts(cfg);
+    opts.max_ticks = Some(100);
+    Dispatcher::new(opts).run().expect("run");
+    let after = ledger.get(&attempt.id).expect("get").expect("attempt");
+    assert_ne!(after.state, ItemState::Running, "{after:?}");
+    // The lost run used the one repair round there is, or the item was run again.
+    assert!(
+        marker.exists() || after.state != ItemState::Ready,
+        "{after:?}"
+    );
+}

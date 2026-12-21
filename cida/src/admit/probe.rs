@@ -1000,7 +1000,16 @@ impl SensorSampler {
             &self.cgroup_root,
             self.cgroup_path.as_deref(),
         )?;
-        let host_psi_total = read_string(&self.proc_root.join("pressure").join("memory"))
+        // A pressure counter that cannot be read is unknown, never "no pressure": no reading,
+        // so nothing starts until the next good one.
+        let host_psi = read_string(&self.proc_root.join("pressure").join("memory"));
+        if host_psi.as_deref().and_then(parse_psi_full).is_none() {
+            return Err("unreadable: memory pressure full".to_string());
+        }
+        if base.pswpout.is_none() {
+            return Err("unreadable: swap-out counter".to_string());
+        }
+        let host_psi_total = host_psi
             .as_deref()
             .and_then(parse_psi_full_total)
             .and_then(|(_, _, t)| t);

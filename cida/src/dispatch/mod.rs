@@ -147,6 +147,8 @@ pub struct Dispatcher {
     unfinished: Vec<(RunningJob, JobCompletion)>,
     memory: memory::Memory,
     ledger_errors: u32,
+    /// The pressure counters could not be read at the last pass (said once).
+    pressure_unknown: bool,
     /// Stopping on purpose: nothing new starts.
     draining: bool,
     /// Optional external stop flag (e.g. signal handler or test harness).
@@ -194,6 +196,7 @@ impl Dispatcher {
             unfinished: Vec::new(),
             memory,
             ledger_errors: 0,
+            pressure_unknown: false,
             draining: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -281,6 +284,8 @@ impl Dispatcher {
                     self.retry_unfinished();
                 }
 
+                self.close_lost_leases();
+
                 // Periodic reconciliation (recovers externally expired leases / released prereqs).
                 let _ = self.ledger.reconcile(tick_now);
 
@@ -324,6 +329,40 @@ impl Dispatcher {
 
         self.shutdown_active_jobs(&rx);
         Ok(self.stats.clone())
+    }
+
+    /// A lease of this dispatcher whose job it no longer has would stay `Running` for as long as
+    /// the dispatcher lives: take the item back and count the run as lost.
+    fn close_lost_leases(&mut self) {
+        let Ok(state) = self.ledger.snapshot() else {
+            return;
+        };
+        let own = format!("{}:", self.opts.holder_prefix);
+        let lost: Vec<(WorkItem, String)> = state
+            .items
+            .values()
+            .filter(|it| it.state == ItemState::Running)
+            .filter(|it| {
+                !self.active_jobs.contains_key(&it.id)
+                    && !self
+                        .unfinished
+                        .iter()
+                        .any(|(j, _)| j.record.item_id == it.id)
+            })
+            .filter_map(|it| {
+                let holder = &it.lease.as_ref()?.holder;
+                holder
+                    .starts_with(&own)
+                    .then(|| (it.clone(), holder.clone()))
+            })
+            .collect();
+        for (item, holder) in lost {
+            eprintln!(
+                "cida run: {} is leased to this dispatcher, which runs nothing for it; taking it back",
+                item.id
+            );
+            let _ = self.lose(&item, &holder);
+        }
     }
 
     /// True when no jobs are running and the ledger has no `Running` or dispatchable `Ready`
@@ -467,6 +506,14 @@ impl Dispatcher {
 
         // 2. Sample sensors once for this pass.
         let reading_res = self.sampler.sample();
+        match &reading_res {
+            Err(e) if !self.pressure_unknown => {
+                eprintln!("cida run: {e}; nothing new starts until it can be read again")
+            }
+            Ok(_) if self.pressure_unknown => eprintln!("cida run: the sensors can be read again"),
+            _ => {}
+        }
+        self.pressure_unknown = reading_res.is_err();
 
         // 3. Reload ledger snapshot to see all Ready items (including newly commissioned attempts).
         let Ok(state) = self.ledger.snapshot() else {

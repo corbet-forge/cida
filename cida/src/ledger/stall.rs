@@ -45,10 +45,10 @@ fn waits(item: &WorkItem) -> bool {
         },
         ItemState::Running => true,
         // The engine's own holds wait for a person. A hold a person put is their decision, and a
-        // hold taken over from a slice is counted on that slice.
+        // hold taken over from a slice or an order is counted there.
         ItemState::Held => item.hold.as_ref().is_some_and(|hold| match hold.cause {
             HoldCause::Manual => hold.owner.as_deref().is_some_and(|o| o.starts_with("cida")),
-            HoldCause::Slice => false,
+            HoldCause::Slice | HoldCause::Order => false,
             HoldCause::RepairBound | HoldCause::AbandonedPrerequisite | HoldCause::Unclassified => {
                 true
             }
