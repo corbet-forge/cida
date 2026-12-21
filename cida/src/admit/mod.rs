@@ -23,6 +23,7 @@
 //! exclusion (pid trees, attached cgroups, pre-existing scopes) is gone by construction.
 
 pub mod events;
+pub mod nix;
 pub mod peaks;
 pub mod probe;
 pub mod requeue;
@@ -175,6 +176,12 @@ pub struct Settings {
     pub admit_cooldown_s: u64,
     /// Where stop events are appended as JSON lines; unset means `<state_dir>/stops.jsonl`.
     pub stops_events_file: Option<String>,
+    /// Booking size (`cida nix`) of a `flake check` in MiB: a whole flake check on
+    /// the server repository can take up to 31 GiB, so the shim books 30 GiB
+    /// before it (best-effort) instead of ever running unbooked three times.
+    pub nix_check_mib: u64,
+    /// Booking size (`cida nix`) of a `build`/`eval` in MiB.
+    pub nix_build_mib: u64,
 }
 
 impl Default for Settings {
@@ -219,6 +226,8 @@ impl Default for Settings {
             wait_retry_ms: 5000,
             admit_cooldown_s: 0,
             stops_events_file: None,
+            nix_check_mib: 30720,
+            nix_build_mib: 4096,
         }
     }
 }
@@ -410,6 +419,8 @@ impl Settings {
                 s.stops_events_file = Some(v);
             }
         }
+        take_u64("CIDA_NIX_CHECK_MIB", &mut s.nix_check_mib)?;
+        take_u64("CIDA_NIX_BUILD_MIB", &mut s.nix_build_mib)?;
         if let Ok(v) = std::env::var("CIDA_ADMIT_CLASS_DEFAULTS") {
             if !v.trim().is_empty() {
                 s.class_defaults_mib = Self::parse_class_defaults(&v)?;
@@ -586,6 +597,8 @@ impl Settings {
             "wait_retry_ms",
             "admit_cooldown_s",
             "stops_events_file",
+            "nix_check_mib",
+            "nix_build_mib",
         ];
         for key in obj.keys() {
             if !KNOWN.contains(&key.as_str()) {
@@ -656,6 +669,8 @@ impl Settings {
         u64_key!("psi_trigger_window_us", psi_trigger_window_us);
         u64_key!("wait_retry_ms", wait_retry_ms);
         u64_key!("admit_cooldown_s", admit_cooldown_s);
+        u64_key!("nix_check_mib", nix_check_mib);
+        u64_key!("nix_build_mib", nix_build_mib);
         if let Some(v) = Self::config_opt_string(obj, "stops_events_file")? {
             self.stops_events_file = v;
         }
@@ -828,6 +843,8 @@ impl Settings {
                 s.stops_events_file = Some(v);
             }
         }
+        take_u64("CIDA_NIX_CHECK_MIB", &mut s.nix_check_mib)?;
+        take_u64("CIDA_NIX_BUILD_MIB", &mut s.nix_build_mib)?;
         if let Ok(v) = std::env::var("CIDA_ADMIT_CLASS_DEFAULTS") {
             if !v.trim().is_empty() {
                 s.class_defaults_mib = Self::parse_class_defaults(&v)?;
@@ -1439,6 +1456,8 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "wait_retry_ms": s.wait_retry_ms,
         "admit_cooldown_s": s.admit_cooldown_s,
         "stops_events_file": match &s.stops_events_file { Some(f) => serde_json::json!(f), None => serde_json::Value::Null },
+        "nix_check_mib": s.nix_check_mib,
+        "nix_build_mib": s.nix_build_mib,
         "stoppable_classes": s.stoppable_classes,
         "notify_cmd": match &s.notify_cmd {
             Some(c) => serde_json::json!(c),
@@ -2154,6 +2173,18 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
             "--stops-events-file" => {
                 let v = value(&mut i)?;
                 settings.stops_events_file = Some(v);
+            }
+            "--check-mib" if mode == "nix" => {
+                let v = value(&mut i)?;
+                settings.nix_check_mib = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--check-mib value '{v}' is not a number"))?;
+            }
+            "--build-mib" if mode == "nix" => {
+                let v = value(&mut i)?;
+                settings.nix_build_mib = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--build-mib value '{v}' is not a number"))?;
             }
             "--class-defaults" => {
                 let v = value(&mut i)?;

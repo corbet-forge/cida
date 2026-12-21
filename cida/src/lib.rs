@@ -5,11 +5,13 @@
 //! * [`admit`]: `cida admit` is the memory gate before starting a worker: allow or refuse, with the reason and the numbers.
 //! * [`ledger`]: `cida ledger` is the durable work-item ledger where every terminal outcome atomically creates its successor.
 //! * [`dispatch`]: `cida run` is the single self-regulating dispatcher loop driven by the memory admission rule and TOML executors.
+//! * [`import_scripts`]: `cida import-scripts` imports work in flight from the stopgap scripts into the durable ledger.
 //! * [`order`]: the runner dispatcher's job order: a class for every waiting job, landing checks first, and the fair order within a class.
 
 pub mod admit;
 pub mod config;
 pub mod dispatch;
+pub mod import_scripts;
 pub mod ledger;
 pub mod order;
 pub mod push;

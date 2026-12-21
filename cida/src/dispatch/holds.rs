@@ -52,7 +52,8 @@ pub struct ActiveHoldsSnapshot {
     pub holds: Vec<HoldEntry>,
 }
 
-/// Event recorded when a fitting ready item stays unstarted for `>= stall_fault_secs` (5 s).
+/// Event recorded when a fitting ready item stays unstarted for `>= stall_fault_secs` (5 s)
+/// or when a failure/non-landing reason class keeps growing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineFaultEvent {
     pub ts: String,
@@ -67,6 +68,10 @@ pub struct EngineFaultEvent {
     pub reservations_bytes: u64,
     pub allowance_bytes: u64,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_count: Option<usize>,
 }
 
 pub fn holds_log_path(state_dir: &Path) -> PathBuf {
@@ -268,6 +273,8 @@ impl SelfCheckTracker {
                         reservations_bytes: cand.reservations_bytes,
                         allowance_bytes: cand.allowance_bytes,
                         detail: cand.detail.clone(),
+                        reason_class: None,
+                        class_count: None,
                     });
                 }
             }
@@ -277,5 +284,92 @@ impl SelfCheckTracker {
 
     pub fn clear(&mut self, item_id: &str) {
         self.tracked.remove(item_id);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReasonClassHistory {
+    /// Timestamps (epoch seconds) of recent failures in this reason class.
+    timestamps: Vec<i64>,
+    /// Cumulative failures seen in this reason class since startup.
+    total_seen: usize,
+    /// Value of `total_seen` at the last emitted fault event.
+    last_emitted_total: usize,
+}
+
+/// Tracks failure / non-landing reason classes across completions and raises an
+/// [`EngineFaultEvent`] (`code = "growing_failure_reason_class"`) as soon as a reason class
+/// reaches `threshold` within `window_secs` and keeps growing.
+#[derive(Debug, Clone)]
+pub struct ReasonClassTracker {
+    threshold: usize,
+    window_secs: i64,
+    classes: BTreeMap<String, ReasonClassHistory>,
+}
+
+impl ReasonClassTracker {
+    pub fn new(threshold: usize, window_secs: i64) -> Self {
+        ReasonClassTracker {
+            threshold: threshold.max(2),
+            window_secs: window_secs.max(1),
+            classes: BTreeMap::new(),
+        }
+    }
+
+    /// Observe one failure/non-landing outcome for `(reason_class, item, kind, repo, detail)`
+    /// at epoch `now`. Returns `Some(EngineFaultEvent)` when the class reaches `threshold`
+    /// inside the rolling window and has grown by at least `threshold` since the previous alert.
+    pub fn observe(
+        &mut self,
+        reason_class: &str,
+        item: &str,
+        kind: &str,
+        repo: &str,
+        detail: &str,
+        now: i64,
+    ) -> Option<EngineFaultEvent> {
+        let hist = self.classes.entry(reason_class.to_string()).or_default();
+        hist.timestamps
+            .retain(|&t| now.saturating_sub(t) <= self.window_secs);
+        hist.timestamps.push(now);
+        hist.total_seen += 1;
+
+        let window_count = hist.timestamps.len();
+        let growth_since_last = hist.total_seen.saturating_sub(hist.last_emitted_total);
+        if window_count >= self.threshold && growth_since_last >= self.threshold {
+            hist.last_emitted_total = hist.total_seen;
+            return Some(EngineFaultEvent {
+                ts: format_iso8601_utc(now),
+                epoch: now,
+                event: "engine_fault".to_string(),
+                code: "growing_failure_reason_class".to_string(),
+                item: item.to_string(),
+                kind: kind.to_string(),
+                repo: repo.to_string(),
+                unstarted_secs: 0,
+                free_bytes: 0,
+                reservations_bytes: 0,
+                allowance_bytes: 0,
+                detail: format!(
+                    "reason class '{reason_class}' grew to {window_count} in last {}s (total {}): {detail}",
+                    self.window_secs, hist.total_seen
+                ),
+                reason_class: Some(reason_class.to_string()),
+                class_count: Some(window_count),
+            });
+        }
+        None
+    }
+
+    pub fn window_count(&self, reason_class: &str, now: i64) -> usize {
+        self.classes
+            .get(reason_class)
+            .map(|h| {
+                h.timestamps
+                    .iter()
+                    .filter(|&&t| now.saturating_sub(t) <= self.window_secs)
+                    .count()
+            })
+            .unwrap_or(0)
     }
 }

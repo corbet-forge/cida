@@ -642,8 +642,42 @@ and starts every ready item that fits until none fits:
   the same repository run side by side.
 - **Holds & self-check**: every unstarted ready item appends one JSON line to `holds.jsonl` and
   updates `holds.json`; any ready item that fits and stays unstarted for 5 seconds raises an
-  `engine_fault` event in `events.jsonl` and triggers immediate reconciliation.
+  `engine_fault` event in `events.jsonl` and triggers immediate reconciliation. A failure reason
+  class that grows across completions (`reason_class_fault_threshold`, default 3 in 300 s) also
+  raises an `engine_fault` event (`growing_failure_reason_class`) in `events.jsonl`.
 - **`cida status`**: one lock-free screen showing items by state, landed per hour (1 h, 6 h, 24 h),
-  unfinished work by reason, the oldest hold, host CPU busy % from `/proc/stat` deltas (never
-  load average), free memory, and paging rates (`swapin` and `swapout`).
+  unfinished work by reason, the oldest hold, engine faults, host CPU busy % from `/proc/stat`
+  deltas (never load average), free memory, and paging rates (`swapin` and `swapout`).
+
+## Running the factory
+
+An operator needs five commands to run and observe the factory:
+
+1. **Take over in-flight stopgap work** (dry-run by default; pass `--apply` to write idempotently):
+   ```text
+   cida import-scripts <stopgap-dir> [--apply] [--ledger-dir <dir>] [--json]
+   ```
+2. **Add or inspect work in the durable ledger** (`add-order`, `add-slice`, `list`, `why`, `reconcile`):
+   ```text
+   cida ledger add-slice --repo <org/repo> --title "<slice>" [--order <id>] [--after <prereq>]
+   cida ledger why <item-id>
+   ```
+3. **Run the self-regulating dispatcher loop** (using [`stopgap-executors.toml`](stopgap-executors.toml)
+   with `CIDA_STOPGAP_DIR` and `CIDA_LAND_TOOLS_DIR`, or any custom TOML executor file):
+   ```text
+   cida run --executors cida/stopgap-executors.toml
+   ```
+4. **Run the event-driven memory/PSI/TasksMax guard** (normally enabled via [`systemd/cida-guard.service`](systemd/cida-guard.service)):
+   ```text
+   cida guard
+   ```
+5. **Read the whole factory on one lock-free screen**:
+   ```text
+   cida status [--json]
+   ```
+
+Heavy `nix` invocations can also be booked through the same admission gate via `cida nix -- <args...>`
+(or by placing a symlink named `nix` pointing to `cida` on `PATH`; `nix_check_mib` = 30720,
+`nix_build_mib` = 4096, re-entry guarded by `CID_NIX_BOOKED=1`).
+
 

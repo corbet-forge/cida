@@ -607,12 +607,13 @@ pub fn build_single_successor(
                 } => (commit_id.clone(), commit_ref.clone(), builder_maker.clone()),
                 _ => return None,
             };
-            let (base_commit, inherited_maker) = match &item.details {
+            let (base_commit, inherited_maker, first_push) = match &item.details {
                 ItemDetails::Attempt(a) => (
                     a.base_commit.clone().unwrap_or_else(|| "EMPTY".to_string()),
                     builder_maker.or_else(|| a.builder_maker.clone()),
+                    a.seed_empty_repo,
                 ),
-                _ => ("EMPTY".to_string(), builder_maker),
+                _ => ("EMPTY".to_string(), builder_maker, false),
             };
             Some(base(
                 ItemKind::Review,
@@ -624,6 +625,7 @@ pub fn build_single_successor(
                     reviewer: None,
                     reviewer_maker: None,
                     repair_round: 0,
+                    first_push,
                 }),
             ))
         }
@@ -726,6 +728,7 @@ pub fn build_single_successor(
                     base_commit: Some(rev.base_commit.clone()),
                     review_id: Some(item.id.clone()),
                     suite: "default".to_string(),
+                    first_push: rev.first_push,
                 }),
             ))
         }
@@ -735,9 +738,9 @@ pub fn build_single_successor(
                 Outcome::Fix { feedback, .. } => feedback.clone(),
                 _ => String::new(),
             };
-            let base_commit = match &item.details {
-                ItemDetails::Review(r) => Some(r.base_commit.clone()),
-                _ => None,
+            let (base_commit, seed_empty_repo) = match &item.details {
+                ItemDetails::Review(r) => (Some(r.base_commit.clone()), r.first_push),
+                _ => (None, false),
             };
             let attached = if feedback.is_empty() {
                 item.id.clone()
@@ -757,7 +760,7 @@ pub fn build_single_successor(
                     commit_ref: None,
                     attached_review: Some(attached),
                     attached_log: None,
-                    seed_empty_repo: false,
+                    seed_empty_repo,
                     peak_kib: None,
                 }),
             ))
@@ -778,6 +781,7 @@ pub fn build_single_successor(
                     reviewer: None,
                     reviewer_maker: None,
                     repair_round: rev.repair_round,
+                    first_push: rev.first_push,
                 }),
             ))
         }
@@ -797,7 +801,7 @@ pub fn build_single_successor(
                     check_id: Some(item.id.clone()),
                     target_branch: "main".to_string(),
                     queue_ref: None,
-                    first_push: false,
+                    first_push: chk.first_push,
                 }),
             ))
         }
@@ -808,10 +812,10 @@ pub fn build_single_successor(
                 Outcome::Refused { reason, log } => format!("{}: {log}", reason.as_str()),
                 _ => String::new(),
             };
-            let base_commit = match &item.details {
-                ItemDetails::Check(c) => c.base_commit.clone(),
-                ItemDetails::Landing(l) => l.base_commit.clone(),
-                _ => None,
+            let (base_commit, seed_empty_repo) = match &item.details {
+                ItemDetails::Check(c) => (c.base_commit.clone(), c.first_push),
+                ItemDetails::Landing(l) => (l.base_commit.clone(), l.first_push),
+                _ => (None, false),
             };
             Some(base(
                 ItemKind::Attempt,
@@ -826,7 +830,7 @@ pub fn build_single_successor(
                     commit_ref: None,
                     attached_review: None,
                     attached_log: Some(log),
-                    seed_empty_repo: false,
+                    seed_empty_repo,
                     peak_kib: None,
                 }),
             ))

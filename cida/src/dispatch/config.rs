@@ -43,6 +43,11 @@ pub struct DefaultsConfig {
     pub peak_window: usize,
     /// Periodic dispatch tick interval in milliseconds (default: 1000 = once a second).
     pub tick_ms: u64,
+    /// Minimum count in `reason_class_window_secs` before a growing failure reason class raises
+    /// an `engine_fault` event (default: 3).
+    pub reason_class_fault_threshold: usize,
+    /// Rolling window in seconds for detecting a growing failure reason class (default: 300).
+    pub reason_class_window_secs: i64,
 }
 
 impl Default for DefaultsConfig {
@@ -61,6 +66,8 @@ impl Default for DefaultsConfig {
             peak_margin_percent: 120,
             peak_window: 10,
             tick_ms: 1000,
+            reason_class_fault_threshold: 3,
+            reason_class_window_secs: 300,
         }
     }
 }
@@ -223,6 +230,12 @@ impl ExecutorConfig {
         if d.tick_ms < 10 {
             return Err("defaults.tick_ms must be at least 10".to_string());
         }
+        if d.reason_class_fault_threshold < 2 {
+            return Err("defaults.reason_class_fault_threshold must be at least 2".to_string());
+        }
+        if d.reason_class_window_secs <= 0 {
+            return Err("defaults.reason_class_window_secs must be positive".to_string());
+        }
 
         for (kind_name, exec) in &self.executors {
             if ItemKind::parse(kind_name).is_none() {
@@ -309,6 +322,8 @@ pub fn template_vars(
     let mut attached_log = String::new();
     let mut title = String::new();
     let mut brief = String::new();
+    let mut seed_empty_repo = String::from("false");
+    let mut first_push = String::from("false");
 
     if let Some(s) = owning_slice {
         if let ItemDetails::Slice(sd) = &s.details {
@@ -345,6 +360,8 @@ pub fn template_vars(
             builder_maker = ad.builder_maker.clone().unwrap_or_default();
             attached_review = ad.attached_review.clone().unwrap_or_default();
             attached_log = ad.attached_log.clone().unwrap_or_default();
+            seed_empty_repo = ad.seed_empty_repo.to_string();
+            first_push = ad.seed_empty_repo.to_string();
         }
         ItemDetails::Review(rd) => {
             base_commit = rd.base_commit.clone();
@@ -352,6 +369,7 @@ pub fn template_vars(
             commit_id = rd.tip_commit.clone();
             commit_ref = rd.commit_ref.clone().unwrap_or_default();
             builder_maker = rd.builder_maker.clone().unwrap_or_default();
+            first_push = rd.first_push.to_string();
         }
         ItemDetails::Check(cd) => {
             commit_id = cd.commit_id.clone();
@@ -359,6 +377,7 @@ pub fn template_vars(
             commit_ref = cd.commit_ref.clone().unwrap_or_default();
             base_commit = cd.base_commit.clone().unwrap_or_default();
             suite = cd.suite.clone();
+            first_push = cd.first_push.to_string();
         }
         ItemDetails::Landing(ld) => {
             commit_id = ld.commit_id.clone();
@@ -367,6 +386,7 @@ pub fn template_vars(
             base_commit = ld.base_commit.clone().unwrap_or_default();
             target_branch = ld.target_branch.clone();
             queue_ref = ld.queue_ref.clone().unwrap_or_default();
+            first_push = ld.first_push.to_string();
         }
     }
 
@@ -393,6 +413,8 @@ pub fn template_vars(
         ("attached_log", attached_log),
         ("title", title),
         ("brief", brief),
+        ("seed_empty_repo", seed_empty_repo),
+        ("first_push", first_push),
     ]
 }
 

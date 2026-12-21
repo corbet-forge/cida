@@ -35,6 +35,13 @@ pub struct OutcomeResult {
     pub landed_slice: Option<String>,
 }
 
+/// Result returned by [`Ledger::import_items`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportApplyReport {
+    pub created: usize,
+    pub skipped: usize,
+}
+
 /// Handle to a file-backed work-item ledger directory.
 #[derive(Debug, Clone)]
 pub struct Ledger {
@@ -1237,6 +1244,31 @@ impl Ledger {
         let _lock = acquire_write_lock(&self.dir)?;
         let loaded = load_store(&self.dir)?;
         compact_locked(&self.dir, &loaded.state)
+    }
+
+    /// Atomically import pre-built work items (e.g. from `cida import-scripts`), skipping any
+    /// item whose id already exists in the ledger so repeated imports are idempotent.
+    pub fn import_items(&self, items: Vec<WorkItem>) -> Result<ImportApplyReport, LedgerError> {
+        self.mutate(|state| {
+            let mut created = 0usize;
+            let mut skipped = 0usize;
+            let mut upserts = Vec::new();
+            for item in items {
+                if state.items.contains_key(&item.id) {
+                    skipped += 1;
+                    continue;
+                }
+                created += 1;
+                upserts.push(item);
+            }
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts,
+                },
+                ImportApplyReport { created, skipped },
+            ))
+        })
     }
 
     /// Helper: execute one atomic read-modify-write under `ledger.lock`.

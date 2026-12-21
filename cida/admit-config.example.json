@@ -41,5 +41,7 @@
   "psi_trigger_stall_us": 150000,
   "psi_trigger_window_us": 2000000,
   "wait_retry_ms": 5000,
-  "admit_cooldown_s": 0
+  "admit_cooldown_s": 0,
+  "nix_check_mib": 30720,
+  "nix_build_mib": 4096
 }

@@ -394,6 +394,8 @@ pub struct ReviewDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_maker: Option<String>,
     pub repair_round: u32,
+    #[serde(default)]
+    pub first_push: bool,
 }
 
 /// Details specific to a `Check` item.
@@ -407,6 +409,8 @@ pub struct CheckDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_id: Option<String>,
     pub suite: String,
+    #[serde(default)]
+    pub first_push: bool,
 }
 
 /// Details specific to a `Landing` item.

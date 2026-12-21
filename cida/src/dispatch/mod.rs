@@ -24,7 +24,7 @@ use crate::dispatch::config::{
     KindExecutor,
 };
 use crate::dispatch::holds::{
-    EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, SelfCheckTracker,
+    EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, ReasonClassTracker, SelfCheckTracker,
 };
 use crate::ledger::model::{ItemKind, ItemState, LedgerError, Outcome, WorkItem};
 use crate::ledger::{measured_peak_for, Ledger};
@@ -121,6 +121,7 @@ pub struct Dispatcher {
     rule: DispatchAdmissionRule,
     holds: HoldStore,
     self_check: SelfCheckTracker,
+    reason_tracker: ReasonClassTracker,
     boot_id: String,
     owner_uid: u32,
     active_jobs: BTreeMap<String, RunningJob>,
@@ -144,6 +145,10 @@ impl Dispatcher {
         let rule = opts.config.defaults.admission_rule();
         let holds = HoldStore::new(&opts.state_dir);
         let self_check = SelfCheckTracker::new(opts.config.defaults.stall_fault_secs);
+        let reason_tracker = ReasonClassTracker::new(
+            opts.config.defaults.reason_class_fault_threshold,
+            opts.config.defaults.reason_class_window_secs,
+        );
         let boot_id = reservations::current_boot_id(&opts.proc_root);
         let owner_uid = reservations::self_uid(&opts.proc_root);
         Dispatcher {
@@ -153,6 +158,7 @@ impl Dispatcher {
             rule,
             holds,
             self_check,
+            reason_tracker,
             boot_id,
             owner_uid,
             active_jobs: BTreeMap::new(),
@@ -498,24 +504,51 @@ impl Dispatcher {
             }
         };
 
+        let failure_class_info = classify_failure_reason(job.kind, &outcome);
         match self
             .ledger
             .record_outcome_with_peak(&job.item_id, outcome, peak_kib, now)
         {
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some((reason_class, detail)) = failure_class_info {
+                    if let Some(fault) = self.reason_tracker.observe(
+                        &reason_class,
+                        &job.item_id,
+                        job.kind.as_str(),
+                        &job.repo,
+                        &detail,
+                        now,
+                    ) {
+                        self.stats.faults += 1;
+                        self.emit_fault(&fault);
+                    }
+                }
+            }
             Err(LedgerError::SameMakerReview { .. } | LedgerError::ReviewedTipMismatch { .. })
                 if job.kind == ItemKind::Review =>
             {
+                let invalid_reason =
+                    "review verdict rejected by ledger guard (same maker or tip mismatch)"
+                        .to_string();
                 let _ = self.ledger.record_outcome_with_peak(
                     &job.item_id,
                     Outcome::Invalid {
-                        reason:
-                            "review verdict rejected by ledger guard (same maker or tip mismatch)"
-                                .to_string(),
+                        reason: invalid_reason.clone(),
                     },
                     peak_kib,
                     now,
                 );
+                if let Some(fault) = self.reason_tracker.observe(
+                    "review:invalid",
+                    &job.item_id,
+                    job.kind.as_str(),
+                    &job.repo,
+                    &invalid_reason,
+                    now,
+                ) {
+                    self.stats.faults += 1;
+                    self.emit_fault(&fault);
+                }
             }
             Err(LedgerError::OrderNotComplete { .. }) if job.kind == ItemKind::Order => {
                 // Order still has unlanded slices or non-empty plan: release lease so it stays
@@ -1278,6 +1311,25 @@ fn spawn_job_watcher(
             }
         }
     })
+}
+
+fn classify_failure_reason(kind: ItemKind, outcome: &Outcome) -> Option<(String, String)> {
+    match (kind, outcome) {
+        (ItemKind::Attempt, Outcome::Failed { class, reason }) => {
+            Some((format!("attempt:failed:{}", class.as_str()), reason.clone()))
+        }
+        (ItemKind::Attempt, Outcome::TimedOut { reason }) => {
+            Some(("attempt:timed_out".to_string(), reason.clone()))
+        }
+        (ItemKind::Review, Outcome::Invalid { reason }) => {
+            Some(("review:invalid".to_string(), reason.clone()))
+        }
+        (ItemKind::Check, Outcome::Red { log }) => Some(("check:red".to_string(), log.clone())),
+        (ItemKind::Landing, Outcome::Refused { reason, log }) => {
+            Some((format!("landing:refused:{}", reason.as_str()), log.clone()))
+        }
+        _ => None,
+    }
 }
 
 fn acquire_dispatch_lock(state_dir: &Path) -> Result<File, String> {
