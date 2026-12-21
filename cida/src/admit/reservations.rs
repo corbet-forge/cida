@@ -80,6 +80,9 @@ impl Reservation {
 pub struct Reservations {
     pub boot_id: String,
     pub items: Vec<Reservation>,
+    /// Epoch seconds of the last admission (set by `push_pending` and by a
+    /// blocking `admit --wait` admission under cooldown); `None` when unknown.
+    pub last_admitted_at: Option<i64>,
 }
 
 impl Reservations {
@@ -92,8 +95,10 @@ impl Reservations {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let last_admitted_at = obj.get("last_admitted_at").and_then(Value::as_i64);
         let mut out = Reservations {
             boot_id,
+            last_admitted_at,
             items: Vec::new(),
         };
         for entry in arr {
@@ -131,6 +136,13 @@ impl Reservations {
         root.insert(
             "reservations".to_string(),
             Value::Array(self.items.iter().map(Reservation::to_value).collect()),
+        );
+        root.insert(
+            "last_admitted_at".to_string(),
+            match self.last_admitted_at {
+                Some(v) => Value::from(v),
+                None => Value::Null,
+            },
         );
         Value::Object(root)
     }
@@ -232,6 +244,7 @@ fn load_inner(state_dir: &Path, current_boot: &str, mutate_bad: bool) -> (Reserv
             return (
                 Reservations {
                     boot_id: current_boot.to_string(),
+                    last_admitted_at: None,
                     items: Vec::new(),
                 },
                 false,
@@ -259,6 +272,7 @@ fn load_inner(state_dir: &Path, current_boot: &str, mutate_bad: bool) -> (Reserv
             (
                 Reservations {
                     boot_id: current_boot.to_string(),
+                    last_admitted_at: None,
                     items: Vec::new(),
                 },
                 mutate_bad,
@@ -340,6 +354,7 @@ pub fn push_pending(
     now: i64,
 ) -> String {
     let id = new_id();
+    res.last_admitted_at = Some(now);
     res.items.push(Reservation {
         id: id.clone(),
         class: class.to_string(),
@@ -562,6 +577,7 @@ mod tests {
     fn parse_round_trip() {
         let res = Reservations {
             boot_id: "boot-a".to_string(),
+            last_admitted_at: None,
             items: vec![pending("id1", 100, "boot-a"), armed("id2", 200, "boot-a")],
         };
         let again = Reservations::parse(&res.to_value().to_string()).expect("parse");
@@ -575,6 +591,7 @@ mod tests {
             t.path(),
             &Reservations {
                 boot_id: "old-boot".to_string(),
+                last_admitted_at: None,
                 items: vec![
                     pending("old", 100, "old-boot"),
                     pending("new", 100, "new-boot"),
@@ -613,6 +630,7 @@ mod tests {
         // pending fresh: full peak
         let mut res = Reservations {
             boot_id: "b".to_string(),
+            last_admitted_at: None,
             items: vec![pending("p1", 1000, "b")],
         };
         assert_eq!(
@@ -639,6 +657,7 @@ mod tests {
         .expect("w");
         let res = Reservations {
             boot_id: "b".to_string(),
+            last_admitted_at: None,
             items: vec![a.clone()],
         };
         clock.set(1500); // slow starter, still inside the 900s window: still counted
@@ -671,6 +690,7 @@ mod tests {
             &state,
             &Reservations {
                 boot_id: "b".to_string(),
+                last_admitted_at: None,
                 items: vec![pending("p1", 100, "b")],
             },
         )

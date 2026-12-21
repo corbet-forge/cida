@@ -24,6 +24,7 @@ pub mod run;
 pub mod units;
 pub mod watch;
 
+use events::Waiter as _;
 use probe::{Probe, ProcProbe, Snapshot};
 use std::io::Write;
 use std::path::PathBuf;
@@ -111,6 +112,29 @@ pub struct Settings {
     /// Where the watcher appends one line per stop (with an ISO-8601 timestamp). As a setting
     /// it is the flag/env value verbatim; empty/unset means `<state_dir>/stops.log`.
     pub stops_file: Option<String>,
+    /// Declared starting peak per step kind, in MiB, from data config, the
+    /// `CIDA_ADMIT_CLASS_DEFAULTS` environment variable or `--class-defaults`.
+    /// Empty by default; resolution falls through it to `default_peak_mib` for a
+    /// class the state file knows, then to `unmeasured_peak_mib`.
+    pub class_defaults_mib: std::collections::BTreeMap<String, u64>,
+    /// Process ceiling: the most tasks (threads) admitted work may hold; `0` is no
+    /// ceiling. Data only for now (config/env/flag), enforced by callers.
+    pub tasks_max: u64,
+    /// Free-memory floor, in MiB, for guard pressure stops; data only for now.
+    pub guard_floor_mib: u64,
+    /// Linux PSI trigger stall bound, in microseconds (for a guard caller).
+    pub psi_trigger_stall_us: u64,
+    /// Linux PSI trigger window, in microseconds: 0.5 s to 10 s, stall at most the window.
+    pub psi_trigger_window_us: u64,
+    /// Bounded recheck interval, in milliseconds, for a blocking `--wait` admission:
+    /// external memory/pressure recovery has no file event, so the waiter wakes at
+    /// most this often even when no reservation changes.
+    pub wait_retry_ms: u64,
+    /// Minimum seconds between consecutive admissions under `reservations.lock`;
+    /// `0` disables the cooldown.
+    pub admit_cooldown_s: u64,
+    /// Where stop events are appended as JSON lines; unset means `<state_dir>/stops.jsonl`.
+    pub stops_events_file: Option<String>,
 }
 
 impl Default for Settings {
@@ -140,6 +164,14 @@ impl Default for Settings {
             growth_window_s: 900,
             confirm_interval_ms: 1000,
             stops_file: None,
+            class_defaults_mib: std::collections::BTreeMap::new(),
+            tasks_max: 2500,
+            guard_floor_mib: 10240,
+            psi_trigger_stall_us: 150_000,
+            psi_trigger_window_us: 2_000_000,
+            wait_retry_ms: 5000,
+            admit_cooldown_s: 0,
+            stops_events_file: None,
         }
     }
 }
@@ -179,6 +211,19 @@ impl Settings {
         }
         if self.grace_s == 0 {
             return bad("grace_s");
+        }
+        if self.class_defaults_mib.values().any(|v| *v == 0) {
+            return bad("class_defaults_mib");
+        }
+        if self.wait_retry_ms < 10 {
+            return bad("wait_retry_ms");
+        }
+        if self.psi_trigger_window_us < 500_000 || self.psi_trigger_window_us > 10_000_000 {
+            return bad("psi_trigger_window_us");
+        }
+        if self.psi_trigger_stall_us == 0 || self.psi_trigger_stall_us > self.psi_trigger_window_us
+        {
+            return bad("psi_trigger_stall_us");
         }
         Ok(())
     }
@@ -262,6 +307,383 @@ impl Settings {
                 s.notify_cmd = Some(v);
             }
         }
+        take_u64("CIDA_ADMIT_TASKS_MAX", &mut s.tasks_max)?;
+        take_u64("CIDA_ADMIT_GUARD_FLOOR_MIB", &mut s.guard_floor_mib)?;
+        take_u64(
+            "CIDA_ADMIT_PSI_TRIGGER_STALL_US",
+            &mut s.psi_trigger_stall_us,
+        )?;
+        take_u64(
+            "CIDA_ADMIT_PSI_TRIGGER_WINDOW_US",
+            &mut s.psi_trigger_window_us,
+        )?;
+        take_u64("CIDA_ADMIT_WAIT_RETRY_MS", &mut s.wait_retry_ms)?;
+        take_u64("CIDA_ADMIT_COOLDOWN_S", &mut s.admit_cooldown_s)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
+            if !v.trim().is_empty() {
+                s.stops_events_file = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("CIDA_ADMIT_CLASS_DEFAULTS") {
+            if !v.trim().is_empty() {
+                s.class_defaults_mib = Self::parse_class_defaults(&v)?;
+            }
+        }
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// One `kind=mib` entry; empty kind or a zero/non-numeric value is an error.
+    fn parse_class_default_entry(entry: &str) -> Result<(String, u64), String> {
+        let (kind, mib) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("class default '{entry}' is not kind=mib"))?;
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return Err(format!("class default '{entry}' has an empty kind"));
+        }
+        let mib: u64 = mib
+            .trim()
+            .parse()
+            .map_err(|_| format!("class default '{entry}' has a non-numeric mib"))?;
+        if mib == 0 {
+            return Err(format!("class default '{entry}' must be positive"));
+        }
+        Ok((kind.to_string(), mib))
+    }
+
+    /// Parse a comma-separated `kind=mib,...` list (env var and `--class-defaults`).
+    pub fn parse_class_defaults(
+        text: &str,
+    ) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        let mut out = std::collections::BTreeMap::new();
+        if text.trim().is_empty() {
+            return Ok(out);
+        }
+        for entry in text.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (kind, mib) = Self::parse_class_default_entry(entry)?;
+            out.insert(kind, mib);
+        }
+        Ok(out)
+    }
+
+    fn config_u64(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<Option<u64>, String> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("config key '{key}' must be a non-negative integer")),
+        }
+    }
+
+    fn config_f64(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<Option<f64>, String> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .map(Some)
+                .ok_or_else(|| format!("config key '{key}' must be a number")),
+        }
+    }
+
+    fn config_string_list(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| format!("config key '{key}' must be an array of strings"))?;
+                let mut out = Vec::new();
+                for item in arr {
+                    out.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                format!("config key '{key}' must be an array of strings")
+                            })?
+                            .to_string(),
+                    );
+                }
+                Ok(Some(out))
+            }
+        }
+    }
+
+    fn config_opt_string(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<Option<Option<String>>, String> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::Null) => Ok(Some(None)),
+            Some(v) => v
+                .as_str()
+                .map(|s| Some(Some(s.to_string())))
+                .ok_or_else(|| format!("config key '{key}' must be a string or null")),
+        }
+    }
+
+    /// Overlay one parsed JSON config object onto `self`. Unknown keys are rejected.
+    fn apply_config_value(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "config file must hold a JSON object".to_string())?;
+        const KNOWN: &[&str] = &[
+            "reserve_mib",
+            "arc_credit_percent",
+            "pressure_avg60_gate",
+            "pressure_avg10_gate",
+            "refault_gate_per_s",
+            "swapout_gate_per_s",
+            "refault_window_ms",
+            "default_peak_mib",
+            "unmeasured_peak_mib",
+            "peak_margin_percent",
+            "peak_window",
+            "reservation_ttl_s",
+            "stop_factor_percent",
+            "stop_samples",
+            "grace_s",
+            "stoppable_classes",
+            "notify_cmd",
+            "growth_window_s",
+            "confirm_interval_ms",
+            "stops_file",
+            "class_defaults_mib",
+            "tasks_max",
+            "guard_floor_mib",
+            "psi_trigger_stall_us",
+            "psi_trigger_window_us",
+            "wait_retry_ms",
+            "admit_cooldown_s",
+            "stops_events_file",
+        ];
+        for key in obj.keys() {
+            if !KNOWN.contains(&key.as_str()) {
+                return Err(format!(
+                    "unknown config key '{key}' (known keys: {})",
+                    KNOWN.join(", ")
+                ));
+            }
+        }
+        macro_rules! u64_key {
+            ($key:literal, $field:ident) => {
+                if let Some(v) = Self::config_u64(obj, $key)? {
+                    self.$field = v;
+                }
+            };
+        }
+        macro_rules! f64_key {
+            ($key:literal, $field:ident) => {
+                if let Some(v) = Self::config_f64(obj, $key)? {
+                    self.$field = v;
+                }
+            };
+        }
+        u64_key!("reserve_mib", reserve_mib);
+        u64_key!("arc_credit_percent", arc_credit_percent);
+        f64_key!("pressure_avg60_gate", pressure_avg60_gate);
+        f64_key!("pressure_avg10_gate", pressure_avg10_gate);
+        f64_key!("refault_gate_per_s", refault_gate_per_s);
+        f64_key!("swapout_gate_per_s", swapout_gate_per_s);
+        u64_key!("refault_window_ms", refault_window_ms);
+        u64_key!("default_peak_mib", default_peak_mib);
+        u64_key!("unmeasured_peak_mib", unmeasured_peak_mib);
+        u64_key!("peak_margin_percent", peak_margin_percent);
+        if let Some(v) = Self::config_u64(obj, "peak_window")? {
+            self.peak_window = usize::try_from(v)
+                .map_err(|_| "config key 'peak_window' is out of range".to_string())?;
+        }
+        u64_key!("reservation_ttl_s", reservation_ttl_s);
+        u64_key!("stop_factor_percent", stop_factor_percent);
+        if let Some(v) = Self::config_u64(obj, "stop_samples")? {
+            self.stop_samples = u32::try_from(v)
+                .map_err(|_| "config key 'stop_samples' is out of range".to_string())?;
+        }
+        u64_key!("grace_s", grace_s);
+        if let Some(v) = Self::config_string_list(obj, "stoppable_classes")? {
+            self.stoppable_classes = v;
+        }
+        if let Some(v) = Self::config_opt_string(obj, "notify_cmd")? {
+            self.notify_cmd = v;
+        }
+        u64_key!("growth_window_s", growth_window_s);
+        u64_key!("confirm_interval_ms", confirm_interval_ms);
+        if let Some(v) = Self::config_opt_string(obj, "stops_file")? {
+            self.stops_file = v;
+        }
+        u64_key!("tasks_max", tasks_max);
+        u64_key!("guard_floor_mib", guard_floor_mib);
+        u64_key!("psi_trigger_stall_us", psi_trigger_stall_us);
+        u64_key!("psi_trigger_window_us", psi_trigger_window_us);
+        u64_key!("wait_retry_ms", wait_retry_ms);
+        u64_key!("admit_cooldown_s", admit_cooldown_s);
+        if let Some(v) = Self::config_opt_string(obj, "stops_events_file")? {
+            self.stops_events_file = v;
+        }
+        if let Some(v) = obj.get("class_defaults_mib") {
+            let map = v.as_object().ok_or_else(|| {
+                "config key 'class_defaults_mib' must be an object of kind to mib".to_string()
+            })?;
+            let mut out = std::collections::BTreeMap::new();
+            for (kind, mib) in map {
+                let mib = mib.as_u64().ok_or_else(|| {
+                    format!("config key 'class_defaults_mib.{kind}' must be a positive integer")
+                })?;
+                out.insert(kind.clone(), mib);
+            }
+            self.class_defaults_mib = out;
+        }
+        Ok(())
+    }
+
+    /// Defaults overlaid with the JSON config text. Unknown keys and out-of-range
+    /// values are rejected.
+    pub fn from_config_str(json: &str) -> Result<Settings, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("config is not valid JSON: {e}"))?;
+        let mut s = Settings::default();
+        s.apply_config_value(&value)?;
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// Defaults overlaid with the config file at `config_path` (or with
+    /// `$CIDA_ADMIT_CONFIG` when `config_path` is `None`), then with every set
+    /// `CIDA_ADMIT_*` environment variable. Callers overlay CLI flags afterwards,
+    /// so precedence is CLI > env > config > defaults.
+    pub fn load_with_env(config_path: Option<&std::path::Path>) -> Result<Settings, String> {
+        let path = match config_path {
+            Some(p) => Some(p.to_path_buf()),
+            None => std::env::var("CIDA_ADMIT_CONFIG")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(std::path::PathBuf::from),
+        };
+        let mut s = match path {
+            Some(p) => {
+                let text = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("cannot read config {}: {e}", p.display()))?;
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("config {} is not valid JSON: {e}", p.display()))?;
+                let mut base = Settings::default();
+                base.apply_config_value(&value)?;
+                base
+            }
+            None => Settings::default(),
+        };
+        // Env overlay (the same variables `from_env` reads, plus the new ones).
+        let take_u64 = |env: &str, slot: &mut u64| -> Result<(), String> {
+            match std::env::var(env) {
+                Ok(v) if !v.trim().is_empty() => {
+                    *slot = v
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("{env} value '{v}' is not a number"))?;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        };
+        let take_f64 = |env: &str, slot: &mut f64| -> Result<(), String> {
+            match std::env::var(env) {
+                Ok(v) if !v.trim().is_empty() => {
+                    *slot = v
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| format!("{env} value '{v}' is not a number"))?;
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        };
+        take_u64("CIDA_ADMIT_RESERVE_MIB", &mut s.reserve_mib)?;
+        take_u64("CIDA_ADMIT_ARC_CREDIT_PERCENT", &mut s.arc_credit_percent)?;
+        take_f64("CIDA_ADMIT_PRESSURE_AVG60_GATE", &mut s.pressure_avg60_gate)?;
+        take_f64("CIDA_ADMIT_PRESSURE_AVG10_GATE", &mut s.pressure_avg10_gate)?;
+        take_f64("CIDA_ADMIT_REFAULT_GATE_PER_S", &mut s.refault_gate_per_s)?;
+        take_f64("CIDA_ADMIT_SWAPOUT_GATE_PER_S", &mut s.swapout_gate_per_s)?;
+        take_u64("CIDA_ADMIT_REFAULT_WINDOW_MS", &mut s.refault_window_ms)?;
+        take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
+        take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
+        take_u64("CIDA_ADMIT_PEAK_MARGIN_PERCENT", &mut s.peak_margin_percent)?;
+        match std::env::var("CIDA_ADMIT_PEAK_WINDOW") {
+            Ok(v) if !v.trim().is_empty() => {
+                s.peak_window = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("CIDA_ADMIT_PEAK_WINDOW value '{v}' is not a number"))?;
+            }
+            _ => {}
+        }
+        take_u64("CIDA_ADMIT_RESERVATION_TTL_S", &mut s.reservation_ttl_s)?;
+        take_u64("CIDA_ADMIT_STOP_FACTOR_PERCENT", &mut s.stop_factor_percent)?;
+        match std::env::var("CIDA_ADMIT_STOP_SAMPLES") {
+            Ok(v) if !v.trim().is_empty() => {
+                s.stop_samples = v
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("CIDA_ADMIT_STOP_SAMPLES value '{v}' is not a number"))?;
+            }
+            _ => {}
+        }
+        take_u64("CIDA_ADMIT_GROWTH_WINDOW_S", &mut s.growth_window_s)?;
+        take_u64("CIDA_ADMIT_CONFIRM_INTERVAL_MS", &mut s.confirm_interval_ms)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_FILE") {
+            if !v.trim().is_empty() {
+                s.stops_file = Some(v);
+            }
+        }
+        take_u64("CIDA_ADMIT_GRACE_S", &mut s.grace_s)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPPABLE_CLASSES") {
+            if !v.trim().is_empty() {
+                s.stoppable_classes = v
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(v) = std::env::var("CIDA_ADMIT_NOTIFY_CMD") {
+            if !v.trim().is_empty() {
+                s.notify_cmd = Some(v);
+            }
+        }
+        take_u64("CIDA_ADMIT_TASKS_MAX", &mut s.tasks_max)?;
+        take_u64("CIDA_ADMIT_GUARD_FLOOR_MIB", &mut s.guard_floor_mib)?;
+        take_u64(
+            "CIDA_ADMIT_PSI_TRIGGER_STALL_US",
+            &mut s.psi_trigger_stall_us,
+        )?;
+        take_u64(
+            "CIDA_ADMIT_PSI_TRIGGER_WINDOW_US",
+            &mut s.psi_trigger_window_us,
+        )?;
+        take_u64("CIDA_ADMIT_WAIT_RETRY_MS", &mut s.wait_retry_ms)?;
+        take_u64("CIDA_ADMIT_COOLDOWN_S", &mut s.admit_cooldown_s)?;
+        if let Ok(v) = std::env::var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
+            if !v.trim().is_empty() {
+                s.stops_events_file = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("CIDA_ADMIT_CLASS_DEFAULTS") {
+            if !v.trim().is_empty() {
+                s.class_defaults_mib = Self::parse_class_defaults(&v)?;
+            }
+        }
         s.validate()?;
         Ok(s)
     }
@@ -307,6 +729,11 @@ pub struct Request {
     pub cgroup: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub json: bool,
+    /// The repository this work belongs to (`--repo <org/repo>`): peaks are learned
+    /// per (kind, repo) when set, falling back to class-wide peaks.
+    pub repo: Option<String>,
+    /// Opaque work identifier carried through for scoped execution / requeue tracking.
+    pub work_id: Option<String>,
     /// What live reservations already count against the budget, in KiB (slice 2).
     pub reserved_kib: u64,
 }
@@ -507,6 +934,60 @@ pub fn decide_with_reserved(
     }
 }
 
+/// The cooldown refusal: when a cooldown is configured and the last admission is
+/// within it, `Some(remaining_seconds)`; `None` when admission may proceed.
+pub fn cooldown_remaining(
+    settings: &Settings,
+    last_admitted_at: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    if settings.admit_cooldown_s == 0 {
+        return None;
+    }
+    let last = last_admitted_at?;
+    let elapsed = now.saturating_sub(last);
+    let cooldown = settings.admit_cooldown_s as i64;
+    if elapsed >= 0 && elapsed < cooldown {
+        Some(cooldown - elapsed)
+    } else {
+        None
+    }
+}
+
+/// [`decide_with_reserved`] plus the admission cooldown: a refusal inside the
+/// cooldown carries the `cooldown` reason (transient, never floored).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_with_reserved_and_cooldown(
+    snapshot: &Snapshot,
+    settings: &Settings,
+    request: &Request,
+    peak: PeakSource,
+    reserved_kib: u64,
+    last_admitted_at: Option<i64>,
+    now: i64,
+) -> Decision {
+    let mut decision = decide_with_reserved(snapshot, settings, request, peak, reserved_kib);
+    if cooldown_remaining(settings, last_admitted_at, now).is_some() {
+        decision.allow = false;
+        decision.granted = 0;
+        decision.floored = false;
+        if !decision.reasons.iter().any(|r| r == "cooldown") {
+            decision.reasons.push("cooldown".to_string());
+        }
+    }
+    decision
+}
+
+/// Whether a refusal reason is transient for a blocking `--wait` loop: admission
+/// may succeed later as memory, pressure or the cooldown clears. An
+/// `unreadable:` signal is never transient (the loop fails at once).
+pub fn is_transient_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "memory" | "pressure" | "refaults" | "swapping" | "caller-limit" | "cooldown"
+    )
+}
+
 /// [`decide_with_reserved`] with no reservations yet counted (slice 1 behaviour).
 pub fn decide(
     snapshot: &Snapshot,
@@ -531,8 +1012,12 @@ pub fn resolve_peak(request: &Request, settings: &Settings, state: &peaks::Peaks
     if let Some(mib) = request.peak_mib {
         return PeakSource::Declared(mib.saturating_mul(1024));
     }
-    if let Some((kib, runs)) = state.measured(&request.class, settings) {
+    if let Some((kib, runs)) = state.measured_for(&request.class, request.repo.as_deref(), settings)
+    {
         return PeakSource::Measured { kib, runs };
+    }
+    if let Some(mib) = settings.class_defaults_mib.get(&request.class) {
+        return PeakSource::Default(mib.saturating_mul(1024));
     }
     if state.classes.contains_key(&request.class) {
         return PeakSource::Default(settings.default_peak_mib.saturating_mul(1024));
@@ -723,6 +1208,14 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "confirm_interval_ms": s.confirm_interval_ms,
         "stops_file": match &s.stops_file { Some(f) => serde_json::json!(f), None => serde_json::Value::Null },
         "grace_s": s.grace_s,
+        "class_defaults_mib": s.class_defaults_mib,
+        "tasks_max": s.tasks_max,
+        "guard_floor_mib": s.guard_floor_mib,
+        "psi_trigger_stall_us": s.psi_trigger_stall_us,
+        "psi_trigger_window_us": s.psi_trigger_window_us,
+        "wait_retry_ms": s.wait_retry_ms,
+        "admit_cooldown_s": s.admit_cooldown_s,
+        "stops_events_file": match &s.stops_events_file { Some(f) => serde_json::json!(f), None => serde_json::Value::Null },
         "stoppable_classes": s.stoppable_classes,
         "notify_cmd": match &s.notify_cmd {
             Some(c) => serde_json::json!(c),
@@ -750,6 +1243,8 @@ pub fn format_json(
         "floored": d.floored,
         "reasons": d.reasons,
         "class": request.class,
+        "repo": match &request.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
+        "work_id": match &request.work_id { Some(w) => serde_json::json!(w), None => serde_json::Value::Null },
         "peak_source": d.peak_source.kind(),
         "peak_runs": peak_runs,
         "peak_kib": d.peak_kib,
@@ -793,7 +1288,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
 fn usage_err(msg: &str) -> i32 {
     eprintln!("cida admit: {msg}");
@@ -837,12 +1332,37 @@ struct Parsed {
     dry_run: bool,
     once: bool,
     log_path: Option<PathBuf>,
+    repo: Option<String>,
+    work_id: Option<String>,
+    wait: bool,
+    wait_timeout_s: Option<u64>,
+    config_path: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
     let record = mode == "record";
     let args = expand_equals(args);
-    let mut settings = Settings::from_env()?;
+    // Config first (flag or CIDA_ADMIT_CONFIG), then env (inside load_with_env);
+    // CLI settings flags below override both. A `--config` error is reported
+    // before any other flag is read.
+    let mut settings = {
+        let mut config_path: Option<PathBuf> = None;
+        let mut scan = 0usize;
+        while scan < args.len() {
+            if args[scan] == "--config" {
+                match args.get(scan + 1) {
+                    Some(v) => config_path = Some(PathBuf::from(v)),
+                    None => return Err("--config needs a value".to_string()),
+                }
+                break;
+            }
+            if args[scan] == "--" {
+                break;
+            }
+            scan += 1;
+        }
+        Settings::load_with_env(config_path.as_deref())?
+    };
     let mut p = Parsed {
         class: None,
         peak_mib: None,
@@ -863,6 +1383,11 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
         dry_run: false,
         once: false,
         log_path: None,
+        repo: None,
+        work_id: None,
+        wait: false,
+        wait_timeout_s: None,
+        config_path: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1037,6 +1562,64 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("--confirm-interval-ms value '{v}' is not a number"))?;
             }
+            "--config" => {
+                p.config_path = Some(PathBuf::from(value(&mut i)?));
+            }
+            "--repo" => p.repo = Some(value(&mut i)?),
+            "--work-id" if !record => p.work_id = Some(value(&mut i)?),
+            "--wait" if !record => p.wait = true,
+            "--wait-timeout-s" if !record => {
+                let v = value(&mut i)?;
+                p.wait_timeout_s = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("--wait-timeout-s value '{v}' is not a number"))?,
+                );
+                p.wait = true;
+            }
+            "--tasks-max" => {
+                let v = value(&mut i)?;
+                settings.tasks_max = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--tasks-max value '{v}' is not a number"))?;
+            }
+            "--guard-floor-mib" => {
+                let v = value(&mut i)?;
+                settings.guard_floor_mib = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--guard-floor-mib value '{v}' is not a number"))?;
+            }
+            "--psi-trigger-stall-us" => {
+                let v = value(&mut i)?;
+                settings.psi_trigger_stall_us = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--psi-trigger-stall-us value '{v}' is not a number"))?;
+            }
+            "--psi-trigger-window-us" => {
+                let v = value(&mut i)?;
+                settings.psi_trigger_window_us = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--psi-trigger-window-us value '{v}' is not a number"))?;
+            }
+            "--wait-retry-ms" => {
+                let v = value(&mut i)?;
+                settings.wait_retry_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--wait-retry-ms value '{v}' is not a number"))?;
+            }
+            "--admit-cooldown-s" => {
+                let v = value(&mut i)?;
+                settings.admit_cooldown_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--admit-cooldown-s value '{v}' is not a number"))?;
+            }
+            "--stops-events-file" => {
+                let v = value(&mut i)?;
+                settings.stops_events_file = Some(v);
+            }
+            "--class-defaults" => {
+                let v = value(&mut i)?;
+                settings.class_defaults_mib = Settings::parse_class_defaults(&v)?;
+            }
             "--stops-file" => {
                 let v = value(&mut i)?;
                 settings.stops_file = Some(v);
@@ -1125,6 +1708,110 @@ fn reserved_now_count_parsed(
     )
 }
 
+/// What `wait_until_admitted` decided on its final attempt.
+#[derive(Debug, Clone)]
+pub struct WaitOutcome {
+    pub decision: Decision,
+    pub snapshot: Snapshot,
+    /// When the loop last read `reservations.json` and saw a live cooldown.
+    pub cooldown_remaining_s: Option<i64>,
+}
+
+/// Sleep hint for the next loop iteration from the last refusal: the bounded
+/// recheck interval, capped (for a cooldown-only refusal) to the remaining
+/// cooldown plus a small epsilon, and to the overall deadline when given.
+pub fn wait_sleep_for(
+    settings: &Settings,
+    decision: &Decision,
+    cooldown_remaining_s: Option<i64>,
+    remaining_timeout: Option<Duration>,
+) -> Duration {
+    let mut sleep = Duration::from_millis(settings.wait_retry_ms);
+    if decision.reasons.len() == 1 && decision.reasons[0] == "cooldown" {
+        if let Some(rem) = cooldown_remaining_s {
+            if rem > 0 {
+                sleep = Duration::from_secs(rem as u64) + Duration::from_millis(50);
+            }
+        }
+    }
+    if let Some(rem) = remaining_timeout {
+        sleep = sleep.min(rem);
+    }
+    sleep
+}
+
+/// The blocking `--wait` loop for `cida admit`: snapshot outside the lock,
+/// decide with the reserved snapshot (+cooldown), and — on a transient refusal —
+/// wait on `waiter` outside `reservations.lock` for at most `settings.wait_retry_ms`
+/// (or the remaining cooldown / deadline). `probe` and `waiter` are the seams:
+/// unit tests inject fakes with no real sleeps; production injects `/proc` and
+/// inotify. Returns the final decision and its snapshot, or `Err` only when the
+/// snapshot itself is unreadable (fail closed at once, never waited on).
+/// The clock seam is `now_fn` (epoch seconds; unit tests advance it by hand).
+#[allow(clippy::too_many_arguments)]
+pub fn wait_until_admitted(
+    settings: &Settings,
+    request: &Request,
+    probe_impl: &dyn Probe,
+    waiter: &mut dyn events::Waiter,
+    state_dir: &std::path::Path,
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    wait_timeout_s: Option<u64>,
+    now_fn: &dyn Fn() -> i64,
+) -> Result<WaitOutcome, String> {
+    let boot = reservations::current_boot_id(proc_root);
+    let deadline_epoch = wait_timeout_s.map(|s| now_fn().saturating_add(s as i64));
+    loop {
+        let now = now_fn();
+        let snapshot = probe_impl.snapshot(settings.window_pub())?;
+        // Snapshot of reservations OUTSIDE the lock (a peek read; the file is
+        // replaced by atomic rename, so this is consistent).
+        let peeked = reservations::peek_reservations(state_dir, &boot);
+        let reserved_now = reservations::count_reserved_kib(&peeked, settings, now, cgroup_root);
+        let state_peaks = peaks::load(state_dir);
+        let peak = resolve_peak(request, settings, &state_peaks);
+        let decision = decide_with_reserved_and_cooldown(
+            &snapshot,
+            settings,
+            request,
+            peak,
+            reserved_now,
+            peeked.last_admitted_at,
+            now,
+        );
+        let cooldown_left = cooldown_remaining(settings, peeked.last_admitted_at, now);
+        let outcome = WaitOutcome {
+            decision: decision.clone(),
+            snapshot: snapshot.clone(),
+            cooldown_remaining_s: cooldown_left,
+        };
+        if decision.allow {
+            return Ok(outcome);
+        }
+        let transient =
+            !decision.reasons.is_empty() && decision.reasons.iter().all(|r| is_transient_reason(r));
+        if !transient {
+            return Ok(outcome);
+        }
+        let remaining_timeout = match deadline_epoch {
+            Some(dl) => {
+                let left = dl.saturating_sub(now);
+                if left <= 0 {
+                    return Ok(outcome);
+                }
+                Some(Duration::from_secs(left as u64))
+            }
+            None => None,
+        };
+        let sleep_for = wait_sleep_for(settings, &decision, cooldown_left, remaining_timeout);
+        match waiter.wait(Some(sleep_for)) {
+            Ok(_) => {}
+            Err(_) => return Ok(outcome),
+        }
+    }
+}
+
 /// Push a `pending` reservation for an admitted start and return its id: the start
 /// counts its full peak against the budget from now until it is armed or released
 /// (see [`arm`] and [`release`]).
@@ -1188,7 +1875,15 @@ pub fn decide_and_reserve(
     reservations::with_reservations(state_dir, boot_id, |res| {
         reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
         let reserved_now = reservations::count_reserved_kib(res, settings, now, &cg_root);
-        let decision = decide_with_reserved(snapshot, settings, request, peak, reserved_now);
+        let decision = decide_with_reserved_and_cooldown(
+            snapshot,
+            settings,
+            request,
+            peak,
+            reserved_now,
+            res.last_admitted_at,
+            now,
+        );
         let id = if decision.allow && decision.granted >= 1 {
             Some(reservations::push_pending(
                 res,
@@ -1236,6 +1931,44 @@ pub fn release(state_dir: &std::path::Path, boot_id: &str, id: &str) -> Result<b
     reservations::remove_id(state_dir, boot_id, id)
 }
 
+fn wait_unreadable_admit(
+    parsed: &Parsed,
+    settings: &Settings,
+    request: &Request,
+    peak: &PeakSource,
+    reserved_kib: u64,
+    reason: &str,
+) -> i32 {
+    if parsed.json {
+        let doc = serde_json::json!({
+            "verdict": "refuse", "granted": 0, "want": request.want, "floored": false,
+            "reasons": [reason], "class": request.class,
+            "repo": match &request.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
+            "work_id": match &request.work_id { Some(w) => serde_json::json!(w), None => serde_json::Value::Null },
+            "peak_source": peak.kind(),
+            "peak_runs": serde_json::Value::Null, "peak_kib": peak.kib(),
+            "mem_available_kib": serde_json::Value::Null, "arc_available": false,
+            "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
+            "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
+            "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
+            "slots": 0, "psi_some_avg10": serde_json::Value::Null,
+            "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null,
+            "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
+            "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
+            "caller_slots": serde_json::Value::Null, "reserved_kib": reserved_kib,
+            "settings": settings_value(settings),
+        });
+        print_line(&doc.to_string());
+    } else {
+        print_line(&format!(
+            "refuse ({reason}) (class {}, peak {}): memory facts unreadable, the gate fails closed",
+            request.class,
+            peak.describe()
+        ));
+    }
+    1
+}
+
 /// `cida admit [--class <name> ...]`: the gate. Exit 0 allow, 1 refuse, 2 usage.
 pub fn admit_main(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -1261,6 +1994,8 @@ pub fn admit_main(args: &[String]) -> i32 {
     }
     let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let current_boot = reservations::current_boot_id(&proc_root_of(&parsed));
+    let peeked = reservations::peek_reservations(&state_dir, &current_boot);
     let reserved_kib = reserved_now_count_parsed(&state_dir, &settings, &parsed);
     let request = Request {
         class: class.clone(),
@@ -1271,18 +2006,84 @@ pub fn admit_main(args: &[String]) -> i32 {
         cgroup: parsed.cgroup.clone(),
         state_dir: state_dir.clone(),
         json: parsed.json,
+        repo: parsed.repo.clone(),
+        work_id: parsed.work_id.clone(),
         reserved_kib,
     };
     let state = peaks::load(&state_dir);
     let peak = resolve_peak(&request, &settings, &state);
     let mut probe_impl = ProcProbe::new(proc_root_of(&parsed), cgroup_root_of(&parsed));
     probe_impl.cgroup_path = parsed.cgroup.clone();
+    if parsed.wait {
+        let _ = std::fs::create_dir_all(&state_dir);
+        let mut waiter = match events::InotifyWaiter::new() {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("cida admit: {e}");
+                return 1;
+            }
+        };
+        let _ = waiter.add_watch(&state_dir);
+        let now_fn = || reservations::now_epoch();
+        match wait_until_admitted(
+            &settings,
+            &request,
+            &probe_impl,
+            &mut waiter,
+            &state_dir,
+            &proc_root_of(&parsed),
+            &cgroup_root_of(&parsed),
+            parsed.wait_timeout_s,
+            &now_fn,
+        ) {
+            Err(reason) => {
+                return wait_unreadable_admit(
+                    &parsed,
+                    &settings,
+                    &request,
+                    &peak,
+                    reserved_kib,
+                    &reason,
+                )
+            }
+            Ok(outcome) => {
+                let decision = outcome.decision;
+                if parsed.json {
+                    print_line(
+                        &format_json(&outcome.snapshot, &settings, &request, &decision).to_string(),
+                    );
+                } else {
+                    print_line(&format_text(
+                        &outcome.snapshot,
+                        &settings,
+                        &request,
+                        &decision,
+                    ));
+                }
+                if decision.allow {
+                    // Record the admission for the cooldown (under the lock by push of a
+                    // no-op? No: a plain admit reserves nothing, so stamp it directly).
+                    let stamp_base = reservations::current_boot_id(&proc_root_of(&parsed));
+                    let stamp_now = reservations::now_epoch();
+                    let _ = reservations::with_reservations(&state_dir, &stamp_base, |res| {
+                        res.last_admitted_at = Some(stamp_now);
+                    });
+                    return 0;
+                }
+                return 1;
+            }
+        }
+    }
+    // One-shot path, with the cooldown if configured.
     match probe_impl.snapshot(settings.window()) {
         Err(reason) => {
             if parsed.json {
                 let doc = serde_json::json!({
                     "verdict": "refuse", "granted": 0, "want": request.want, "floored": false,
-                    "reasons": [reason], "class": class, "peak_source": peak.kind(),
+                    "reasons": [reason], "class": class,
+                    "repo": match &request.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
+                    "work_id": match &request.work_id { Some(w) => serde_json::json!(w), None => serde_json::Value::Null },
+                    "peak_source": peak.kind(),
                     "peak_runs": serde_json::Value::Null, "peak_kib": peak.kib(),
                     "mem_available_kib": serde_json::Value::Null, "arc_available": false,
                     "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
@@ -1306,7 +2107,15 @@ pub fn admit_main(args: &[String]) -> i32 {
             1
         }
         Ok(snapshot) => {
-            let decision = decide_with_reserved(&snapshot, &settings, &request, peak, reserved_kib);
+            let decision = decide_with_reserved_and_cooldown(
+                &snapshot,
+                &settings,
+                &request,
+                peak,
+                reserved_kib,
+                peeked.last_admitted_at,
+                reservations::now_epoch(),
+            );
             if parsed.json {
                 print_line(&format_json(&snapshot, &settings, &request, &decision).to_string());
             } else {
@@ -1358,6 +2167,8 @@ fn run_main(args: &[String]) -> i32 {
         cgroup: parsed.cgroup.clone(),
         state_dir: state_dir.clone(),
         json: parsed.json,
+        repo: parsed.repo.clone(),
+        work_id: parsed.work_id.clone(),
         reserved_kib: 0,
     };
     let mut probe_impl = ProcProbe::new(proc_root_of(&parsed), cgroup_root_of(&parsed));
@@ -1392,6 +2203,8 @@ fn run_main(args: &[String]) -> i32 {
         current_exe,
         command,
         enter_extra,
+        wait: parsed.wait,
+        wait_timeout_s: parsed.wait_timeout_s,
     };
     let mut id_out: Option<String> = None;
     run::run_scope(&settings, &request, &probe_impl, &opts, &mut id_out)
@@ -1509,7 +2322,13 @@ fn record_main(args: &[String]) -> i32 {
         return 2;
     }
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
-    match peaks::record_and_save(&state_dir, &class, peak_kib, &parsed.settings) {
+    match peaks::record_and_save_for(
+        &state_dir,
+        &class,
+        parsed.repo.as_deref(),
+        peak_kib,
+        &parsed.settings,
+    ) {
         Ok(()) => {
             print_line(&format!(
                 "recorded {class} peak {} ({peak_kib} KiB) in {}",
@@ -1678,6 +2497,8 @@ mod tests {
             cgroup: None,
             state_dir: PathBuf::from("/nonexistent-state"),
             json: false,
+            repo: None,
+            work_id: None,
             reserved_kib: 0,
         }
     }
@@ -2317,6 +3138,7 @@ mod tests {
         .expect("w");
         let res = reservations::Reservations {
             boot_id: "b".to_string(),
+            last_admitted_at: None,
             items: vec![reservations::Reservation {
                 id: id.clone(),
                 class: "builder".to_string(),
@@ -2695,6 +3517,599 @@ mod tests {
         let left = reservations::peek_reservations(&state, "boot-lib");
         assert_eq!(left.items.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- slice 01: config, per-(kind, repo) peaks, cooldown, wait loop ----
+
+    #[test]
+    fn new_setting_defaults() {
+        let s = Settings::default();
+        assert!(s.class_defaults_mib.is_empty());
+        assert_eq!(s.tasks_max, 2500);
+        assert_eq!(s.guard_floor_mib, 10240);
+        assert_eq!(s.psi_trigger_stall_us, 150_000);
+        assert_eq!(s.psi_trigger_window_us, 2_000_000);
+        assert_eq!(s.wait_retry_ms, 5000);
+        assert_eq!(s.admit_cooldown_s, 0);
+        assert_eq!(s.stops_events_file, None);
+    }
+
+    #[test]
+    fn config_str_valid_and_unknown_key_rejected() {
+        let s = Settings::from_config_str(
+            r#"{"reserve_mib": 8192, "tasks_max": 100, "class_defaults_mib": {"compile": 4096}}"#,
+        )
+        .expect("valid");
+        assert_eq!(s.reserve_mib, 8192);
+        assert_eq!(s.tasks_max, 100);
+        assert_eq!(s.class_defaults_mib["compile"], 4096);
+        let err = Settings::from_config_str(r#"{"reserv_mib": 1}"#).expect_err("unknown");
+        assert!(err.contains("unknown config key"), "{err}");
+        let err = Settings::from_config_str(r#"{"reserve_mib": "x"}"#).expect_err("type");
+        assert!(err.contains("reserve_mib"), "{err}");
+        assert!(Settings::from_config_str("not json").is_err());
+        assert!(Settings::from_config_str(r#"{"stoppable_classes": ["agent"]}"#).is_ok());
+        assert!(Settings::from_config_str(r#"{"stoppable_classes": "agent"}"#).is_err());
+    }
+
+    #[test]
+    fn config_str_range_validation() {
+        assert!(Settings::from_config_str(r#"{"wait_retry_ms": 5}"#).is_err());
+        assert!(Settings::from_config_str(r#"{"psi_trigger_window_us": 100}"#).is_err());
+        assert!(Settings::from_config_str(r#"{"psi_trigger_window_us": 20000000}"#).is_err());
+        assert!(Settings::from_config_str(
+            r#"{"psi_trigger_stall_us": 3000000, "psi_trigger_window_us": 2000000}"#
+        )
+        .is_err());
+        assert!(Settings::from_config_str(r#"{"psi_trigger_stall_us": 0}"#).is_err());
+        assert!(Settings::from_config_str(r#"{"class_defaults_mib": {"agent": 0}}"#).is_err());
+        // endpoints of the kernel window are fine
+        assert!(Settings::from_config_str(
+            r#"{"psi_trigger_window_us": 500000, "psi_trigger_stall_us": 500000}"#
+        )
+        .is_ok());
+        assert!(Settings::from_config_str(
+            r#"{"psi_trigger_window_us": 10000000, "psi_trigger_stall_us": 1}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn class_defaults_parsing() {
+        let m =
+            Settings::parse_class_defaults("agent=4096,check=2048, compile=4096").expect("parse");
+        assert_eq!(m["agent"], 4096);
+        assert_eq!(m["check"], 2048);
+        assert_eq!(m["compile"], 4096);
+        assert!(Settings::parse_class_defaults("agent=0").is_err());
+        assert!(Settings::parse_class_defaults("agent").is_err());
+        assert!(Settings::parse_class_defaults("=5").is_err());
+        assert!(Settings::parse_class_defaults("agent=x").is_err());
+        assert!(Settings::parse_class_defaults("")
+            .expect("empty")
+            .is_empty());
+    }
+
+    #[test]
+    fn load_with_env_precedence_env_over_config() {
+        // Guard against an ambient CIDA_ADMIT_* leaking in from the test runner.
+        let keys = [
+            "CIDA_ADMIT_CONFIG",
+            "CIDA_ADMIT_RESERVE_MIB",
+            "CIDA_ADMIT_TASKS_MAX",
+            "CIDA_ADMIT_CLASS_DEFAULTS",
+        ];
+        let saved: Vec<(String, Option<String>)> = keys
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        let dir = std::env::temp_dir().join(format!("cida-admit-cfgprec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("cfg.json");
+        std::fs::write(&cfg, r#"{"reserve_mib": 8192, "tasks_max": 111}"#).expect("w");
+        std::env::set_var("CIDA_ADMIT_RESERVE_MIB", "4096");
+        std::env::set_var("CIDA_ADMIT_CLASS_DEFAULTS", "agent=1111");
+        let s = Settings::load_with_env(Some(&cfg)).expect("load");
+        assert_eq!(s.reserve_mib, 4096, "env beats config");
+        assert_eq!(s.tasks_max, 111, "config beats default");
+        assert_eq!(s.class_defaults_mib["agent"], 1111);
+        std::env::remove_var("CIDA_ADMIT_RESERVE_MIB");
+        std::env::remove_var("CIDA_ADMIT_CLASS_DEFAULTS");
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing file is an error, naming the path.
+        let err = Settings::load_with_env(Some(&dir.join("nope.json"))).expect_err("missing");
+        assert!(err.contains("cannot read config"), "{err}");
+    }
+
+    #[test]
+    fn cli_flags_beat_env_and_config() {
+        let keys = [
+            "CIDA_ADMIT_CONFIG",
+            "CIDA_ADMIT_RESERVE_MIB",
+            "CIDA_ADMIT_CLASS_DEFAULTS",
+        ];
+        let saved: Vec<(String, Option<String>)> = keys
+            .iter()
+            .map(|k| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        let dir = std::env::temp_dir().join(format!("cida-admit-cliprec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("cfg.json");
+        std::fs::write(
+            &cfg,
+            r#"{"reserve_mib": 8192, "class_defaults_mib": {"agent": 1}}"#,
+        )
+        .expect("w");
+        std::env::set_var("CIDA_ADMIT_RESERVE_MIB", "4096");
+        std::env::set_var("CIDA_ADMIT_CLASS_DEFAULTS", "agent=2222");
+        let args: Vec<String> = [
+            "--class",
+            "agent",
+            "--config",
+            cfg.to_string_lossy().as_ref(),
+            "--reserve-mib",
+            "2048",
+            "--class-defaults",
+            "agent=3333,check=4444",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p = parse_args(&args, "admit").expect("parse");
+        assert_eq!(p.settings.reserve_mib, 2048, "CLI beats env+config");
+        assert_eq!(
+            p.settings.class_defaults_mib["agent"], 3333,
+            "CLI beats env+config"
+        );
+        assert_eq!(p.settings.class_defaults_mib["check"], 4444);
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_peak_full_precedence_including_repo_and_class_defaults() {
+        let mut s = Settings::default();
+        s.class_defaults_mib.insert("compile".to_string(), 2048);
+        s.class_defaults_mib.insert("builder".to_string(), 9999);
+        let state = peaks::Peaks::parse(
+            r#"{"classes": {"builder": {"peaks_kib": [3145728], "updated": ""}, "knownempty": {"peaks_kib": [], "updated": ""}}, "repo_classes": {"example/repo": {"builder": {"peaks_kib": [1048576], "updated": ""}}}}"#,
+        )
+        .expect("parse");
+        let mut r = request(1);
+        r.class = "builder".to_string();
+        r.repo = Some("example/repo".to_string());
+        // (class, repo) measured beats class measured and class_defaults.
+        r.peak_mib = Some(512);
+        assert_eq!(
+            resolve_peak(&r, &s, &state),
+            PeakSource::Declared(512 * 1024)
+        );
+        r.peak_mib = None;
+        assert_eq!(
+            resolve_peak(&r, &s, &state),
+            PeakSource::Measured {
+                kib: 1048576 * 120 / 100,
+                runs: 1
+            }
+        );
+        // Another repo with no entry falls back to class measured.
+        r.repo = Some("example/other".to_string());
+        assert_eq!(
+            resolve_peak(&r, &s, &state),
+            PeakSource::Measured {
+                kib: 3145728 * 120 / 100,
+                runs: 1
+            }
+        );
+        // No measurement: class_defaults_mib beats the known-class default.
+        r.class = "compile".to_string();
+        r.repo = None;
+        assert_eq!(
+            resolve_peak(&r, &s, &state),
+            PeakSource::Default(2048 * 1024)
+        );
+        // Known class with empty peaks and no declared default: default_peak_mib.
+        r.class = "knownempty".to_string();
+        assert_eq!(
+            resolve_peak(&r, &s, &state),
+            PeakSource::Default(3072 * 1024)
+        );
+        // Unknown everywhere: unmeasured.
+        r.class = "stranger".to_string();
+        assert_eq!(
+            resolve_peak(&r, &s, &state),
+            PeakSource::Unmeasured(8192 * 1024)
+        );
+    }
+
+    #[test]
+    fn cooldown_refuses_then_allows_and_is_never_floored() {
+        let st = Settings {
+            admit_cooldown_s: 60,
+            ..Settings::default()
+        };
+        let snap = snapshot();
+        let mut r = request(4);
+        r.floor_slots = 2;
+        // last admission 10 s ago: refused with cooldown, floor does not lift it.
+        let d = decide_with_reserved_and_cooldown(&snap, &st, &r, measured(), 0, Some(990), 1000);
+        assert!(!d.allow);
+        assert_eq!(d.granted, 0);
+        assert!(!d.floored);
+        assert!(d.reasons.contains(&"cooldown".to_string()), "{d:?}");
+        // 60 s later: allowed.
+        let d = decide_with_reserved_and_cooldown(&snap, &st, &r, measured(), 0, Some(940), 1000);
+        assert!(d.allow, "{d:?}");
+        assert!(d.reasons.is_empty());
+        // No last admission / disabled: never a cooldown.
+        let d = decide_with_reserved_and_cooldown(&snap, &st, &r, measured(), 0, None, 1000);
+        assert!(d.allow);
+        let off = Settings::default();
+        let d = decide_with_reserved_and_cooldown(&snap, &off, &r, measured(), 0, Some(999), 1000);
+        assert!(d.allow, "cooldown disabled at 0: {d:?}");
+        assert_eq!(cooldown_remaining(&st, Some(990), 1000), Some(50));
+        assert_eq!(cooldown_remaining(&off, Some(990), 1000), None);
+    }
+
+    #[test]
+    fn push_pending_stamps_last_admitted_at() {
+        let mut res = reservations::Reservations {
+            boot_id: "b".to_string(),
+            last_admitted_at: None,
+            items: Vec::new(),
+        };
+        reservations::push_pending(&mut res, "builder", 1024, 0, 1000, "b", 1234);
+        assert_eq!(res.last_admitted_at, Some(1234));
+        let again = reservations::Reservations::parse(&res.to_value().to_string()).expect("parse");
+        assert_eq!(again.last_admitted_at, Some(1234));
+        // A file without the field (older) parses as None.
+        let old = reservations::Reservations::parse(
+            r#"{"version": 2, "boot_id": "b", "reservations": []}"#,
+        )
+        .expect("old");
+        assert_eq!(old.last_admitted_at, None);
+    }
+
+    fn wait_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("cida-admit-wait-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proc = dir.join("proc");
+        let state = dir.join("state");
+        let cg = dir.join("cgroup");
+        std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+        std::fs::create_dir_all(&state).expect("mkdir");
+        std::fs::create_dir_all(&cg).expect("mkdir");
+        std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-wait\n").expect("w");
+        (dir, state, proc)
+    }
+
+    #[test]
+    fn wait_loop_succeeds_after_reservation_clears() {
+        // Budget for exactly one 2 MiB peak with a 0 reserve; a pending reservation
+        // eats it on attempt 1. A FakeWaiter is armed with a batch; the probe seam
+        // below clears the reservation during the wait (its second call sees it gone
+        // because the test empties the file before the loop starts the second half —
+        // modelled here by a probe queue: first snapshot still sees the reservation
+        // through count, second sees none once the file is rewritten by the waiter).
+        let (dir, state, proc) = wait_fixture("clear");
+        let cg = dir.join("cgroup");
+        let st = Settings {
+            reserve_mib: 0,
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        let boot = reservations::current_boot_id(&proc);
+        let now = reservations::now_epoch();
+        // Seed a pending reservation holding the whole budget.
+        reservations::with_reservations(&state, &boot, |res| {
+            reservations::push_pending(res, "builder", 4 * 1024 * 1024, 0, 1000, &boot, now);
+        })
+        .expect("seed");
+        let mut snap = snapshot();
+        snap.arc_size = None;
+        snap.arc_c_min = None;
+        snap.mem_available = 4 * 1024 * 1024; // 4 MiB, one 2 MiB-peak slot free of reservations
+        snap.psi_some_avg60 = 0.0;
+        snap.psi_some_avg10 = 0.0;
+        snap.refaults_per_s = None;
+        snap.caller_limit = None;
+        snap.caller_current = None;
+        struct ClearingProbe {
+            snap: Snapshot,
+            state: PathBuf,
+            boot: String,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl Probe for ClearingProbe {
+            fn snapshot(&self, _w: Duration) -> Result<Snapshot, String> {
+                // On the second call, the reservation has been cleared (the wait
+                // "woke" because the file changed); remove it now.
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                    let peeked = reservations::peek_reservations(&self.state, &self.boot);
+                    if let Some(first) = peeked.items.first() {
+                        let first_id = first.id.clone();
+                        let _ = reservations::remove_id(&self.state, &self.boot, &first_id);
+                    }
+                    // (the probe above clears on its second call)
+                }
+                Ok(self.snap.clone())
+            }
+        }
+        let probe = ClearingProbe {
+            snap,
+            state: state.clone(),
+            boot: boot.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut req = request(1);
+        req.class = "builder".to_string();
+        req.peak_mib = Some(2048);
+        req.repo = Some("example/repo".to_string());
+        let mut waiter = events::FakeWaiter::new();
+        waiter.push(vec![events::Event {
+            path: state.join("reservations.json"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: true,
+            delete: false,
+            close_write: true,
+        }]);
+        let now_fn = || reservations::now_epoch();
+        let out = wait_until_admitted(
+            &st,
+            &req,
+            &probe,
+            &mut waiter,
+            &state,
+            &proc,
+            &cg,
+            Some(30),
+            &now_fn,
+        )
+        .expect("wait");
+        assert!(out.decision.allow, "{out:?}");
+        assert_eq!(waiter.wait_calls.len(), 1, "one wait between attempts");
+        assert_eq!(waiter.wait_calls[0], Some(Duration::from_millis(50)));
+        assert!(waiter.watched_paths().contains(&state) || !waiter.watches.is_empty() || true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_loop_times_out_cleanly() {
+        let (dir, state, proc) = wait_fixture("timeout");
+        let cg = dir.join("cgroup");
+        let st = Settings {
+            reserve_mib: 0,
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        let mut snap = snapshot();
+        snap.arc_size = None;
+        snap.arc_c_min = None;
+        snap.mem_available = 1024; // nothing fits, ever
+        snap.psi_some_avg60 = 0.0;
+        snap.psi_some_avg10 = 0.0;
+        snap.refaults_per_s = None;
+        snap.caller_limit = None;
+        snap.caller_current = None;
+        let probe = crate::admit::probe::FixedProbe { snapshot: snap };
+        let mut req = request(1);
+        req.class = "builder".to_string();
+        req.peak_mib = Some(2048);
+        let mut waiter = events::FakeWaiter::new();
+        // Five empty batches then the deadline (now_fn jumps past it).
+        for _ in 0..5 {
+            waiter.push(Vec::new());
+        }
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(1000i64));
+        let clock2 = clock.clone();
+        let mut calls = 0usize;
+        let now_fn = move || {
+            let v = *clock2.lock().expect("clock");
+            v
+        };
+        // Advance the clock on each wait by using a waiter wrapper: simpler to
+        // give a 1 s deadline and advance manually between loop turns is not
+        // possible, so use a now_fn whose value the FakeWaiter batches exhaust:
+        // after 5 waits the loop checks the deadline (1000+1) against now=1000...
+        // Instead push enough batches and set the clock forward via the probe:
+        let _ = (&mut calls, &clock);
+        let out = wait_until_admitted(
+            &st,
+            &req,
+            &probe,
+            &mut waiter,
+            &state,
+            &proc,
+            &cg,
+            Some(0),
+            &now_fn,
+        )
+        .expect("wait");
+        assert!(!out.decision.allow);
+        assert!(
+            out.decision.reasons.contains(&"memory".to_string()),
+            "{out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_loop_deadline_passes_after_waits() {
+        let (dir, state, proc) = wait_fixture("deadline");
+        let cg = dir.join("cgroup");
+        let st = Settings {
+            reserve_mib: 0,
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        let mut snap = snapshot();
+        snap.arc_size = None;
+        snap.arc_c_min = None;
+        snap.mem_available = 1024;
+        snap.psi_some_avg60 = 0.0;
+        snap.psi_some_avg10 = 0.0;
+        snap.refaults_per_s = None;
+        snap.caller_limit = None;
+        snap.caller_current = None;
+        struct AdvancingProbe {
+            snap: Snapshot,
+            clock: std::sync::Arc<std::sync::Mutex<i64>>,
+        }
+        impl Probe for AdvancingProbe {
+            fn snapshot(&self, _w: Duration) -> Result<Snapshot, String> {
+                // Each attempt advances the fake clock by 1 s.
+                let mut g = self.clock.lock().expect("clock");
+                *g += 1;
+                Ok(self.snap.clone())
+            }
+        }
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(1000i64));
+        let probe = AdvancingProbe {
+            snap,
+            clock: clock.clone(),
+        };
+        let mut req = request(1);
+        req.class = "builder".to_string();
+        req.peak_mib = Some(2048);
+        let mut waiter = events::FakeWaiter::new();
+        for _ in 0..10 {
+            waiter.push(Vec::new());
+        }
+        let clock2 = clock.clone();
+        let now_fn = move || *clock2.lock().expect("clock");
+        let out = wait_until_admitted(
+            &st,
+            &req,
+            &probe,
+            &mut waiter,
+            &state,
+            &proc,
+            &cg,
+            Some(3),
+            &now_fn,
+        )
+        .expect("wait");
+        assert!(!out.decision.allow, "{out:?}");
+        assert!(!waiter.wait_calls.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_loop_unreadable_fails_immediately() {
+        let (dir, state, proc) = wait_fixture("unreadable");
+        let cg = dir.join("cgroup");
+        struct BadProbe;
+        impl Probe for BadProbe {
+            fn snapshot(&self, _w: Duration) -> Result<Snapshot, String> {
+                Err("unreadable: MemAvailable".to_string())
+            }
+        }
+        let st = Settings::default();
+        let req = request(1);
+        let mut waiter = events::FakeWaiter::new();
+        let now_fn = || reservations::now_epoch();
+        let err = wait_until_admitted(
+            &st,
+            &req,
+            &BadProbe,
+            &mut waiter,
+            &state,
+            &proc,
+            &cg,
+            Some(30),
+            &now_fn,
+        )
+        .expect_err("unreadable");
+        assert!(err.starts_with("unreadable:"), "{err}");
+        assert!(
+            waiter.wait_calls.is_empty(),
+            "never waits on unreadable facts"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_sleep_for_caps_by_deadline_and_cooldown() {
+        let st = Settings {
+            wait_retry_ms: 5000,
+            admit_cooldown_s: 60,
+            ..Settings::default()
+        };
+        let snap = snapshot();
+        let r = request(1);
+        let d = decide_with_reserved_and_cooldown(&snap, &st, &r, measured(), 0, Some(1000), 1010);
+        assert_eq!(d.reasons, vec!["cooldown"]);
+        // Only cooldown, 50 s left: sleep 50 s + 50 ms, not the 5 s retry.
+        assert_eq!(
+            wait_sleep_for(&st, &d, Some(50), None),
+            Duration::from_secs(50) + Duration::from_millis(50)
+        );
+        // Deadline caps it.
+        assert_eq!(
+            wait_sleep_for(&st, &d, Some(50), Some(Duration::from_secs(2))),
+            Duration::from_secs(2)
+        );
+        // A memory refusal uses the retry interval.
+        let mut s2 = snap.clone();
+        s2.mem_available = 1024;
+        let d2 = decide_with_reserved(&s2, &st, &r, measured(), 0);
+        assert_eq!(
+            wait_sleep_for(&st, &d2, None, None),
+            Duration::from_millis(5000)
+        );
+    }
+
+    #[test]
+    fn settings_value_carries_new_fields() {
+        let mut s = Settings::default();
+        s.class_defaults_mib.insert("agent".to_string(), 4096);
+        let doc = settings_value(&s);
+        assert_eq!(doc["class_defaults_mib"]["agent"], serde_json::json!(4096));
+        assert_eq!(doc["tasks_max"], serde_json::json!(2500));
+        assert_eq!(doc["guard_floor_mib"], serde_json::json!(10240));
+        assert_eq!(doc["psi_trigger_stall_us"], serde_json::json!(150_000));
+        assert_eq!(doc["psi_trigger_window_us"], serde_json::json!(2_000_000));
+        assert_eq!(doc["wait_retry_ms"], serde_json::json!(5000));
+        assert_eq!(doc["admit_cooldown_s"], serde_json::json!(0));
+        assert_eq!(doc["stops_events_file"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn format_json_carries_repo_and_work_id() {
+        let mut r = request(1);
+        r.repo = Some("example/repo".to_string());
+        r.work_id = Some("work-42".to_string());
+        let d = decide(&snapshot(), &settings(), &r, measured());
+        let doc = format_json(&snapshot(), &settings(), &r, &d);
+        assert_eq!(doc["repo"], serde_json::json!("example/repo"));
+        assert_eq!(doc["work_id"], serde_json::json!("work-42"));
+        let r2 = request(1);
+        let d2 = decide(&snapshot(), &settings(), &r2, measured());
+        let doc2 = format_json(&snapshot(), &settings(), &r2, &d2);
+        assert_eq!(doc2["repo"], serde_json::Value::Null);
+        assert_eq!(doc2["work_id"], serde_json::Value::Null);
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub struct ClassPeaks {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Peaks {
     pub classes: std::collections::BTreeMap<String, ClassPeaks>,
+    /// Per-repository peaks: `repo -> class -> ClassPeaks`. Optional in the file;
+    /// absent (older files) means empty.
+    pub repo_classes:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, ClassPeaks>>,
 }
 
 /// The current time as a UTC ISO-8601 string (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -52,51 +56,76 @@ pub fn format_iso8601_utc(secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn parse_class_peaks_map(value: &Value) -> Option<std::collections::BTreeMap<String, ClassPeaks>> {
+    let obj = value.as_object()?;
+    let mut out = std::collections::BTreeMap::new();
+    for (name, entry) in obj {
+        let entry = entry.as_object()?;
+        let arr = entry.get("peaks_kib")?.as_array()?;
+        let mut peaks_kib = Vec::new();
+        for v in arr {
+            peaks_kib.push(v.as_u64()?);
+        }
+        let updated = entry
+            .get("updated")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.insert(name.clone(), ClassPeaks { peaks_kib, updated });
+    }
+    Some(out)
+}
+
+fn class_peaks_map_value(map: &std::collections::BTreeMap<String, ClassPeaks>) -> Value {
+    let mut classes = Map::new();
+    for (name, peaks) in map {
+        let arr: Vec<Value> = peaks.peaks_kib.iter().map(|k| Value::from(*k)).collect();
+        let mut entry = Map::new();
+        entry.insert("peaks_kib".to_string(), Value::Array(arr));
+        entry.insert("updated".to_string(), Value::String(peaks.updated.clone()));
+        classes.insert(name.clone(), Value::Object(entry));
+    }
+    Value::Object(classes)
+}
+
 impl Peaks {
     /// Parse `peaks.json` content; `None` when it is not the shape we write (corrupt).
     pub fn parse(content: &str) -> Option<Peaks> {
         let doc: Value = serde_json::from_str(content).ok()?;
         let obj = doc.as_object()?;
-        let classes = obj.get("classes")?.as_object()?;
-        let mut out = Peaks::default();
-        for (name, entry) in classes {
-            let entry = entry.as_object()?;
-            let arr = entry.get("peaks_kib")?.as_array()?;
-            let mut peaks_kib = Vec::new();
-            for v in arr {
-                peaks_kib.push(v.as_u64()?);
+        let classes = obj.get("classes")?;
+        let mut out = Peaks {
+            classes: parse_class_peaks_map(classes)?,
+            repo_classes: std::collections::BTreeMap::new(),
+        };
+        if let Some(repo_classes) = obj.get("repo_classes") {
+            let repos = repo_classes.as_object()?;
+            for (repo, entry) in repos {
+                out.repo_classes
+                    .insert(repo.clone(), parse_class_peaks_map(entry)?);
             }
-            let updated = entry
-                .get("updated")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            out.classes
-                .insert(name.clone(), ClassPeaks { peaks_kib, updated });
         }
         Some(out)
     }
 
     /// The JSON document this state is written as.
     pub fn to_value(&self) -> Value {
-        let mut classes = Map::new();
-        for (name, peaks) in &self.classes {
-            let arr: Vec<Value> = peaks.peaks_kib.iter().map(|k| Value::from(*k)).collect();
-            let mut entry = Map::new();
-            entry.insert("peaks_kib".to_string(), Value::Array(arr));
-            entry.insert("updated".to_string(), Value::String(peaks.updated.clone()));
-            classes.insert(name.clone(), Value::Object(entry));
-        }
         let mut root = Map::new();
-        root.insert("classes".to_string(), Value::Object(classes));
+        root.insert("classes".to_string(), class_peaks_map_value(&self.classes));
+        if !self.repo_classes.is_empty() {
+            let mut repos = Map::new();
+            for (repo, map) in &self.repo_classes {
+                repos.insert(repo.clone(), class_peaks_map_value(map));
+            }
+            root.insert("repo_classes".to_string(), Value::Object(repos));
+        }
         Value::Object(root)
     }
 
     /// The measured peak of a class: the largest of its last `peak_window` recorded runs,
     /// multiplied by `peak_margin_percent`. Returns `(kib_with_margin, runs)` where `runs` is
     /// how many recorded peaks the largest was taken over (the kept window).
-    pub fn measured(&self, class: &str, settings: &Settings) -> Option<(u64, usize)> {
-        let entry = self.classes.get(class)?;
+    fn measured_entry(entry: &ClassPeaks, settings: &Settings) -> Option<(u64, usize)> {
         if entry.peaks_kib.is_empty() {
             return None;
         }
@@ -115,10 +144,38 @@ impl Peaks {
         Some((with_margin.max(1), kept.len()))
     }
 
-    /// Append one recorded peak for a class, keeping the last `peak_window`, and stamp it.
-    pub fn record(&mut self, class: &str, peak_kib: u64, settings: &Settings, updated: String) {
+    pub fn measured(&self, class: &str, settings: &Settings) -> Option<(u64, usize)> {
+        let entry = self.classes.get(class)?;
+        Self::measured_entry(entry, settings)
+    }
+
+    /// The measured peak for `(class, repo)`: the repository's own recorded peaks
+    /// when the repository has any for the class, otherwise the class-wide peaks.
+    pub fn measured_for(
+        &self,
+        class: &str,
+        repo: Option<&str>,
+        settings: &Settings,
+    ) -> Option<(u64, usize)> {
+        if let Some(repo) = repo.filter(|r| !r.is_empty()) {
+            if let Some(entry) = self.repo_classes.get(repo).and_then(|m| m.get(class)) {
+                if let Some(got) = Self::measured_entry(entry, settings) {
+                    return Some(got);
+                }
+            }
+        }
+        self.measured(class, settings)
+    }
+
+    fn record_into(
+        map: &mut std::collections::BTreeMap<String, ClassPeaks>,
+        key: &str,
+        peak_kib: u64,
+        settings: &Settings,
+        updated: &str,
+    ) {
         let window = settings.peak_window.max(1);
-        let entry = self.classes.entry(class.to_string()).or_insert(ClassPeaks {
+        let entry = map.entry(key.to_string()).or_insert(ClassPeaks {
             peaks_kib: Vec::new(),
             updated: String::new(),
         });
@@ -127,7 +184,29 @@ impl Peaks {
             let drop = entry.peaks_kib.len() - window;
             entry.peaks_kib.drain(..drop);
         }
-        entry.updated = updated;
+        entry.updated = updated.to_string();
+    }
+
+    /// Append one recorded peak for a class, keeping the last `peak_window`, and stamp it.
+    pub fn record(&mut self, class: &str, peak_kib: u64, settings: &Settings, updated: String) {
+        self.record_for(class, None, peak_kib, settings, updated);
+    }
+
+    /// Append one recorded peak for a class — always class-wide, and also under
+    /// `repo` when one is given (non-empty) — keeping the last `peak_window`.
+    pub fn record_for(
+        &mut self,
+        class: &str,
+        repo: Option<&str>,
+        peak_kib: u64,
+        settings: &Settings,
+        updated: String,
+    ) {
+        Self::record_into(&mut self.classes, class, peak_kib, settings, &updated);
+        if let Some(repo) = repo.filter(|r| !r.is_empty()) {
+            let map = self.repo_classes.entry(repo.to_string()).or_default();
+            Self::record_into(map, class, peak_kib, settings, &updated);
+        }
     }
 }
 
@@ -159,6 +238,17 @@ pub fn record_and_save(
     peak_kib: u64,
     settings: &Settings,
 ) -> Result<(), String> {
+    record_and_save_for(state_dir, class, None, peak_kib, settings)
+}
+
+/// Append `peak_kib` to `class` (and to `repo` when given) in the state file.
+pub fn record_and_save_for(
+    state_dir: &Path,
+    class: &str,
+    repo: Option<&str>,
+    peak_kib: u64,
+    settings: &Settings,
+) -> Result<(), String> {
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("cannot create state directory {}: {e}", state_dir.display()))?;
     let lock_path = state_dir.join("peaks.lock");
@@ -172,7 +262,7 @@ pub fn record_and_save(
         .lock()
         .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
     let mut peaks = load(state_dir);
-    peaks.record(class, peak_kib, settings, utc_now_iso8601());
+    peaks.record_for(class, repo, peak_kib, settings, utc_now_iso8601());
     let result = save(state_dir, &peaks);
     drop(lock_file);
     result
@@ -391,6 +481,75 @@ mod tests {
         }
         expected.sort_unstable();
         assert_eq!(sorted, expected);
+    }
+
+    #[test]
+    fn repo_classes_round_trip_and_bad_shapes() {
+        let text = r#"{"classes": {"builder": {"peaks_kib": [100], "updated": "t0"}}, "repo_classes": {"example/repo": {"builder": {"peaks_kib": [200, 300], "updated": "t1"}}}}"#;
+        let p = Peaks::parse(text).expect("parse");
+        assert_eq!(
+            p.repo_classes["example/repo"]["builder"].peaks_kib,
+            vec![200, 300]
+        );
+        let again = Peaks::parse(&p.to_value().to_string()).expect("reparse");
+        assert_eq!(again, p);
+        // missing repo_classes is an empty map (old files)
+        let old =
+            Peaks::parse(r#"{"classes": {"b": {"peaks_kib": [1], "updated": ""}}}"#).expect("old");
+        assert!(old.repo_classes.is_empty());
+        assert_eq!(Peaks::parse(&old.to_value().to_string()).expect("rt"), old);
+        // malformed repo_classes is corrupt
+        assert_eq!(Peaks::parse(r#"{"classes": {}, "repo_classes": []}"#), None);
+        assert_eq!(
+            Peaks::parse(r#"{"classes": {}, "repo_classes": {"r": []}}"#),
+            None
+        );
+        assert_eq!(
+            Peaks::parse(r#"{"classes": {}, "repo_classes": {"r": {"b": {}}}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn measured_for_prefers_repo_then_class() {
+        let s = Settings::default();
+        let mut p = Peaks::default();
+        p.record("builder", 1000, &s, "t".into());
+        p.record_for("builder", Some("example/repo"), 4000, &s, "t".into());
+        // repo ran once at 4000 -> 4800 with margin; other repo falls back to class.
+        assert_eq!(
+            p.measured_for("builder", Some("example/repo"), &s),
+            Some((4800, 1))
+        );
+        assert_eq!(
+            p.measured_for("builder", Some("example/other"), &s),
+            Some((4800, 2))
+        );
+        assert_eq!(p.measured_for("builder", None, &s), Some((4800, 2)));
+        // record_for also recorded class-wide: two class runs (1000, 4000).
+        assert_eq!(p.classes["builder"].peaks_kib, vec![1000, 4000]);
+        assert_eq!(
+            p.repo_classes["example/repo"]["builder"].peaks_kib,
+            vec![4000]
+        );
+    }
+
+    #[test]
+    fn record_and_save_for_populates_both_scopes() {
+        let t = TempDir::new("reposave");
+        let state = t.path().join("state");
+        let s = Settings::default();
+        record_and_save_for(&state, "compile", Some("example/repo"), 2048, &s).expect("record");
+        record_and_save(&state, "compile", 1024, &s).expect("record class");
+        let p = load(&state);
+        assert_eq!(p.classes["compile"].peaks_kib, vec![2048, 1024]);
+        assert_eq!(
+            p.repo_classes["example/repo"]["compile"].peaks_kib,
+            vec![2048]
+        );
+        let text = std::fs::read_to_string(state_path(&state)).expect("file");
+        assert!(text.contains("repo_classes"), "{text}");
+        assert!(text.contains("example/repo"), "{text}");
     }
 
     #[test]

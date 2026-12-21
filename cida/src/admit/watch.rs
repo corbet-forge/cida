@@ -910,6 +910,7 @@ mod tests {
                 &self.state,
                 &reservations::Reservations {
                     boot_id: "boot-test".to_string(),
+                    last_admitted_at: None,
                     items,
                 },
             )
@@ -1374,6 +1375,7 @@ mod tests {
                 &state2,
                 &reservations::Reservations {
                     boot_id: "boot-test".to_string(),
+                    last_admitted_at: None,
                     items: Vec::new(),
                 },
             )

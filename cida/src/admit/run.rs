@@ -21,7 +21,10 @@ use crate::admit::probe::{parse_proc_self_cgroup, Probe};
 use crate::admit::reservations::{self, ResState};
 use crate::admit::units::{SystemctlUnits, Units as _};
 use crate::admit::Request;
-use crate::admit::{decide_with_reserved, format_json, format_text, resolve_peak, Settings};
+use crate::admit::{
+    cooldown_remaining, decide_with_reserved_and_cooldown, format_json, format_text,
+    is_transient_reason, resolve_peak, Settings,
+};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -65,10 +68,86 @@ pub struct RunToEnter {
     pub current_exe: PathBuf,
     pub command: Vec<String>,
     pub enter_extra: Vec<String>,
+    /// Block until admitted (see `admit --wait`).
+    pub wait: bool,
+    /// Optional bound, in seconds, on the blocking wait.
+    pub wait_timeout_s: Option<u64>,
 }
 
 /// The gate + scope start of `cida admit run`. `on_pending` prints the verdict line; the
 /// caller prints according to `--json`.
+///
+/// With `opts.wait`, a transient refusal (memory, pressure, refaults, swapping,
+/// caller-limit, cooldown) waits on `waiter` OUTSIDE the reservations lock and
+/// retries; the decision and `push_pending` stay in one critical section on every
+/// attempt (`run_scope_attempt`). A non-transient refusal returns at once (exit 3).
+/// The production `run_scope` injects a real inotify waiter; tests inject a fake.
+pub fn run_scope_with_waiter(
+    settings: &Settings,
+    request: &Request,
+    probe_impl: &dyn Probe,
+    opts: &RunToEnter,
+    id_out: &mut Option<String>,
+    waiter: &mut dyn crate::admit::events::Waiter,
+) -> i32 {
+    if !opts.wait {
+        return run_scope_once(settings, request, probe_impl, opts, id_out);
+    }
+    let _ = std::fs::create_dir_all(&opts.state_dir);
+    let _ = waiter.add_watch(&opts.state_dir);
+    let boot_id = reservations::current_boot_id(&opts.proc_root);
+    let deadline_epoch = opts
+        .wait_timeout_s
+        .map(|s| reservations::now_epoch().saturating_add(s as i64));
+    loop {
+        match run_scope_attempt(settings, request, probe_impl, opts, id_out) {
+            AttemptOutcome::Done(code) => return code,
+            AttemptOutcome::Refused { reasons } => {
+                let transient =
+                    !reasons.is_empty() && reasons.iter().all(|r| is_transient_reason(r));
+                if !transient {
+                    return 3;
+                }
+                let now = reservations::now_epoch();
+                let remaining_timeout = match deadline_epoch {
+                    Some(dl) => {
+                        let left = dl.saturating_sub(now);
+                        if left <= 0 {
+                            return 3;
+                        }
+                        Some(std::time::Duration::from_secs(left as u64))
+                    }
+                    None => None,
+                };
+                let peeked = reservations::peek_reservations(&opts.state_dir, &boot_id);
+                let cooldown_left = cooldown_remaining(settings, peeked.last_admitted_at, now);
+                let only_cooldown = reasons.len() == 1 && reasons[0] == "cooldown";
+                let sleep_for = {
+                    let mut d = std::time::Duration::from_millis(settings.wait_retry_ms);
+                    if only_cooldown {
+                        if let Some(rem) = cooldown_left {
+                            if rem > 0 {
+                                d = std::time::Duration::from_secs(rem as u64)
+                                    + std::time::Duration::from_millis(50);
+                            }
+                        }
+                    }
+                    match remaining_timeout {
+                        Some(rem) => d.min(rem),
+                        None => d,
+                    }
+                };
+                match waiter.wait(Some(sleep_for)) {
+                    Ok(_) => {}
+                    Err(_) => return 3,
+                }
+            }
+        }
+    }
+}
+
+/// Production `run_scope`: real inotify waiter (a silent fallback to one attempt
+/// when inotify cannot be created).
 pub fn run_scope(
     settings: &Settings,
     request: &Request,
@@ -76,17 +155,33 @@ pub fn run_scope(
     opts: &RunToEnter,
     id_out: &mut Option<String>,
 ) -> i32 {
+    match crate::admit::events::InotifyWaiter::new() {
+        Ok(mut w) => run_scope_with_waiter(settings, request, probe_impl, opts, id_out, &mut w),
+        Err(_) => run_scope_once(settings, request, probe_impl, opts, id_out),
+    }
+}
+
+enum AttemptOutcome {
+    Done(i32),
+    Refused { reasons: Vec<String> },
+}
+
+/// One gate attempt: snapshot before the lock, decide + `push_pending` under one
+/// lock (with the cooldown), then — only when admitted — spawn the scope.
+/// Returns the final exit code when the attempt decides the run, or the refusal
+/// reasons for the wait loop to classify.
+fn run_scope_attempt(
+    settings: &Settings,
+    request: &Request,
+    probe_impl: &dyn Probe,
+    opts: &RunToEnter,
+    id_out: &mut Option<String>,
+) -> AttemptOutcome {
     let now = reservations::now_epoch();
     let state_dir = &opts.state_dir;
     let boot_id = reservations::current_boot_id(&opts.proc_root);
     let owner_uid = reservations::self_uid(&opts.proc_root);
-
-    // The snapshot (which SLEEPS `refault_window_ms` between two counter reads) is taken
-    // BEFORE the reservations lock: the critical section below contains no sleep and no
-    // process spawn, so a concurrent start never waits out another start's refault window.
     let snapshot_result = probe_impl.snapshot(settings.window_pub());
-
-    // The decision + reservation is ONE critical section under the reservations lock.
     let mut verdict: Option<(bool, u64, u64, Vec<String>, serde_json::Value, String)> = None;
     let result = reservations::with_reservations(state_dir, &boot_id, |res| {
         let _changed = reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
@@ -107,7 +202,15 @@ pub fn run_scope(
         };
         let state = peaks::load(state_dir);
         let peak = resolve_peak(request, settings, &state);
-        let decision = decide_with_reserved(&snapshot, settings, request, peak, reserved);
+        let decision = decide_with_reserved_and_cooldown(
+            &snapshot,
+            settings,
+            request,
+            peak,
+            reserved,
+            res.last_admitted_at,
+            now,
+        );
         let stop_kib = if settings
             .stoppable_classes
             .iter()
@@ -120,9 +223,6 @@ pub fn run_scope(
         };
         let mut new_id: Option<String> = None;
         if decision.allow && decision.granted >= 1 {
-            // The same pending-reservation construction the library `reserve`
-            // uses (`push_pending`), inside this same critical section, so the
-            // decision and the push stay under one lock.
             new_id = Some(reservations::push_pending(
                 res,
                 &request.class,
@@ -147,14 +247,13 @@ pub fn run_scope(
     });
     if let Err(e) = result {
         eprintln!("cida admit: {e}");
-        return 1;
+        return AttemptOutcome::Done(1);
     }
-    let Some((allow, _peak_kib, stop_kib, _reasons, doc, text)) = verdict else {
-        return 1;
+    let Some((allow, _peak_kib, stop_kib, reasons, doc, text)) = verdict else {
+        return AttemptOutcome::Done(1);
     };
     if request.json {
         if doc.is_null() {
-            // Unreadable snapshot: same fail-closed shape as the gate.
             print_json_refusal(request, settings, text);
         } else {
             eprintln!("{}", insert_run_fields(&doc, id_out.as_deref()));
@@ -168,15 +267,12 @@ pub fn run_scope(
         }
     }
     if !allow {
-        // Gate refusal of `admit run`: exit 3, nothing started.
-        return 3;
+        return AttemptOutcome::Refused { reasons };
     }
     let Some(id) = id_out.clone() else {
-        return 1;
+        return AttemptOutcome::Done(1);
     };
     let unit = reservations::unit_for(&id);
-
-    // Spawn systemd-run. Fail closed: no scope, no start.
     let exe = opts.current_exe.clone();
     let mut cmd = Command::new(&opts.systemd_run);
     cmd.args([
@@ -187,9 +283,6 @@ pub fn run_scope(
         &format!("--unit={unit}"),
     ])
     .arg(format!("--description=cida admit {id} ({})", request.class));
-    if request.json {
-        // keep stdout for the verdict JSON; the scope's output still inherits stdio
-    }
     if stop_kib > 0 {
         cmd.arg(format!(
             "--property=MemoryHigh={}",
@@ -214,7 +307,7 @@ pub fn run_scope(
                 "cida admit: cannot spawn {}: {e}; the command was not started (fail closed)",
                 opts.systemd_run
             );
-            return 1;
+            return AttemptOutcome::Done(1);
         }
     };
     let code = match child.wait() {
@@ -225,11 +318,6 @@ pub fn run_scope(
             1
         }
     };
-    // Did systemd-run ever start the scope? If our reservation is still `pending`,
-    // `enter` never ran: the scope could not be started, and systemd-run's exit status
-    // must not masquerade as the command's. Exit 5 for that case. If it is armed (enter
-    // armed it and removes it at the end) or already gone, the normal case, the
-    // command's status passes through unchanged.
     let still_pending =
         match reservations::with_reservations(state_dir, &boot_id, |res| match res.find(&id) {
             Some(r) => {
@@ -249,9 +337,24 @@ pub fn run_scope(
         };
     if still_pending {
         eprintln!("cida admit: the scope could not be started (systemd-run exited {code})");
-        return 5;
+        return AttemptOutcome::Done(5);
     }
-    code
+    AttemptOutcome::Done(code)
+}
+
+pub fn run_scope_once(
+    settings: &Settings,
+    request: &Request,
+    probe_impl: &dyn Probe,
+    opts: &RunToEnter,
+    id_out: &mut Option<String>,
+) -> i32 {
+    // One-shot and unreadable-prints-same behaviour are preserved by delegating to
+    // the attempt; a refusal is exit 3 here (no wait).
+    match run_scope_attempt(settings, request, probe_impl, opts, id_out) {
+        AttemptOutcome::Done(code) => code,
+        AttemptOutcome::Refused { .. } => 3,
+    }
 }
 
 fn insert_run_fields(doc: &serde_json::Value, id: Option<&str>) -> String {
@@ -283,6 +386,8 @@ fn print_json_refusal(request: &Request, settings: &Settings, text: String) {
         "floored": false,
         "reasons": [text],
         "class": request.class,
+        "repo": match &request.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
+        "work_id": match &request.work_id { Some(w) => serde_json::json!(w), None => serde_json::Value::Null },
         "peak_source": "unmeasured",
         "peak_runs": serde_json::Value::Null,
         "peak_kib": 0,
@@ -501,6 +606,8 @@ mod tests {
                 cgroup: None,
                 state_dir: self.state.clone(),
                 json: false,
+                repo: None,
+                work_id: None,
                 reserved_kib: 0,
             }
         }
@@ -514,6 +621,8 @@ mod tests {
                 current_exe: PathBuf::from("/bin/true"),
                 command: vec!["/bin/true".to_string()],
                 enter_extra: Vec::new(),
+                wait: false,
+                wait_timeout_s: None,
             }
         }
     }
@@ -568,6 +677,121 @@ mod tests {
             }
             Ok(self.snapshot.clone())
         }
+    }
+
+    #[test]
+    fn run_wait_refuses_then_starts_when_budget_clears() {
+        // Budget for one 2 MiB peak; a pending reservation eats it first.
+        // The probe clears it on its second call (modelling reservations.json
+        // changing while the waiter slept), so attempt 2 admits and the fake
+        // systemd-run (missing binary) fails closed with exit 1 — but only
+        // after the gate admitted, proving the wait loop retried.
+        let w = World::new("waitclear");
+        let settings = Settings {
+            reserve_mib: 0,
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        let boot = w.boot();
+        let now = reservations::now_epoch();
+        reservations::with_reservations(&w.state, &boot, |res| {
+            reservations::push_pending(res, "builder", 4 * 1024 * 1024, 0, w.uid(), &boot, now);
+        })
+        .expect("seed");
+        struct ClearingProbe {
+            snap: Snapshot,
+            state: PathBuf,
+            boot: String,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl Probe for ClearingProbe {
+            fn snapshot(&self, _w: std::time::Duration) -> Result<Snapshot, String> {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                    let peeked = reservations::peek_reservations(&self.state, &self.boot);
+                    if let Some(first) = peeked.items.first() {
+                        let _ = reservations::remove_id(&self.state, &self.boot, &first.id.clone());
+                    }
+                }
+                Ok(self.snap.clone())
+            }
+        }
+        let mut s = snap();
+        s.mem_available = 4 * 1024 * 1024;
+        let probe = ClearingProbe {
+            snap: s,
+            state: w.state.clone(),
+            boot: boot.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut req = w.request();
+        req.peak_mib = Some(2048);
+        let mut opts = w.opts("/nonexistent-systemd-run-binary-xyz");
+        opts.wait = true;
+        opts.wait_timeout_s = Some(30);
+        let mut waiter = crate::admit::events::FakeWaiter::new();
+        waiter.push(vec![crate::admit::events::Event {
+            path: w.state.join("reservations.json"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: true,
+            delete: false,
+            close_write: true,
+        }]);
+        let mut id_out: Option<String> = None;
+        let code = run_scope_with_waiter(&settings, &req, &probe, &opts, &mut id_out, &mut waiter);
+        // Missing systemd-run after a successful admission: fail closed, exit 1.
+        assert_eq!(code, 1, "admission on attempt 2 reaches the spawn step");
+        assert_eq!(
+            waiter.wait_calls.len(),
+            1,
+            "exactly one wait between attempts"
+        );
+        assert!(id_out.is_some(), "attempt 2 reserved");
+    }
+
+    #[test]
+    fn run_wait_times_out_with_exit_3() {
+        let w = World::new("waittimeout");
+        let settings = Settings {
+            reserve_mib: 0,
+            wait_retry_ms: 50,
+            ..Settings::default()
+        };
+        let mut s = snap();
+        s.mem_available = 1024; // never fits
+        let probe = crate::admit::probe::FixedProbe { snapshot: s };
+        let req = w.request();
+        let mut opts = w.opts("/nonexistent-systemd-run-binary-xyz");
+        opts.wait = true;
+        opts.wait_timeout_s = Some(0);
+        let mut waiter = crate::admit::events::FakeWaiter::new();
+        let mut id_out: Option<String> = None;
+        let code = run_scope_with_waiter(&settings, &req, &probe, &opts, &mut id_out, &mut waiter);
+        assert_eq!(code, 3, "wait timeout is the gate refusal exit");
+        assert!(id_out.is_none());
+    }
+
+    #[test]
+    fn run_wait_unreadable_fails_at_once_with_exit_3() {
+        let w = World::new("waitunreadable");
+        struct BadProbe;
+        impl Probe for BadProbe {
+            fn snapshot(&self, _w: std::time::Duration) -> Result<Snapshot, String> {
+                Err("unreadable: MemAvailable".to_string())
+            }
+        }
+        let settings = Settings::default();
+        let req = w.request();
+        let mut opts = w.opts("/nonexistent-systemd-run-binary-xyz");
+        opts.wait = true;
+        opts.wait_timeout_s = Some(30);
+        let mut waiter = crate::admit::events::FakeWaiter::new();
+        let mut id_out: Option<String> = None;
+        let code =
+            run_scope_with_waiter(&settings, &req, &BadProbe, &opts, &mut id_out, &mut waiter);
+        assert_eq!(code, 3);
+        assert!(waiter.wait_calls.is_empty(), "no wait on unreadable facts");
     }
 
     #[test]
@@ -636,6 +860,7 @@ mod tests {
             &w.state,
             &reservations::Reservations {
                 boot_id: w.boot(),
+                last_admitted_at: None,
                 items: vec![reservations::Reservation {
                     id: id.clone(),
                     class: "builder".to_string(),
@@ -746,6 +971,7 @@ mod tests {
             &w.state,
             &reservations::Reservations {
                 boot_id: w.boot(),
+                last_admitted_at: None,
                 items: vec![reservations::Reservation {
                     id: id.clone(),
                     class: "builder".to_string(),
@@ -833,6 +1059,7 @@ mod tests {
             &w.state,
             &reservations::Reservations {
                 boot_id: w.boot(),
+                last_admitted_at: None,
                 items: vec![reservations::Reservation {
                     id: id.clone(),
                     class: "builder".to_string(),

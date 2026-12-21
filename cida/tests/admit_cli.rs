@@ -394,3 +394,263 @@ fn cli_run_creates_own_scope_and_records_peak() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Slice 01 CLI: `--config` data thresholds, per-(kind, repo) peaks learned by
+/// `admit record --repo`, and blocking `admit --wait` unblocking when a
+/// reservation clears (real inotify on the state dir).
+#[test]
+fn cli_config_repo_peaks_and_blocking_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT3: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT3.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!("cida-admit-cli-s01-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-s01-test\n").expect("w");
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+    )
+    .expect("w");
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("vmstat"), "workingset_refault_file 100\n").expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.current"), "1288192\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.max"), "max\n").expect("w");
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let base = |cmd: &mut std::process::Command| {
+        cmd.arg("--proc-root")
+            .arg(&proc)
+            .arg("--cgroup-root")
+            .arg(&cgroup)
+            .arg("--state-dir")
+            .arg(&state);
+    };
+
+    // --config supplies a reserve and a class default; unknown keys fail closed.
+    let cfg = root.join("admit.json");
+    std::fs::write(&cfg, "{\"reserve_mib\": 2048, \"class_defaults_mib\": {\"compile\": 1024}, \"wait_retry_ms\": 50}\n").expect("w");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "admit",
+        "--class",
+        "compile",
+        "--want",
+        "1",
+        "--refault-window-ms",
+        "0",
+        "--json",
+        "--config",
+    ])
+    .arg(&cfg);
+    base(&mut cmd);
+    let out = cmd.output().expect("run");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+    assert_eq!(doc["peak_source"], serde_json::json!("default"));
+    assert_eq!(doc["peak_kib"], serde_json::json!(1024 * 1024));
+    assert_eq!(doc["settings"]["reserve_mib"], serde_json::json!(2048));
+    assert_eq!(
+        doc["settings"]["class_defaults_mib"]["compile"],
+        serde_json::json!(1024)
+    );
+
+    // A config with an unknown key is a usage error naming the key.
+    let bad_cfg = root.join("bad.json");
+    std::fs::write(&bad_cfg, "{\"reserve_mib_typo\": 1}\n").expect("w");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["admit", "--class", "compile", "--config"])
+        .arg(&bad_cfg);
+    base(&mut cmd);
+    let out = cmd.output().expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown config key"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // record --repo learns a per-(kind, repo) peak; admit --repo uses it.
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "admit",
+        "record",
+        "--class",
+        "compile",
+        "--peak-mib",
+        "2048",
+        "--repo",
+        "example/repo",
+    ]);
+    base(&mut cmd);
+    let out = cmd.output().expect("record");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let peaks_text = std::fs::read_to_string(state.join("peaks.json")).expect("peaks");
+    assert!(peaks_text.contains("repo_classes"), "{peaks_text}");
+    assert!(peaks_text.contains("example/repo"), "{peaks_text}");
+
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "admit",
+        "--class",
+        "compile",
+        "--repo",
+        "example/repo",
+        "--work-id",
+        "work-9",
+        "--want",
+        "1",
+        "--refault-window-ms",
+        "0",
+        "--json",
+    ]);
+    base(&mut cmd);
+    let out = cmd.output().expect("run");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["peak_source"], serde_json::json!("measured"));
+    assert_eq!(doc["peak_kib"], serde_json::json!(2048 * 1024 * 120 / 100));
+    assert_eq!(doc["repo"], serde_json::json!("example/repo"));
+    assert_eq!(doc["work_id"], serde_json::json!("work-9"));
+
+    // --wait: hold the budget with a pending 8 GiB reservation over a 4 GiB frame,
+    // then clear it from another thread; inotify on the state dir wakes the waiter.
+    let boot = std::fs::read_to_string(proc.join("sys/kernel/random/boot_id"))
+        .expect("boot")
+        .trim()
+        .to_string();
+    let hold_id = {
+        let hold_path = state.join("reservations.json");
+        let doc = serde_json::json!({
+            "version": 2, "boot_id": boot, "last_admitted_at": serde_json::Value::Null,
+            "reservations": [{
+                "id": "hold-s01", "class": "compile", "peak_kib": 8 * 1024 * 1024,
+                "stop_kib": 0, "owner_uid": 1000, "boot_id": boot,
+                "unit": "cida-admit-hold-s01.scope", "granted_at": 0,
+                "state": "pending", "invocation_id": serde_json::Value::Null,
+                "cgroup": serde_json::Value::Null, "cgroup_inode": serde_json::Value::Null,
+                "armed_at": serde_json::Value::Null
+            }]
+        });
+        std::fs::write(&hold_path, format!("{doc}\n")).expect("hold");
+        "hold-s01".to_string()
+    };
+    std::fs::write(proc.join("meminfo"), "MemAvailable: 2097152 kB\n").expect("w"); // 2 GiB
+    let bin2 = bin.to_string();
+    let proc2 = proc.clone();
+    let state2 = state.clone();
+    let cgroup2 = cgroup.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = hold_id;
+        // Clear reservations the same way `release` does: empty the file.
+        let boot_now =
+            std::fs::read_to_string(proc2.join("sys/kernel/random/boot_id")).unwrap_or_default();
+        let boot_now = boot_now.trim();
+        let doc = serde_json::json!({
+            "version": 2, "boot_id": boot_now, "last_admitted_at": serde_json::Value::Null,
+            "reservations": []
+        });
+        let _ = std::fs::write(state2.join("reservations.json"), format!("{doc}\n"));
+        let _ = (bin2, cgroup2);
+    });
+    let started = std::time::Instant::now();
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "admit",
+        "--class",
+        "compile",
+        "--peak-mib",
+        "512",
+        "--want",
+        "1",
+        "--reserve-mib",
+        "0",
+        "--refault-window-ms",
+        "0",
+        "--json",
+        "--wait",
+        "--wait-timeout-s",
+        "10",
+    ]);
+    base(&mut cmd);
+    let out = cmd.output().expect("wait run");
+    handle.join().expect("clearer");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "the wait blocked until the reservation cleared ({:?})",
+        started.elapsed()
+    );
+
+    // --wait --wait-timeout-s 1 with the budget still held: clean refusal, exit 1.
+    std::fs::write(proc.join("meminfo"), "MemAvailable: 1024 kB\n").expect("w");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "admit",
+        "--class",
+        "compile",
+        "--peak-mib",
+        "512",
+        "--want",
+        "1",
+        "--reserve-mib",
+        "0",
+        "--refault-window-ms",
+        "0",
+        "--json",
+        "--wait",
+        "--wait-timeout-s",
+        "1",
+        "--wait-retry-ms",
+        "50",
+    ]);
+    base(&mut cmd);
+    let out = cmd.output().expect("timeout run");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("refuse"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
