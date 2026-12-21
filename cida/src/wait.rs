@@ -2,8 +2,7 @@
 //!
 //! The port of the generalised `fleet-wait` of cdpl: every fact of the fleet (repository, forge, hosts, addresses) is a setting, from the
 //! environment or from the config file `FLEET_WAIT_CONFIG` (default `${XDG_CONFIG_HOME:-~/.config}/fleet-wait/config`, see [`crate::config`]).
-//! Facts come from processes exactly as before (`git`, `ssh`, `curl`), so a test can put stubs of them on `PATH`. The commands `ci` and
-//! `ci-green` (Actions runs) are not part of this build.
+//! Facts come from processes exactly as before (`git`, `ssh`, `curl`), so a test can put stubs of them on `PATH`.
 //!
 //! Exit codes: 0 ok, 1 timeout or failed gate, 2 usage, missing setting or bad SHA.
 
@@ -11,6 +10,7 @@ use crate::config::Settings;
 use base64::Engine;
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -48,6 +48,8 @@ fn usage_text(timeout: &str, ctx: &str) -> String {
   lock-free <name>         the lock directory FLEET_LOCK_ROOT/<name> is gone
   gate <sha> [context]     forge status is success (context: the argument, else the setting FLEET_GATE_CONTEXT{ctx})
   status                   one-shot summary
+  ci                       one-shot workflow queue health (setting FLEET_CI_WORKFLOW)
+  ci-green [--after <sha>] a FLEET_CI_WORKFLOW run succeeded on a commit containing <sha>
   --version                print `fleet-wait <version>`
 "
     )
@@ -146,12 +148,150 @@ fn collect_revisions(v: &Value, out: &mut Vec<Value>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkflowRun {
+    id: i64,
+    workflow_id: String,
+    status: String,
+    commit_sha: String,
+    created: String,
+    started: String,
+    stopped: String,
+}
+
+fn parse_workflow_runs(body: &str) -> Option<Vec<WorkflowRun>> {
+    let doc: Value = serde_json::from_str(body).ok()?;
+    let arr = doc.get("workflow_runs")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object()?;
+        let id = obj.get("id")?.as_i64()?;
+        let workflow_id = obj.get("workflow_id")?.as_str()?.to_string();
+        let status = obj.get("status")?.as_str()?.to_string();
+        let commit_sha = obj
+            .get("commit_sha")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| obj.get("head_sha").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let created = obj
+            .get("created")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let started = obj
+            .get("started")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let stopped = obj
+            .get("stopped")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.push(WorkflowRun {
+            id,
+            workflow_id,
+            status,
+            commit_sha,
+            created,
+            started,
+            stopped,
+        });
+    }
+    Some(out)
+}
+
+fn parse_digits_u32(bytes: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (b - b'0') as u32;
+    }
+    Some(v)
+}
+
+/// Parses an RFC 3339 timestamp (`Z`, fractional seconds, or `±HH:MM` / `±HHMM`) to Unix seconds.
+fn parse_rfc3339_unix(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_digits_u32(&b[0..4])? as i64;
+    let month = parse_digits_u32(&b[5..7])?;
+    let day = parse_digits_u32(&b[8..10])?;
+    let hour = parse_digits_u32(&b[11..13])?;
+    let min = parse_digits_u32(&b[14..16])?;
+    let sec = parse_digits_u32(&b[17..19])?;
+
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let mut pos = 19;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac = b[pos..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if frac == 0 {
+            return None;
+        }
+        pos += frac;
+    }
+
+    let offset_secs = match &b[pos..] {
+        [b'Z'] | [b'z'] => 0i64,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
+            let oh = parse_digits_u32(&[*h1, *h2])?;
+            let om = parse_digits_u32(&[*m1, *m2])?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let mag = (oh as i64) * 3600 + (om as i64) * 60;
+            if *sign == b'+' {
+                mag
+            } else {
+                -mag
+            }
+        }
+        _ => return None,
+    };
+
+    // Howard Hinnant's civil-to-days formula.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    Some(days * 86_400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64) - offset_secs)
+}
+
 /// The program: settings and the work.
 pub struct Wait {
     s: Settings,
     conf: String,
     timeout: String,
     poll: Duration,
+    now_override: Option<i64>,
 }
 
 impl Wait {
@@ -175,6 +315,23 @@ impl Wait {
     }
     fn gate_context(&self) -> &str {
         self.s.get("FLEET_GATE_CONTEXT")
+    }
+    fn ci_workflow(&self) -> &str {
+        self.s.get("FLEET_CI_WORKFLOW")
+    }
+    fn current_time(&self) -> i64 {
+        self.now_override.unwrap_or_else(now)
+    }
+    fn valid_workflow(&self) -> Res<&str> {
+        self.need("CI_WORKFLOW", "FLEET_CI_WORKFLOW")?;
+        let wf = self.ci_workflow();
+        if wf
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '&' | '?' | '#'))
+        {
+            return die(format!("bad workflow id '{wf}'"));
+        }
+        Ok(wf)
     }
 
     /// `need NAME`: a setting that must not be empty (the message names the old variable, as before).
@@ -389,6 +546,139 @@ impl Wait {
         Ok("none".to_string())
     }
 
+    /// Bounded Forgejo Actions run listing (`page=1&limit=<n>` with `1 <= limit <= 100`).
+    fn runs(&self, query: &str, limit: usize) -> Option<Vec<WorkflowRun>> {
+        if limit == 0 || limit > 100 {
+            return None;
+        }
+        let path = if query.is_empty() {
+            format!("actions/runs?page=1&limit={limit}")
+        } else {
+            format!("actions/runs?{query}&page=1&limit={limit}")
+        };
+        let body = self.forge_get(&path)?;
+        parse_workflow_runs(&body)
+    }
+
+    fn ci_report(&self, wf: &str) -> i32 {
+        let Some(ok_runs) = self.runs(&format!("workflow_id={wf}&status=success"), 1) else {
+            eprintln!("ci: runs API unreadable");
+            return 1;
+        };
+        let Some(cancelled_runs) = self.runs(&format!("workflow_id={wf}&status=cancelled"), 30)
+        else {
+            eprintln!("ci: runs API unreadable");
+            return 1;
+        };
+        let Some(waiting_runs) = self.runs("status=waiting", 100) else {
+            eprintln!("ci: runs API unreadable");
+            return 1;
+        };
+
+        let mut seen = BTreeSet::new();
+        let all: Vec<WorkflowRun> = ok_runs
+            .into_iter()
+            .chain(cancelled_runs)
+            .chain(waiting_runs)
+            .filter(|r| seen.insert(r.id))
+            .collect();
+
+        let ok = all
+            .iter()
+            .find(|r| r.workflow_id == wf && r.status == "success");
+        let ok_line = match ok {
+            Some(r) => {
+                let (Some(started), Some(stopped)) = (
+                    parse_rfc3339_unix(&r.started),
+                    parse_rfc3339_unix(&r.stopped),
+                ) else {
+                    eprintln!("ci: runs API unreadable");
+                    return 1;
+                };
+                format!(
+                    "last {wf} success: {} {}s at {}",
+                    r.commit_sha,
+                    stopped - started,
+                    r.stopped
+                )
+            }
+            None => format!("last {wf} success: none"),
+        };
+
+        let cancelled = all
+            .iter()
+            .filter(|r| {
+                r.workflow_id == wf && r.status == "cancelled" && ok.is_none_or(|o| r.id > o.id)
+            })
+            .count();
+
+        let waiting: Vec<&WorkflowRun> = all.iter().filter(|r| r.status == "waiting").collect();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in &waiting {
+            *counts.entry(r.workflow_id.as_str()).or_insert(0) += 1;
+        }
+        let waiting_line = if counts.is_empty() {
+            "waiting per workflow: none".to_string()
+        } else {
+            let parts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("waiting per workflow: {}", parts.join(" "))
+        };
+
+        let oldest = waiting.iter().copied().min_by(|a, b| {
+            match (
+                parse_rfc3339_unix(&a.created),
+                parse_rfc3339_unix(&b.created),
+            ) {
+                (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.created.cmp(&b.created)),
+                _ => a.created.cmp(&b.created),
+            }
+        });
+        let oldest_line = match oldest {
+            Some(o) => {
+                let Some(ts) = parse_rfc3339_unix(&o.created) else {
+                    eprintln!("ci: runs API unreadable");
+                    return 1;
+                };
+                let age = self.current_time() - ts;
+                format!("oldest waiting: {} run {} age {age}s", o.workflow_id, o.id)
+            }
+            None => "oldest waiting: none".to_string(),
+        };
+
+        println!("{ok_line}");
+        println!("{wf} cancelled since then: {cancelled}");
+        println!("{waiting_line}");
+        println!("{oldest_line}");
+        0
+    }
+
+    fn c_ci_green(&self, wf: &str, after: Option<&str>) -> Check {
+        let Some(runs) = self.runs(&format!("workflow_id={wf}&status=success"), 10) else {
+            return Check::Keep;
+        };
+        for run in runs {
+            if run.workflow_id != wf || run.status != "success" {
+                continue;
+            }
+            match after {
+                None => {
+                    println!("ci-green: {wf} succeeded on {}", run.commit_sha);
+                    return Check::Done;
+                }
+                Some(a) => {
+                    if is_full_sha(&run.commit_sha) && self.includes(a, &run.commit_sha) {
+                        println!(
+                            "ci-green: {wf} succeeded on {} (contains {a})",
+                            run.commit_sha
+                        );
+                        return Check::Done;
+                    }
+                }
+            }
+        }
+        Check::Keep
+    }
+
     fn wait_loop(&self, mut check: impl FnMut() -> Check) -> i32 {
         let timeout: i64 = self.timeout.parse().unwrap_or(0);
         let end = now() + timeout;
@@ -585,7 +875,7 @@ impl Wait {
         let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
         if matches!(
             cmd,
-            "landed" | "published" | "trained" | "gate" | "status" | "converged"
+            "landed" | "published" | "trained" | "gate" | "status" | "converged" | "ci-green"
         ) {
             self.need("REPO", "FLEET_REPO")?;
         }
@@ -649,6 +939,27 @@ impl Wait {
                 }
                 Ok(self.status())
             }
+            "ci" => {
+                if !args.is_empty() {
+                    return Err(Stop::Usage);
+                }
+                self.need("API", "FLEET_FORGE_API")?;
+                let wf = self.valid_workflow()?.to_string();
+                Ok(self.ci_report(&wf))
+            }
+            "ci-green" => {
+                self.need("API", "FLEET_FORGE_API")?;
+                let wf = self.valid_workflow()?.to_string();
+                let after = match args {
+                    [] => None,
+                    [flag, sha] if flag == "--after" => {
+                        self.fullsha(sha)?;
+                        Some(sha.as_str())
+                    }
+                    _ => return Err(Stop::Usage),
+                };
+                Ok(self.wait_loop(|| self.c_ci_green(&wf, after)))
+            }
             _ => Err(Stop::Usage),
         }
     }
@@ -709,11 +1020,22 @@ pub fn main_with(args: &[String]) -> i32 {
         eprintln!("fleet-wait: FLEET_POLL '{poll_text}' is not a number of seconds");
         return 2;
     };
+    let now_override = match s.get("FLEET_NOW") {
+        "" => None,
+        t => match t.parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                eprintln!("fleet-wait: FLEET_NOW '{t}' is not a Unix timestamp");
+                return 2;
+            }
+        },
+    };
     let w = Wait {
         s,
         conf,
         timeout: timeout.clone(),
         poll: Duration::from_secs_f64(poll),
+        now_override,
     };
     match w.run(cmd, &rest[1..]) {
         Ok(code) => code,
@@ -725,5 +1047,95 @@ pub fn main_with(args: &[String]) -> i32 {
             eprint!("{}", usage_text(&timeout, w.gate_context()));
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rfc3339_utc_offsets_and_leap_days() {
+        assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_unix("1970-01-01t00:00:00z"), Some(0));
+        assert_eq!(parse_rfc3339_unix("2024-02-29T12:34:56Z"), Some(1709210096));
+        assert_eq!(
+            parse_rfc3339_unix("2024-02-29T12:34:56.789Z"),
+            Some(1709210096)
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2024-02-29T14:34:56+02:00"),
+            Some(1709210096)
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2024-02-29T07:34:56-05:00"),
+            Some(1709210096)
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2024-02-29T12:34:56+0000"),
+            Some(1709210096)
+        );
+        assert_eq!(parse_rfc3339_unix("2000-02-29T00:00:00Z"), Some(951782400));
+        assert_eq!(parse_rfc3339_unix("2016-12-31T23:59:60Z"), Some(1483228800));
+    }
+
+    #[test]
+    fn rejects_invalid_rfc3339_inputs() {
+        for bad in [
+            "",
+            "2023-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-00-01T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T00:60:00Z",
+            "2024-01-01T00:00:61Z",
+            "2024-01-01T00:00:00",
+            "2024-01-01T00:00:00.Z",
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00+00:60",
+            "2024-01-01T00:00:00Z trailing",
+            "2024-01-01 00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_unix(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_workflow_runs_and_head_sha_fallback() {
+        let body = r#"{
+            "workflow_runs": [
+                {
+                    "id": 10,
+                    "workflow_id": "ci.yml",
+                    "status": "success",
+                    "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "created": "2026-01-01T00:00:00Z",
+                    "started": "2026-01-01T00:01:00Z",
+                    "stopped": "2026-01-01T00:03:05Z"
+                },
+                {
+                    "id": 11,
+                    "workflow_id": "ci.yml",
+                    "status": "waiting",
+                    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            ]
+        }"#;
+        let runs = parse_workflow_runs(body).expect("valid runs");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].id, 10);
+        assert_eq!(runs[0].commit_sha, "a".repeat(40));
+        assert_eq!(runs[0].started, "2026-01-01T00:01:00Z");
+        assert_eq!(runs[0].stopped, "2026-01-01T00:03:05Z");
+        assert_eq!(runs[1].id, 11);
+        assert_eq!(runs[1].commit_sha, "b".repeat(40));
+        assert_eq!(runs[1].created, "");
+
+        assert_eq!(parse_workflow_runs(r#"{"workflow_runs":[]}"#), Some(vec![]));
+        assert_eq!(parse_workflow_runs(r#"{}"#), None);
+        assert_eq!(parse_workflow_runs(r#"{"workflow_runs":null}"#), None);
+        assert_eq!(parse_workflow_runs("not json"), None);
     }
 }

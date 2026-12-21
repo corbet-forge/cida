@@ -8,3 +8,4 @@ FLEET_TRAIN_HOSTS="alice@node0.example.org alice@node1.example.org alice@node2.e
 FLEET_LOCK_ROOT=$HOME/.local/state/fleet-locks
 FLEET_STATE_DIR=/var/lib/example-receiver
 FLEET_GATE_CONTEXT='ci / verdict (push)'
+FLEET_CI_WORKFLOW=ci.yml

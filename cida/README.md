@@ -37,9 +37,9 @@ fleet-wait [--timeout SEC] trained <sha>           # every train host runs a com
 fleet-wait [--timeout SEC] lock-free <name>        # the lock directory <name> is gone (owner printed while waiting)
 fleet-wait [--timeout SEC] gate <sha> [context]    # forge status success (context: the argument, else `FLEET_GATE_CONTEXT`); fails at once on failure/error
 fleet-wait status                                  # one-shot summary
+fleet-wait ci                                      # one-shot workflow queue health (setting FLEET_CI_WORKFLOW)
+fleet-wait [--timeout SEC] ci-green [--after <sha>] # a FLEET_CI_WORKFLOW run succeeded on a commit containing <sha>
 ```
-
-The commands that read the forge's Actions runs (`ci`, `ci-green`) are not part of this version.
 
 ## admit
 
@@ -171,7 +171,7 @@ a line that is not an assignment is refused). An invented example is [`config.ex
 | Setting | What |
 |---|---|
 | `FLEET_REPO` | the checkout of the source repository whose commits are deployed (fetched, never changed) |
-| `FLEET_FORGE_API` | the forge API base of that repository, `https://<forge>/api/v1/repos/<owner>/<repo>` (gate, status) |
+| `FLEET_FORGE_API` | the forge API base of that repository, `https://<forge>/api/v1/repos/<owner>/<repo>` (gate, status, ci, ci-green) |
 | `FLEET_FORGE_TOKEN_CMD` | a command that prints a read token (run by `bash -c`); it is handed to curl on stdin, never in argv. Empty: anonymous |
 | `FLEET_PUBLISHED_URL` | the signed release pointer (`stable.json`) |
 | `FLEET_HOST_<name>` | the ssh destination of host `<name>` for `converged <name>` |
@@ -179,6 +179,7 @@ a line that is not an assignment is refused). An invented example is [`config.ex
 | `FLEET_STATE_DIR` | required for `converged` and `trained`: the receiver's state directory on the hosts, where `converged-nixos.json` is |
 | `FLEET_LOCK_ROOT` | the directory of named lock directories for `lock-free` |
 | `FLEET_GATE_CONTEXT` | required for `gate` without a context argument and for the gate line of `status`: the status context |
+| `FLEET_CI_WORKFLOW` | required for `ci` and `ci-green`: the Forgejo Actions workflow id (e.g. `ci.yml`) |
 
 ### Reads only, and never as root
 
