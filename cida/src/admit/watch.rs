@@ -392,19 +392,22 @@ impl<'a> Engine<'a> {
     /// `paused_active_swap` with no later `resumed_swap_quiet`. A missing or
     /// unreadable events file starts empty (one log line) — recovery never
     /// fails startup. An entry survives only when a live reservation with
-    /// that id is armed right now and the scope still verifies (the same
+    /// that id is armed right now, the event's unit is that reservation's
+    /// unit, and the scope still verifies (the same
     /// `verify_identity` + `Units::show` checks `resume_paused` applies
-    /// before signalling); a pause for a gone, pending, or unverifiable
-    /// scope is dropped silently (one log line, no event, no signal).
-    /// Recovery itself sends no signal and writes no event — signals happen
-    /// only through the existing resume/pause paths, and recovered entries
-    /// are excluded from re-pause exactly like live ones.
+    /// before signalling); a pause for a gone, pending, mismatched, or
+    /// unverifiable scope is dropped silently (one log line, no event, no
+    /// signal). The stored and later signalled unit is always the verified
+    /// reservation's unit, never the unverified event's. Recovery itself
+    /// sends no signal and writes no event — signals happen only through
+    /// the existing resume/pause paths, and recovered entries are excluded
+    /// from re-pause exactly like live ones.
     pub fn recover_paused(&mut self) {
         let events_path =
             requeue::stops_events_path(&self.watcher.settings, &self.watcher.state_dir);
-        // `read_stop_events` tolerates a missing/corrupt file (it returns
-        // what it can), so an unreadable file also reads as empty here; both
-        // cases start empty with one log line and never fail startup.
+        // A missing file starts empty with one log line; an existing but
+        // unreadable file (permissions, a directory in its place) also
+        // starts empty but logs its error — recovery never fails startup.
         if !events_path.exists() {
             self.log_line(&format!(
                 "cida-guard: no stops events file at {} to recover pauses from; starting with none paused",
@@ -412,7 +415,16 @@ impl<'a> Engine<'a> {
             ));
             return;
         }
-        let events = requeue::read_stop_events(&events_path);
+        let events = match requeue::read_stop_events_result(&events_path) {
+            Ok(events) => events,
+            Err(e) => {
+                self.log_line(&format!(
+                    "cida-guard: cannot read stops events file at {} to recover pauses from ({e}); starting with none paused",
+                    events_path.display()
+                ));
+                return;
+            }
+        };
         let paused_events = requeue::paused_events_by_id(&events);
         if paused_events.is_empty() {
             return;
@@ -430,9 +442,13 @@ impl<'a> Engine<'a> {
         for id in ids {
             let ev = &paused_events[id];
             let res = table.iter().find(|r| &r.id == id);
+            // The event's unit must be the reservation's unit: recovery
+            // verifies (and later signals) the reservation's unit, so a
+            // mismatched event unit is never trusted or stored.
             let survives = match res {
                 Some(res) => {
-                    res.state == ResState::Armed
+                    ev.unit == res.unit
+                        && res.state == ResState::Armed
                         && self.units.show(&res.unit).is_ok()
                         && self.verify(res).is_ok()
                 }
@@ -440,13 +456,14 @@ impl<'a> Engine<'a> {
             };
             if !survives {
                 self.log_line(&format!(
-                    "cida-guard: dropped recovered pause of {} ({}) from before restart; scope gone, not armed, or no longer verifiable",
+                    "cida-guard: dropped recovered pause of {} ({}) from before restart; scope gone, not armed, unit mismatch, or no longer verifiable",
                     ev.unit, ev.class
                 ));
                 continue;
             }
+            let res = res.expect("verified survivor");
             let info = PausedInfo {
-                unit: ev.unit.clone(),
+                unit: res.unit.clone(),
                 ts: self.now(),
                 work_id: ev.work_id.clone(),
                 class: ev.class.clone(),
@@ -456,7 +473,7 @@ impl<'a> Engine<'a> {
             self.paused.insert(ev.id.clone(), info);
             self.log_line(&format!(
                 "cida-guard: recovered pause of {} ({}) from before restart",
-                ev.unit, ev.class
+                res.unit, ev.class
             ));
         }
     }
@@ -1021,11 +1038,24 @@ impl<'a> Engine<'a> {
                 ));
                 continue;
             };
-            if res.state != ResState::Armed || self.units.show(&info.unit).is_err() {
+            // The stored unit must be the reservation's own unit. A drifted
+            // entry (unit no longer matches the reservation this id now
+            // resolves to) is dropped without a signal: `verify` below
+            // checks `res.unit`, so signalling `info.unit` unchecked would
+            // SIGCONT an unverified scope.
+            if info.unit != res.unit {
+                self.paused.remove(&id);
+                self.log_line(&format!(
+                    "cida-guard: paused scope {} no longer matches reservation {}; dropping it without a signal",
+                    info.unit, res.unit
+                ));
+                continue;
+            }
+            if res.state != ResState::Armed || self.units.show(&res.unit).is_err() {
                 self.paused.remove(&id);
                 self.log_line(&format!(
                     "cida-guard: paused scope {} is gone; dropping it without a signal",
-                    info.unit
+                    res.unit
                 ));
                 continue;
             }
@@ -1042,25 +1072,25 @@ impl<'a> Engine<'a> {
                 self.paused.remove(&id);
                 self.log_line(&format!(
                     "cida-guard: paused scope {} no longer verifies ({why}); dropping it without a signal",
-                    info.unit
+                    res.unit
                 ));
                 continue;
             }
             if self.watcher.dry_run {
                 self.log_line(&format!(
                     "cida-guard: would resume {} (swap quiet)",
-                    info.unit
+                    res.unit
                 ));
                 continue;
             }
-            match self.units.kill(&info.unit, Signal::Cont) {
+            match self.units.kill(&res.unit, Signal::Cont) {
                 Ok(()) => {
                     self.paused.remove(&id);
-                    let line = format!("cida-guard: resumed {} (swap quiet)", info.unit);
+                    let line = format!("cida-guard: resumed {} (swap quiet)", res.unit);
                     self.log_line(&line);
                     let mut event = requeue::new_event(
                         &id,
-                        &info.unit,
+                        &res.unit,
                         &info.class,
                         info.repo.clone(),
                         info.work_id.clone(),
@@ -1090,7 +1120,7 @@ impl<'a> Engine<'a> {
                     }
                 }
                 Err(e) => {
-                    let _ = writeln!(self.log, "cida-guard: resuming {} failed: {e}", info.unit);
+                    let _ = writeln!(self.log, "cida-guard: resuming {} failed: {e}", res.unit);
                     // Keep the entry: a later wake retries the resume.
                 }
             }
@@ -4272,6 +4302,129 @@ mod tests {
             vec![(r.unit.clone(), Signal::Cont)],
             "the restarted engine resumes the recovered pause: {:?}",
             units.kill_calls()
+        );
+    }
+
+    /// Append one pause event naming `unit` (which may not be `res`'s unit),
+    /// as a tampered or stale `stops.jsonl` line would look.
+    fn seed_pause_with_unit(w: &World, res: &Reservation, unit: &str, committed_kib: u64) {
+        let ev = requeue::new_event(
+            &res.id,
+            unit,
+            &res.class,
+            res.repo.clone(),
+            res.work_id.clone(),
+            StopReason::PausedActiveSwap,
+            "seeded with a mismatched unit".to_string(),
+            committed_kib,
+            res.peak_kib,
+        );
+        requeue::append_stop_event(
+            &requeue::stops_events_path(&Settings::default(), &w.state),
+            &ev,
+        )
+        .expect("seed event");
+    }
+
+    #[test]
+    fn mismatched_unit_pause_event_is_dropped_without_signal() {
+        // The pause event names a different unit than the verified
+        // reservation for its id. Recovery must drop it: storing the
+        // unverified event unit would let `resume_paused` SIGCONT a scope
+        // `verify_identity` never checked.
+        let (w, r) = one_builder_world("recover-unit-mismatch");
+        meminfo(&w, 512 * 1024);
+        let wrong = reservations::unit_for(&"d".repeat(32));
+        seed_pause_with_unit(&w, &r, &wrong, 4242);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        // The wrong unit exists and shows (another scope), so only the
+        // unit-equality check can refuse it.
+        units.set(&wrong, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(
+            eng.paused.is_empty(),
+            "a pause event whose unit does not match the verified reservation must be dropped: {}",
+            String::from_utf8_lossy(&log)
+        );
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert!(
+            units.kill_calls().is_empty(),
+            "nothing may be signalled: {:?}",
+            units.kill_calls()
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "no resume event: {events:?}");
+        let text = String::from_utf8_lossy(&log);
+        assert!(
+            text.contains(&format!("dropped recovered pause of {wrong}")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resume_with_drifted_unit_is_dropped_without_signal() {
+        // Even if a stored PausedInfo's unit no longer matches the
+        // reservation the resume path verifies, resume must drop it
+        // without signalling the unverified unit.
+        let (w, r) = one_builder_world("resume-unit-drift");
+        meminfo(&w, 512 * 1024);
+        let wrong = reservations::unit_for(&"e".repeat(32));
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        units.set(&wrong, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        eng.paused.insert(
+            r.id.clone(),
+            PausedInfo {
+                unit: wrong.clone(),
+                ts: Instant::now(),
+                work_id: r.work_id.clone(),
+                class: r.class.clone(),
+                repo: r.repo.clone(),
+                committed_kib: 111,
+            },
+        );
+        let table = eng.load();
+        eng.resume_paused(&table, &snap_now(0.0));
+        assert!(
+            units.kill_calls().is_empty(),
+            "an unverified unit must never be signalled: {:?}",
+            units.kill_calls()
+        );
+        assert!(
+            !eng.paused.contains_key(&r.id),
+            "the drifted entry is dropped"
+        );
+    }
+
+    #[test]
+    fn unreadable_stops_events_file_logs_startup_line_and_starts_empty() {
+        // An existing but unreadable stops file (here: a directory) must
+        // log the startup line like a missing one, not silently recover
+        // nothing.
+        let (w, r) = one_builder_world("recover-unreadable-events");
+        meminfo(&w, 512 * 1024);
+        std::fs::create_dir_all(w.state.join("stops.jsonl")).expect("mkdir stops.jsonl");
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(
+            eng.paused.is_empty(),
+            "nothing recovered from an unreadable file"
+        );
+        let text = String::from_utf8_lossy(&log);
+        assert!(
+            text.contains("cannot read stops events file"),
+            "the unreadable file is logged at startup:\n{text}"
         );
     }
 }

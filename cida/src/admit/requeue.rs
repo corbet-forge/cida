@@ -217,11 +217,19 @@ pub fn paused_events_by_id(events: &[StopEvent]) -> std::collections::HashMap<St
 /// Read every stop event in `path`: a missing file reads as empty and malformed lines
 /// are skipped cleanly.
 pub fn read_stop_events(path: &Path) -> Vec<StopEvent> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    content.lines().filter_map(StopEvent::parse).collect()
+    read_stop_events_result(path).unwrap_or_default()
+}
+
+/// [`read_stop_events`] with the read error kept: an unreadable existing
+/// file (permissions, a directory in its place) is `Err`, a missing file
+/// is an empty list. Recovery logs the unreadable case at startup instead
+/// of silently starting empty.
+pub fn read_stop_events_result(path: &Path) -> Result<Vec<StopEvent>, std::io::Error> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(content.lines().filter_map(StopEvent::parse).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Where a stopped work stands in its queue.

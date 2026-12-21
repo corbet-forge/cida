@@ -1853,16 +1853,170 @@ fn cli_guard_single_instance_lock() {
         "the recovered pause was resumed: {events}"
     );
 
-    // Release the lock (drop): a fresh long-running guard acquires it at once
-    // and starts (killed on timeout by the bounded runner; it must not fail
-    // fast — a refusal here would mean release did not free the lock).
+    // Release the lock (drop): a fresh long-running guard acquires it at
+    // once and starts. A long-running guard loops forever, so prove it
+    // started by observing that it is still running after a grace period
+    // (a refusal would have exited 1 at once), then kill it.
     drop(holder);
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["guard", "--no-psi", "--dry-run"])
+        .arg("--proc-root")
+        .arg(&proc)
+        .arg("--cgroup-root")
+        .arg(&cgroup)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--systemctl")
+        .arg(&systemctl)
+        .env("CTL_LOG", &ctl_log)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn long-running guard");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut exited = false;
+    loop {
+        match child.try_wait().expect("try_wait guard") {
+            Some(_status) => {
+                exited = true;
+                break;
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    if exited {
+        let out = child.wait_with_output().expect("guard output");
+        panic!(
+            "a fresh long-running guard after lock release must start and loop, not exit {}: stdout: {} stderr: {}",
+            out.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string()),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Still running after the grace period: the lock was re-acquired.
+    let _ = child.kill();
+    let _ = child.wait();
+
     let out = run(&["guard", "--once", "--no-psi"]);
     assert_eq!(
         out.status.code(),
         Some(0),
         "guard --once after release also runs: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_guard_dry_run_lock_refuses_second_but_creates_no_state_dir() {
+    // A long-running --dry-run guard takes the lifetime lock (two dry-run
+    // guards are as useless as two real ones): with the lock held it must
+    // exit 1 naming the lock. And on a missing state dir it must refuse
+    // (setup_loop's dry-run rule) without creating the directory.
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT8: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT8.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "cida-admit-cli-guarddry-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("spl/kstat/zfs")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-dry-test\n").expect("w");
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+    )
+    .expect("w");
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("vmstat"), "pswpin 0\nworkingset_refault_anon 0\n").expect("w");
+    std::fs::write(
+        proc.join("spl/kstat/zfs/arcstats"),
+        "24 1 0x01 148 40256 1741276184 152451429050837\nname type data\nhits 4 0\nsize 4 4294967296\nc_min 4 1073741824\nc_max 4 999999999999\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.current"), "1288192\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.max"), "max\n").expect("w");
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let run = |args: &[&str], state_dir: &std::path::Path| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args)
+            .arg("--proc-root")
+            .arg(&proc)
+            .arg("--cgroup-root")
+            .arg(&cgroup)
+            .arg("--state-dir")
+            .arg(state_dir);
+        cmd.output().expect("run cida")
+    };
+
+    // Lock held: a long-running --dry-run guard must refuse with the lock line.
+    let lock_path = state.join("guard.lock");
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .expect("open guard.lock");
+    holder.lock().expect("hold guard.lock");
+    let out = run(&["guard", "--dry-run", "--no-psi"], &state);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a second long-running --dry-run guard must exit 1: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("another guard instance is already running")
+            && stderr.contains(&lock_path.display().to_string()),
+        "the dry-run refusal names the lock: {stderr}"
+    );
+    drop(holder);
+
+    // Missing state dir under long-running --dry-run: refuse, create nothing.
+    let missing = root.join("missing-state");
+    assert!(!missing.exists());
+    let out = run(&["guard", "--dry-run", "--no-psi"], &missing);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "dry-run over a missing state dir must refuse: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not exist") && stderr.contains("dry-run creates nothing"),
+        "the refusal is the missing-dir message, not a lock error: {stderr}"
+    );
+    assert!(
+        !missing.exists(),
+        "dry-run must not create the state directory"
     );
 
     let _ = std::fs::remove_dir_all(&root);

@@ -2771,10 +2771,30 @@ pub fn guard_lock_path(state_dir: &std::path::Path) -> PathBuf {
 /// prints the one named line and exits 1 before arming any watch or signal
 /// path). `--once` runs never call this: they stay usable for inspection
 /// while the service runs. A long-running `--dry-run` does take it — two
-/// dry-run guards are as useless as two real ones.
+/// dry-run guards are as useless as two real ones — but with
+/// `create_missing_state = false` so a missing state dir is refused
+/// instead of created (dry-run creates nothing; see
+/// [`watch::Engine::setup_loop`]).
 pub fn try_guard_lock(state_dir: &std::path::Path) -> Result<Option<std::fs::File>, String> {
-    std::fs::create_dir_all(state_dir)
-        .map_err(|e| format!("cannot create state directory {}: {e}", state_dir.display()))?;
+    try_guard_lock_dir(state_dir, true)
+}
+
+/// [`try_guard_lock`] with the state-dir creation choice explicit: live
+/// long-running runs create the dir; long-running `--dry-run` runs pass
+/// `false` and get the missing-dir refusal with nothing created.
+pub fn try_guard_lock_dir(
+    state_dir: &std::path::Path,
+    create_missing_state: bool,
+) -> Result<Option<std::fs::File>, String> {
+    if create_missing_state {
+        std::fs::create_dir_all(state_dir)
+            .map_err(|e| format!("cannot create state directory {}: {e}", state_dir.display()))?;
+    } else if !state_dir.exists() {
+        return Err(format!(
+            "state directory {} does not exist (dry-run creates nothing); refusing to start the watcher loop",
+            state_dir.display()
+        ));
+    }
     let lock_path = guard_lock_path(state_dir);
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -2803,11 +2823,13 @@ fn watch_main(args: &[String]) -> i32 {
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
     // Single-instance lifetime lock, taken before any watch is armed or any
     // scope is touched and held for the whole run in this scope (see
-    // `try_guard_lock`). `--once` takes no lock.
+    // `try_guard_lock`). `--once` takes no lock. A long-running `--dry-run`
+    // takes it without creating the state dir (setup_loop would refuse a
+    // missing one; the lock must not shadow that refusal).
     let _guard_lock = if parsed.once {
         None
     } else {
-        match try_guard_lock(&state_dir) {
+        match try_guard_lock_dir(&state_dir, !parsed.dry_run) {
             Ok(Some(file)) => Some(file),
             Ok(None) => {
                 eprintln!(
@@ -2990,11 +3012,13 @@ pub fn guard_main(args: &[String]) -> i32 {
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
     // Single-instance lifetime lock, taken before any watch is armed or any
     // scope is touched and held for the whole run in this scope (see
-    // `try_guard_lock`). `--once` takes no lock.
+    // `try_guard_lock`). `--once` takes no lock. A long-running `--dry-run`
+    // takes it without creating the state dir (setup_loop would refuse a
+    // missing one; the lock must not shadow that refusal).
     let _guard_lock = if parsed.once {
         None
     } else {
-        match try_guard_lock(&state_dir) {
+        match try_guard_lock_dir(&state_dir, !parsed.dry_run) {
             Ok(Some(file)) => Some(file),
             Ok(None) => {
                 eprintln!(
@@ -5249,5 +5273,47 @@ mod tests {
             ]),
             2
         );
+    }
+
+    #[test]
+    fn guard_lock_without_create_does_not_create_state_dir() {
+        // `create_missing_state=false` (long-running --dry-run): a missing
+        // state dir errors with the dry-run message and creates nothing,
+        // so setup_loop's missing-dir refusal is not shadowed. The
+        // creating form still makes the directory (long-running live).
+        let n = {
+            static NEXT_DIR: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        };
+        let root = std::env::temp_dir().join(format!(
+            "cida-admit-guardlock-dir-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let missing = root.join("state");
+        assert!(!missing.exists());
+
+        let err = try_guard_lock_dir(&missing, false)
+            .expect_err("dry-run lock over a missing dir must refuse");
+        assert!(
+            err.contains("does not exist") && err.contains("dry-run creates nothing"),
+            "the refusal names the dry-run rule: {err}"
+        );
+        assert!(!missing.exists(), "nothing was created");
+
+        let held = try_guard_lock_dir(&missing, true)
+            .expect("live lock creates the dir")
+            .expect("holder");
+        assert!(missing.exists(), "the live form creates the state dir");
+        drop(held);
+
+        // Existing dir under the non-creating form still locks normally.
+        let held = try_guard_lock_dir(&missing, false)
+            .expect("existing dir locks")
+            .expect("holder");
+        drop(held);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
