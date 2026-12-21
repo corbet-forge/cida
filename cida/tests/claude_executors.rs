@@ -1,0 +1,577 @@
+//! The shipped `executors/claude.toml`, driven by the real `cida run` binary, with a local bare
+//! repository as the forge and a stand-in for the `claude` command.
+
+use cida::ledger::model::{
+    FailureClass, ItemDetails, ItemKind, Outcome, RefusalReason, SourceTier, WorkItem,
+};
+use cida::ledger::Ledger;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The stand-in builder. `$STANDIN_MODE` picks a misbehaviour; by default it commits one new file
+/// per session, rebasing first when the prompt asks for it.
+const STANDIN: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+prompt=$(cat)
+n=$(($(cat "$STANDIN_DIR/count" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$STANDIN_DIR/count"
+echo "$*" > "$STANDIN_DIR/argv.$n"
+printf '%s\n' "$prompt" > "$STANDIN_DIR/prompt.$n"
+case ${STANDIN_MODE:-} in
+  nocommit)
+    echo '{"is_error":false,"result":"I found nothing to do"}'
+    exit 0 ;;
+  quota-first)
+    if [ "$n" = 1 ]; then
+      echo '{"is_error":true,"result":"API Error: 429 rate limit","api_error_status":429}'
+      exit 1
+    fi ;;
+  slow-first)
+    if [ "$n" = 1 ]; then
+      touch "$STANDIN_DIR/started"
+      sleep 3
+    fi ;;
+esac
+case $prompt in *"git rebase origin/main"*) git rebase -q origin/main ;; esac
+echo "work $n" > "work-$n.txt"
+git add "work-$n.txt"
+case ${STANDIN_MODE:-}:$n in
+  unsigned-first:1) git -c commit.gpgsign=false commit -qm "work $n" ;;
+  *) git commit -qm "work $n" ;;
+esac
+case ${STANDIN_MODE:-}:$n in dirty-first:1) echo left > left-over.txt ;; esac
+[ "$n" != 1 ] || touch "$STANDIN_DIR/first-committed"
+echo '{"is_error":false,"result":"committed"}'
+"#;
+
+struct Rig {
+    root: PathBuf,
+    env: Vec<(&'static str, String)>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, body).expect("write");
+}
+
+impl Rig {
+    fn new(name: &str) -> Rig {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("cida-exec-test-{}-{name}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("standin")).expect("root");
+
+        // A throwaway signing key and git configuration: nothing of the machine's is read.
+        let key = root.join("signing_key");
+        let ok = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .expect("ssh-keygen")
+            .success();
+        assert!(ok, "ssh-keygen failed");
+        let gitconfig = root.join("gitconfig");
+        write(
+            &gitconfig,
+            &format!(
+                "[user]\n name = test\n email = test@example.invalid\n signingkey = {}\n\
+                 [gpg]\n format = ssh\n[commit]\n gpgsign = true\n[init]\n defaultBranch = main\n",
+                key.display()
+            ),
+        );
+
+        let standin = root.join("bin/claude");
+        write(&standin, STANDIN);
+        fs::set_permissions(&standin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // Fake sensors: plenty of memory, no pressure.
+        let proc = root.join("proc");
+        write(&proc.join("sys/kernel/random/boot_id"), "test-boot\n");
+        write(&proc.join("self/cgroup"), "0::/t\n");
+        write(
+            &proc.join("meminfo"),
+            "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n",
+        );
+        write(
+            &proc.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
+        write(&proc.join("vmstat"), "pswpin 0\npswpout 0\n");
+        write(
+            &proc.join("stat"),
+            "cpu  1 0 1 100 0 0 0 0 0 0\nctxt 1\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n",
+        );
+        write(&root.join("cgroup/t/memory.current"), "1\n");
+        write(&root.join("cgroup/t/memory.max"), "max\n");
+
+        let s = |p: PathBuf| p.display().to_string();
+        let env = vec![
+            ("GIT_CONFIG_GLOBAL", s(gitconfig)),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+            ("CIDA_FORGE_URL", s(root.join("forge"))),
+            ("CIDA_WORK_ROOT", s(root.join("work"))),
+            ("CIDA_CLAUDE_CMD", s(standin)),
+            ("CIDA_REVIEW_CMD", "echo LAND".to_string()),
+            ("CIDA_REVIEW_NAME", "stand-in-reviewer".to_string()),
+            ("CIDA_REVIEW_MAKER", "stand-in".to_string()),
+            ("CIDA_CHECK_CMD", "true".to_string()),
+            ("CIDA_LAND_CMD", String::new()),
+            ("CIDA_TRANSPORT_BACKOFF_SECS", "0".to_string()),
+            ("STANDIN_DIR", s(root.join("standin"))),
+            ("STANDIN_MODE", String::new()),
+        ];
+        let rig = Rig { root, env };
+
+        let forge = rig.root.join("forge/org/repo.git");
+        rig.git(
+            &rig.root,
+            &["init", "-q", "--bare", forge.to_str().unwrap()],
+        );
+        rig.push_to_forge("README", "initial commit");
+        rig
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        for (k, v) in &mut self.env {
+            if *k == key {
+                *v = value.to_string();
+                return;
+            }
+        }
+        panic!("unknown variable {key}");
+    }
+
+    fn forge(&self) -> PathBuf {
+        self.root.join("forge/org/repo.git")
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .envs(self.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn push_to_forge(&self, file: &str, message: &str) {
+        let seed = self.root.join(format!("seed-{file}"));
+        let forge = self.forge();
+        self.git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                forge.to_str().unwrap(),
+                seed.to_str().unwrap(),
+            ],
+        );
+        write(&seed.join(file), "x\n");
+        self.git(&seed, &["add", file]);
+        self.git(&seed, &["commit", "-qm", message]);
+        self.git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+    }
+
+    fn main_log(&self) -> Vec<String> {
+        self.git(&self.forge(), &["log", "--format=%s", "main"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn main_tip(&self) -> String {
+        self.git(&self.forge(), &["rev-parse", "main"])
+    }
+
+    fn ledger(&self) -> Ledger {
+        Ledger::open(self.root.join("ledger"))
+    }
+
+    fn add_slice(&self) -> String {
+        self.ledger()
+            .add_slice(
+                "org/repo",
+                "add work",
+                None,
+                Some("add a work file"),
+                &[],
+                None,
+                None,
+                1000,
+            )
+            .expect("slice")
+            .id
+    }
+
+    fn spawn(&self) -> Child {
+        let toml = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/claude.toml");
+        let log = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.root.join("run.log"))
+            .expect("log");
+        Command::new(env!("CARGO_BIN_EXE_cida"))
+            .args(["run", "--executors"])
+            .arg(toml)
+            .arg("--ledger-dir")
+            .arg(self.root.join("ledger"))
+            .arg("--state-dir")
+            .arg(self.root.join("state"))
+            .arg("--proc-root")
+            .arg(self.root.join("proc"))
+            .arg("--cgroup-root")
+            .arg(self.root.join("cgroup"))
+            .args(["--no-systemd", "--tick-ms", "50", "--until-idle"])
+            .envs(self.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().expect("clone"))
+            .stderr(log)
+            .spawn()
+            .expect("spawn cida run")
+    }
+
+    fn run(&self) {
+        let mut child = self.spawn();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                assert!(status.success(), "cida run failed: {}", self.run_log());
+                return;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("cida run did not finish: {}", self.run_log());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn run_log(&self) -> String {
+        fs::read_to_string(self.root.join("run.log")).unwrap_or_default()
+    }
+
+    fn standin_file(&self, name: &str) -> String {
+        fs::read_to_string(self.root.join("standin").join(name)).unwrap_or_default()
+    }
+
+    /// Items of one kind in creation order (ids are numbered).
+    fn items(&self, kind: ItemKind) -> Vec<WorkItem> {
+        let mut items = self
+            .ledger()
+            .list(None, Some(kind), None, None)
+            .expect("list");
+        items.sort_by_key(|i| i.id.rsplit('-').next().and_then(|n| n.parse::<u64>().ok()));
+        items
+    }
+
+    fn outcomes(&self, kind: ItemKind) -> Vec<Outcome> {
+        self.items(kind)
+            .into_iter()
+            .filter_map(|i| i.outcome)
+            .collect()
+    }
+
+    fn assert_landed(&self, slice: &str) {
+        let item = self.ledger().get(slice).expect("get").expect("slice");
+        assert!(
+            matches!(&item.outcome, Some(Outcome::Landed { commit_id }) if *commit_id == self.main_tip()),
+            "slice not landed: {:?}\nattempts: {:?}\nreviews: {:?}\nchecks: {:?}\nlandings: {:?}\n{}",
+            item.outcome,
+            self.outcomes(ItemKind::Attempt),
+            self.outcomes(ItemKind::Review),
+            self.outcomes(ItemKind::Check),
+            self.outcomes(ItemKind::Landing),
+            self.run_log()
+        );
+    }
+}
+
+fn review_range(item: &WorkItem) -> (String, String) {
+    match &item.details {
+        ItemDetails::Review(r) => (r.base_commit.clone(), r.tip_commit.clone()),
+        other => panic!("not a review: {other:?}"),
+    }
+}
+
+#[test]
+fn happy_path_builds_reviews_checks_and_lands() {
+    let rig = Rig::new("happy");
+    let initial = rig.main_tip();
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(rig.main_log(), ["work 1", "initial commit"]);
+    let argv = rig.standin_file("argv.1");
+    assert!(
+        argv.contains("--model claude-sonnet-5-6 --effort medium"),
+        "{argv}"
+    );
+    assert!(rig.standin_file("prompt.1").contains("add a work file"));
+    let reviews = rig.items(ItemKind::Review);
+    assert_eq!(review_range(&reviews[0]), (initial, rig.main_tip()));
+    let kept = rig.git(
+        &rig.root.join("work/keep/org/repo.git"),
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/cida/attempts",
+        ],
+    );
+    assert_eq!(kept, rig.main_tip());
+}
+
+#[test]
+fn builder_without_a_commit_fails_the_build_and_escalates() {
+    let mut rig = Rig::new("nocommit");
+    rig.set("STANDIN_MODE", "nocommit");
+    let initial = rig.main_tip();
+    rig.add_slice();
+    rig.run();
+
+    assert_eq!(rig.main_tip(), initial);
+    let outcomes = rig.outcomes(ItemKind::Attempt);
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(
+        matches!(&outcomes[0], Outcome::Failed { class: FailureClass::Build, reason }
+            if reason.contains("no commit") && reason.contains("I found nothing to do")),
+        "{outcomes:?}"
+    );
+    let ItemDetails::Attempt(third) = &rig.items(ItemKind::Attempt)[2].details else {
+        panic!("attempt");
+    };
+    assert_eq!(third.source_tier, SourceTier::Stronger);
+    assert!(rig.standin_file("argv.3").contains("claude-opus-5-6"));
+}
+
+#[test]
+fn quota_error_is_a_transport_failure_and_is_retried() {
+    let mut rig = Rig::new("quota");
+    rig.set("STANDIN_MODE", "quota-first");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let outcomes = rig.outcomes(ItemKind::Attempt);
+    assert!(
+        matches!(
+            &outcomes[0],
+            Outcome::Failed {
+                class: FailureClass::Transport,
+                ..
+            }
+        ),
+        "{outcomes:?}"
+    );
+}
+
+#[test]
+fn review_fix_repairs_from_the_reviewed_tip_and_then_lands() {
+    let mut rig = Rig::new("fix");
+    let marker = rig.root.join("fixed-once");
+    rig.set(
+        "CIDA_REVIEW_CMD",
+        &format!(
+            "if [ -f '{m}' ]; then echo LAND; else touch '{m}'; printf 'FIX\\nadd a second file\\n'; fi",
+            m = marker.display()
+        ),
+    );
+    let initial = rig.main_tip();
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(rig.main_log(), ["work 2", "work 1", "initial commit"]);
+    assert!(rig.standin_file("prompt.2").contains("add a second file"));
+    let reviews = rig.items(ItemKind::Review);
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(review_range(&reviews[1]), (initial, rig.main_tip()));
+}
+
+#[test]
+fn red_check_is_repaired_with_the_log_and_then_lands() {
+    let mut rig = Rig::new("red");
+    let marker = rig.root.join("red-once");
+    rig.set(
+        "CIDA_CHECK_CMD",
+        &format!(
+            "if [ -f '{m}' ]; then true; else touch '{m}'; echo the-tests-broke; exit 1; fi",
+            m = marker.display()
+        ),
+    );
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(rig.main_log(), ["work 2", "work 1", "initial commit"]);
+    let checks = rig.outcomes(ItemKind::Check);
+    let Outcome::Red { log } = &checks[0] else {
+        panic!("{checks:?}");
+    };
+    assert!(fs::read_to_string(log)
+        .expect("full log")
+        .contains("the-tests-broke"));
+    assert!(rig.standin_file("prompt.2").contains("the-tests-broke"));
+}
+
+#[test]
+fn moved_main_refuses_the_landing_and_the_work_is_rebased() {
+    let mut rig = Rig::new("moved");
+    let marker = rig.root.join("moved-once");
+    let mover = rig.root.join("mover");
+    // While the first check runs, somebody else lands on the forge.
+    rig.set(
+        "CIDA_CHECK_CMD",
+        &format!(
+            "[ -f '{m}' ] && exit 0; touch '{m}'; git clone -q '{f}' '{c}' && cd '{c}' && \
+             echo other > other.txt && git add other.txt && git commit -qm 'somebody else' && git push -q origin HEAD:main",
+            m = marker.display(),
+            f = rig.forge().display(),
+            c = mover.display()
+        ),
+    );
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(
+        rig.main_log(),
+        ["work 2", "work 1", "somebody else", "initial commit"]
+    );
+    let landings = rig.outcomes(ItemKind::Landing);
+    assert!(
+        matches!(
+            &landings[0],
+            Outcome::Refused {
+                reason: RefusalReason::Conflict,
+                ..
+            }
+        ),
+        "{landings:?}"
+    );
+    // The second review covers exactly the rebased work on the moved branch.
+    let somebody = rig.git(&rig.forge(), &["rev-parse", "main~2"]);
+    let reviews = rig.items(ItemKind::Review);
+    assert_eq!(review_range(&reviews[1]), (somebody, rig.main_tip()));
+}
+
+#[test]
+fn killed_dispatcher_is_restarted_and_the_work_lands_exactly_once() {
+    let mut rig = Rig::new("killed");
+    rig.set("STANDIN_MODE", "slow-first");
+    let slice = rig.add_slice();
+
+    let mut first = rig.spawn();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !rig.root.join("standin/started").exists() {
+        assert!(Instant::now() < deadline, "{}", rig.run_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    first.kill().expect("SIGKILL");
+    first.wait().expect("reap");
+    rig.run();
+
+    // The orphaned first session finishes on its own; nothing of it may be published.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !rig.root.join("standin/first-committed").exists() {
+        assert!(Instant::now() < deadline, "orphan never finished");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    rig.assert_landed(&slice);
+    assert_eq!(rig.main_log(), ["work 2", "initial commit"]);
+    assert_eq!(rig.items(ItemKind::Attempt).len(), 1);
+    assert_eq!(rig.items(ItemKind::Landing).len(), 1);
+}
+
+#[test]
+fn unsigned_commit_or_dirty_tree_is_a_build_failure() {
+    for (mode, words) in [
+        ("unsigned-first", "is not signed"),
+        ("dirty-first", "not clean"),
+    ] {
+        let mut rig = Rig::new(mode);
+        rig.set("STANDIN_MODE", mode);
+        let slice = rig.add_slice();
+        rig.run();
+
+        rig.assert_landed(&slice);
+        assert_eq!(rig.main_log(), ["work 2", "initial commit"]);
+        let outcomes = rig.outcomes(ItemKind::Attempt);
+        assert!(
+            matches!(&outcomes[0], Outcome::Failed { class: FailureClass::Build, reason } if reason.contains(words)),
+            "{outcomes:?}"
+        );
+    }
+}
+
+#[test]
+fn unparsable_verdict_is_invalid_and_asked_again() {
+    let mut rig = Rig::new("unparsable");
+    let marker = rig.root.join("asked-once");
+    rig.set(
+        "CIDA_REVIEW_CMD",
+        &format!(
+            "if [ -f '{m}' ]; then echo LAND; else touch '{m}'; echo 'Looks good, LAND'; fi",
+            m = marker.display()
+        ),
+    );
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let outcomes = rig.outcomes(ItemKind::Review);
+    assert!(
+        matches!(&outcomes[0], Outcome::Invalid { .. }),
+        "{outcomes:?}"
+    );
+}
+
+#[test]
+fn publishing_that_leaves_main_unchanged_is_not_landed() {
+    let mut rig = Rig::new("noop-publish");
+    let marker = rig.root.join("published-once");
+    rig.set(
+        "CIDA_LAND_CMD",
+        &format!(
+            "if [ -f '{m}' ]; then git push -q \"$CIDA_LAND_URL\" \"$CIDA_ITEM_COMMIT_ID:refs/heads/main\"; else touch '{m}'; fi",
+            m = marker.display()
+        ),
+    );
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let outcomes = rig.outcomes(ItemKind::Landing);
+    assert!(
+        matches!(
+            &outcomes[0],
+            Outcome::Refused {
+                reason: RefusalReason::Policy,
+                ..
+            }
+        ),
+        "{outcomes:?}"
+    );
+}

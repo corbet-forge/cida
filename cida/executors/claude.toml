@@ -1,0 +1,37 @@
+# Executors that build with headless Claude Code, review with a configured command, check on a
+# fresh checkout and publish by a fast-forward of the forge's main.
+#
+#   CIDA_FORGE_URL=<forge base> CIDA_REVIEW_CMD=... CIDA_REVIEW_NAME=... CIDA_REVIEW_MAKER=... \
+#     cida run --executors <this file>
+#
+# See README.md for every variable. {config_dir} is the directory of this file.
+
+[defaults]
+lease_ttl_secs = 120
+lease_renew_secs = 20
+
+[executors.attempt]
+command = [
+  "bash", "{config_dir}/attempt.sh",
+  "--model-standard", "claude-sonnet-5-6",
+  "--model-stronger", "claude-opus-5-6",
+  "--effort", "medium",
+  "--allowed-tools", "Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(cargo:*),Bash(ls:*),Bash(cat:*)",
+]
+timeout_secs = 7200
+allowance_mib = 3072
+
+[executors.review]
+command = ["bash", "{config_dir}/review.sh"]
+timeout_secs = 2400
+allowance_mib = 2048
+
+[executors.check]
+command = ["bash", "{config_dir}/check.sh"]
+timeout_secs = 3600
+allowance_mib = 2048
+
+[executors.landing]
+command = ["bash", "{config_dir}/landing.sh"]
+timeout_secs = 3600
+allowance_mib = 1024

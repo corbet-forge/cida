@@ -680,4 +680,7 @@ Heavy `nix` invocations can also be booked through the same admission gate via `
 (or by placing a symlink named `nix` pointing to `cida` on `PATH`; `nix_check_mib` = 30720,
 `nix_build_mib` = 4096, re-entry guarded by `CID_NIX_BOOKED=1`).
 
+## Executors
 
+[`executors/claude.toml`](executors/README.md) drives the whole chain with a headless Claude Code
+builder, a configured reviewer and check command, and a fast-forward landing.
