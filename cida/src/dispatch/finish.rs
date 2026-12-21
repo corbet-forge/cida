@@ -156,6 +156,9 @@ impl Dispatcher {
         let peak_kib = cgroup_peak
             .or_else(|| payload.and_then(|p| p.peak_kib).filter(|&k| k > 0))
             .or_else(|| done.vm_hwm_kib.filter(|&k| k > 0));
+        // A job stopped for its size left no peak of its own: what was seen of it is the peak.
+        let stopped = job.stopped_for.as_ref().filter(|_| done.exit_code != 0);
+        let peak_kib = peak_kib.max(stopped.map(|_| job.seen_kib));
 
         // "held": the executor refuses to run this item at all. That is no attempt and no verdict.
         if let Some(refusal) =
@@ -180,6 +183,7 @@ impl Dispatcher {
             return Ok(());
         }
         let outcome = match (&done.wait_error, &payload_res) {
+            _ if stopped.is_some() => stopped.map(|why| stopped_outcome(&item, why)),
             (Some(error), _) => unjudged(&item, error, &exec),
             (None, Err(error)) => unjudged(&item, error, &exec),
             (None, Ok(_)) => match resolve_execution_outcome(
@@ -441,7 +445,7 @@ impl Dispatcher {
     }
 }
 
-fn event(
+pub(super) fn event(
     code: &str,
     item: &str,
     kind: ItemKind,
@@ -489,6 +493,19 @@ fn check_not_run(
             .and_then(|p| p.reason.clone())
             .unwrap_or_else(|| "transport failure".to_string())
     })
+}
+
+/// A job this engine stopped for its size was an attempt, retried as it was.
+fn stopped_outcome(item: &WorkItem, why: &str) -> Outcome {
+    let reason = why.to_string();
+    if item.kind == ItemKind::Review {
+        Outcome::Invalid { reason }
+    } else {
+        Outcome::Failed {
+            class: FailureClass::Transport,
+            reason,
+        }
+    }
 }
 
 /// The outcome of a job whose result cannot be read or understood.

@@ -19,11 +19,12 @@ pub mod holds;
 mod jobs;
 mod memory;
 mod probe;
+mod runaway;
 
 use crate::admit::peaks;
 use crate::admit::probe::{SensorReading, SensorSampler};
 use crate::admit::reservations::{self, now_epoch};
-use crate::admit::{decide_dispatch, stop_kib_for, DispatchAdmissionRule, PeakSource, Settings};
+use crate::admit::{decide_dispatch, DispatchAdmissionRule, PeakSource, Settings};
 use crate::dispatch::config::{expand_command, item_env_vars, ExecutorConfig, KindExecutor};
 use crate::dispatch::holds::{
     EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, ReasonClassTracker, SelfCheckTracker,
@@ -101,6 +102,11 @@ struct RunningJob {
     kill_flag: Arc<AtomicBool>,
     timed_out_flag: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
+    /// The largest size seen, and whether it was noted as over what was declared.
+    seen_kib: u64,
+    over_noted: bool,
+    /// Why this engine stopped the job for its size.
+    stopped_for: Option<String>,
 }
 
 struct JobCompletion {
@@ -147,6 +153,8 @@ pub struct Dispatcher {
     unfinished: Vec<(RunningJob, JobCompletion)>,
     memory: memory::Memory,
     ledger_errors: u32,
+    /// Since when memory has been short, for the size watch.
+    short_since: Option<Instant>,
     /// Stopping on purpose: nothing new starts.
     draining: bool,
     /// Optional external stop flag (e.g. signal handler or test harness).
@@ -191,6 +199,7 @@ impl Dispatcher {
             active_publications: HashMap::new(),
             run_seq: 0,
             stats: DispatchStats::default(),
+            short_since: None,
             unfinished: Vec::new(),
             memory,
             ledger_errors: 0,
@@ -468,6 +477,10 @@ impl Dispatcher {
         // 2. Sample sensors once for this pass.
         let reading_res = self.sampler.sample();
 
+        if let Ok(reading) = &reading_res {
+            self.watch_sizes(reading, now);
+        }
+
         // 3. Reload ledger snapshot to see all Ready items (including newly commissioned attempts).
         let Ok(state) = self.ledger.snapshot() else {
             return;
@@ -700,16 +713,12 @@ impl Dispatcher {
                     );
                     let decision = decide_dispatch(reading, &self.rule, peak, reserved_kib);
                     let res_id = if decision.allow {
-                        let stop_kib = stop_kib_for(
-                            &self.opts.admit_settings,
-                            item.kind.as_str(),
-                            decision.allowance_kib,
-                        );
                         Some(reservations::push_pending_with_meta(
                             res,
                             item.kind.as_str(),
                             decision.allowance_kib,
-                            stop_kib,
+                            // The engine watches sizes itself (runaway.rs).
+                            0,
                             self.owner_uid,
                             &self.boot_id,
                             now,
@@ -821,16 +830,7 @@ impl Dispatcher {
                     continue;
                 }
             }
-            match self.start_admitted_job(
-                &item,
-                owning_slice,
-                &exec,
-                &res_id,
-                decision.allowance_kib,
-                tasks_max,
-                now,
-                tx,
-            ) {
+            match self.start_admitted_job(&item, owning_slice, &exec, &res_id, tasks_max, now, tx) {
                 Ok(()) => {
                     if let Some(signature) = signature {
                         self.memory.planned.insert(item.id.clone(), signature);
@@ -1071,7 +1071,6 @@ impl Dispatcher {
         owning_slice: Option<&WorkItem>,
         exec: &KindExecutor,
         res_id: &str,
-        allowance_kib: u64,
         tasks_max: u64,
         now: i64,
         tx: &mpsc::Sender<JobCompletion>,
@@ -1158,8 +1157,6 @@ impl Dispatcher {
         })?;
 
         let mut cmd = if self.opts.use_systemd {
-            let stop_kib =
-                stop_kib_for(&self.opts.admit_settings, item.kind.as_str(), allowance_kib);
             let mut c = Command::new(&self.opts.systemd_run);
             c.args([
                 "--user",
@@ -1172,12 +1169,6 @@ impl Dispatcher {
                 "--description=cida admit {res_id} ({})",
                 item.kind.as_str()
             ));
-            if stop_kib > 0 {
-                c.arg(format!(
-                    "--property=MemoryHigh={}",
-                    stop_kib.saturating_mul(1024)
-                ));
-            }
             if tasks_max > 0 {
                 c.arg(format!("--property=TasksMax={tasks_max}"));
             }
@@ -1277,6 +1268,9 @@ impl Dispatcher {
                 kill_flag,
                 timed_out_flag,
                 watcher: Some(watcher),
+                seen_kib: 0,
+                over_noted: false,
+                stopped_for: None,
             },
         );
     }
