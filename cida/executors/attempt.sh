@@ -39,19 +39,19 @@ keep_repo
 git -C "$clone" fetch -q "$KEEP" '+refs/cida/*:refs/cida/*'
 main=$(git -C "$clone" rev-parse -q --verify refs/remotes/origin/main || true)
 
-base=${CIDA_ITEM_BASE_COMMIT:-}
-[ "$base" = EMPTY ] && base=
+# Every attempt is based on main as it is now; it must hold what was landed for this slice.
+base=$main
+for c in ${CIDA_ITEM_REQUIRED_COMMITS:-}; do
+  git -C "$clone" merge-base --is-ancestor "$c" "${base:-HEAD}" 2>/dev/null ||
+    transport "main does not contain the required commit $c yet"
+done
 start=${CIDA_ITEM_START_COMMIT:-}
 rebase_onto=
-if [ -n "$start" ]; then
-  # Repair: continue from the reviewed tip; if the branch moved meanwhile, rebase onto it.
-  if [ -n "$main" ] && ! git -C "$clone" merge-base --is-ancestor "$main" "$start"; then
-    rebase_onto=$main
-    base=$main
-  fi
-else
-  [ -n "$base" ] || base=$main
+if [ -z "$start" ]; then
   start=$base
+elif [ -n "$base" ] && ! git -C "$clone" merge-base --is-ancestor "$base" "$start"; then
+  # Repair: continue from the reviewed tip; main moved meanwhile, so rebase onto it.
+  rebase_onto=$base
 fi
 
 if [ -n "$start" ]; then

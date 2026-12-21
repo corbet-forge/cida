@@ -52,6 +52,8 @@ pub struct DefaultsConfig {
     pub retry_wait_secs: i64,
     /// Longest such wait (default: 3600).
     pub retry_wait_max_secs: i64,
+    /// Repair rounds of one slice, over all paths, before it is held (default: 6).
+    pub repair_rounds_max: u32,
     /// Failures to run a check at all before the item is held (default: 6).
     pub check_transport_limit: u32,
     /// How long a dispatcher stopped on purpose waits for running jobs before it leaves them to
@@ -81,6 +83,7 @@ impl Default for DefaultsConfig {
             reason_class_window_secs: 300,
             retry_wait_secs: 60,
             retry_wait_max_secs: 3600,
+            repair_rounds_max: 6,
             check_transport_limit: 6,
             stop_wait_secs: 30,
             probe_timeout_secs: 30,
@@ -392,6 +395,7 @@ pub fn template_vars(
     let mut attached_log = String::new();
     let mut title = String::new();
     let mut brief = String::new();
+    let mut required_commits = String::new();
     let mut seed_empty_repo = String::from("false");
     let mut first_push = String::from("false");
 
@@ -419,6 +423,9 @@ pub fn template_vars(
             failure_streak = sd.failure_streak.to_string();
         }
         ItemDetails::Attempt(ad) => {
+            // Never the slice's old base: the builder starts from the target as it is now.
+            base_commit.clear();
+            required_commits = ad.required_commits.join(" ");
             tier = ad.source_tier.as_str().to_string();
             attempt_number = ad.attempt_number.to_string();
             failure_streak = ad.failure_streak.to_string();
@@ -475,6 +482,7 @@ pub fn template_vars(
         ("base_commit", base_commit),
         ("tip_commit", tip_commit),
         ("start_commit", start_commit),
+        ("required_commits", required_commits),
         ("commit_id", commit_id),
         ("commit_ref", commit_ref),
         ("builder_maker", builder_maker),

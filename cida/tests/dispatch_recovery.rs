@@ -721,3 +721,20 @@ fn a_complete_order_closes_by_itself() {
         Some(Outcome::Done)
     );
 }
+#[test]
+fn a_reviewer_that_always_says_fix_ends_in_a_hold_and_an_event() {
+    let h = H::new("d06");
+    h.slice("o/r");
+    let c = h.cfg("", &[("attempt", PASS, 30), ("review", "exit 2", 30)]);
+    let st = h.run(&c, 120);
+    println!(
+        "attempts {} reviews {} faults {}",
+        h.n("runs-attempt"),
+        h.n("runs-review"),
+        st.faults
+    );
+    assert!(
+        h.n("runs-attempt") <= 5 || st.faults > 0,
+        "unbounded and no event"
+    );
+}

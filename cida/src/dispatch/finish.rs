@@ -4,6 +4,7 @@
 use super::config::{
     item_env_vars, read_result_file, resolve_execution_outcome, KindExecutor, ResultPayload,
 };
+use super::holds::EngineFaultEvent;
 use super::probe::{self, Answer};
 use super::{classify_failure_reason, jobs, Dispatcher, JobCompletion, RunningJob};
 use crate::admit::peaks;
@@ -159,6 +160,17 @@ impl Dispatcher {
             .ledger
             .record_outcome_with_peak(&id, outcome.clone(), peak_kib, now);
         let (outcome, result) = match recorded {
+            Err(e @ LedgerError::LandedCommitMismatch { .. }) => {
+                // Not this item's commit: refused, or it would be landed again for ever.
+                let refused = Outcome::Refused {
+                    reason: RefusalReason::Policy,
+                    log: e.to_string(),
+                };
+                let result =
+                    self.ledger
+                        .record_outcome_with_peak(&id, refused.clone(), peak_kib, now);
+                (refused, result)
+            }
             Err(
                 LedgerError::SameMakerReview { .. }
                 | LedgerError::SameSessionReview { .. }
@@ -179,6 +191,11 @@ impl Dispatcher {
         match result {
             Ok(result) => {
                 self.plan_retry_wait(&id, &outcome, result.created.first(), now);
+                if let Some(bound) = &result.bound_reached {
+                    self.stats.faults += 1;
+                    let fault = event("repair_bound", &job.record.item_id, job, &bound.reason, now);
+                    self.emit_fault(&fault);
+                }
                 self.record_peak(job, peak_kib, cgroup_peak.is_none());
                 if let Some((class, detail)) = classify_failure_reason(job.kind, &outcome) {
                     self.observe_reason(&class, job, &detail, now);
@@ -352,6 +369,25 @@ impl Dispatcher {
             self.stats.faults += 1;
             self.emit_fault(&fault);
         }
+    }
+}
+
+fn event(code: &str, item: &str, job: &RunningJob, detail: &str, now: i64) -> EngineFaultEvent {
+    EngineFaultEvent {
+        ts: peaks::format_iso8601_utc(now),
+        epoch: now,
+        event: "engine_fault".to_string(),
+        code: code.to_string(),
+        item: item.to_string(),
+        kind: job.kind.as_str().to_string(),
+        repo: job.repo.clone(),
+        unstarted_secs: 0,
+        free_bytes: 0,
+        reservations_bytes: 0,
+        allowance_bytes: 0,
+        detail: detail.to_string(),
+        reason_class: None,
+        class_count: None,
     }
 }
 

@@ -157,7 +157,8 @@ impl Dispatcher {
     pub fn new(opts: DispatchOptions) -> Self {
         // The ledger uses the real `/proc` for OS process liveness during lease reconciliation,
         // even when `--proc-root` points at synthetic sensor files for memory/PSI/vmstat tests.
-        let ledger = Ledger::open(&opts.ledger_dir);
+        let ledger = Ledger::open(&opts.ledger_dir)
+            .with_repair_bound(opts.config.defaults.repair_rounds_max);
         let sampler = SensorSampler::new(
             &opts.proc_root,
             &opts.cgroup_root,
@@ -444,10 +445,6 @@ impl Dispatcher {
         if self.draining || !self.unfinished.is_empty() {
             return;
         }
-        if let Ok(state) = self.ledger.snapshot() {
-            self.close_orders(&state, now);
-        }
-
         // 1. Commission initial attempts for any Ready Slice without a custom slice executor.
         if self.opts.config.executor_for(ItemKind::Slice).is_none() {
             if let Ok(state) = self.ledger.snapshot() {
@@ -1344,6 +1341,9 @@ fn classify_failure_reason(kind: ItemKind, outcome: &Outcome) -> Option<(String,
         }
         (ItemKind::Attempt, Outcome::TimedOut { reason }) => {
             Some(("attempt:timed_out".to_string(), reason.clone()))
+        }
+        (ItemKind::Review, Outcome::Fix { feedback, .. }) => {
+            Some(("review:fix".to_string(), feedback.clone()))
         }
         (ItemKind::Review, Outcome::Invalid { reason }) => {
             Some(("review:invalid".to_string(), reason.clone()))

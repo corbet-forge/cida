@@ -1,10 +1,10 @@
-//! Taking over what an earlier dispatcher left running, and closing orders that are complete.
+//! Taking over what an earlier dispatcher left running.
 
 use super::jobs::{self, JobRecord};
 use super::{Dispatcher, JobCompletion, Watched};
 use crate::admit::reservations::now_epoch;
 use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, WorkItem};
-use crate::ledger::{compute_order_blockers, store::LedgerState};
+use crate::ledger::store::LedgerState;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -77,23 +77,6 @@ impl Dispatcher {
             now,
             tx,
         );
-    }
-
-    /// An order whose plan is complete and whose slices are all landed or abandoned is done.
-    pub(super) fn close_orders(&mut self, state: &LedgerState, now: i64) {
-        for order in state.items.values() {
-            let ItemDetails::Order(details) = &order.details else {
-                continue;
-            };
-            if order.state != ItemState::Ready || !details.plan_empty {
-                continue;
-            }
-            let blockers = compute_order_blockers(state, order);
-            if blockers.unlanded_slices.is_empty() {
-                // The ledger may still refuse; the order then stays open.
-                let _ = self.ledger.record_outcome(&order.id, Outcome::Done, now);
-            }
-        }
     }
 }
 

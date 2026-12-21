@@ -640,8 +640,18 @@ and starts every ready item that fits until none fits:
   `[executors.<kind>]` with `command`, `timeout_secs`, `allowance_mib`, `exit_codes`, `outcomes`).
 - **Publication**: only `landing` is serialized per repository; attempts, reviews, and checks of
   the same repository run side by side.
-- **Holds & self-check**: every unstarted ready item appends one JSON line to `holds.jsonl` and
-  updates `holds.json`; any ready item that fits and stays unstarted for 5 seconds raises an
+- **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
+  dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
+  `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).
+- **Truth of a landing**: the landing executor's `landed` command is asked before every landing
+  and after any report but success (exit 0 contained, 1 not, else unknown). The attempt
+  executor's `kept` command is asked before an attempt counts as passed.
+- **Retries and bounds**: transport failures, invalid verdicts and queued landings wait
+  `retry_wait_secs` (60), doubling up to `retry_wait_max_secs` (3600). A slice has
+  `repair_rounds_max` (6) repair rounds; a check that cannot run `check_transport_limit` (6)
+  times is held. Success needs exit status 0; an unknown outcome word is a failure.
+- **Holds & self-check**: a ready item that is not started appends one JSON line to
+  `holds.jsonl` when its reason changes and updates `holds.json`; any ready item that fits and stays unstarted for 5 seconds raises an
   `engine_fault` event in `events.jsonl` and triggers immediate reconciliation. A failure reason
   class that grows across completions (`reason_class_fault_threshold`, default 3 in 300 s) also
   raises an `engine_fault` event (`growing_failure_reason_class`) in `events.jsonl`.
