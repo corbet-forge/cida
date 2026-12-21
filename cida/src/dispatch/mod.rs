@@ -1067,21 +1067,30 @@ impl Dispatcher {
             .acquire_lease(&item.id, &holder, std::process::id(), ttl, now)
             .map_err(|e| format!("acquire lease: {e}"))?;
 
-        let result_file = self
-            .opts
-            .state_dir
-            .join("results")
-            .join(format!("{}.{}.json", item.id, seq));
-        let peak_file = self
-            .opts
-            .state_dir
-            .join("peaks")
-            .join(format!("{}.{}.kib", item.id, seq));
-        let log_file = self
-            .opts
-            .state_dir
-            .join("logs")
-            .join(format!("{}.{}.log", item.id, seq));
+        let result_file = self.opts.state_dir.join("results").join(format!(
+            "{}.{}.{}.json",
+            item.id,
+            std::process::id(),
+            seq
+        ));
+        let peak_file = self.opts.state_dir.join("peaks").join(format!(
+            "{}.{}.{}.kib",
+            item.id,
+            std::process::id(),
+            seq
+        ));
+        let log_file = self.opts.state_dir.join("logs").join(format!(
+            "{}.{}.{}.log",
+            item.id,
+            std::process::id(),
+            seq
+        ));
+
+        // A dispatcher that was killed may have left jobs running; they must not be able to write
+        // into, or leave behind, the file this job's verdict is read from (the name carries our
+        // pid, and a file left by an earlier process with the same pid is removed).
+        let _ = fs::remove_file(&result_file);
+        let _ = fs::remove_file(&peak_file);
 
         let expanded = expand_command(&exec.command, item, owning_slice, &result_file);
         let Some((prog, args)) = expanded.split_first() else {
