@@ -1146,6 +1146,75 @@ pub fn decide(
     decide_with_reserved(snapshot, settings, request, peak, request.reserved_kib)
 }
 
+/// Dispatcher admission rule (section 3 of the dispatcher specification):
+/// - `H = min(host MemAvailable, each applicable finite cgroup limit - current)`
+/// - `B = sum of outstanding startup allowances minus measured growth per job, floored at 0`
+/// - `P = memory full PSI >= 1% AND swap-out >= 10 MiB/s`, sustained for 2 consecutive 5s windows
+///   (swap-in alone never vetoes; no forced admission by elapsed time)
+/// - Fits iff `!P` and `H - B - allowance >= headroom_floor` (4 GiB default).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DispatchAdmissionRule {
+    /// Minimum headroom left after subtracting outstanding startup allowances and the job's own
+    /// allowance, in KiB (default: 4 GiB = 4 * 1024 * 1024 KiB).
+    pub headroom_floor_kib: u64,
+}
+
+impl Default for DispatchAdmissionRule {
+    fn default() -> Self {
+        DispatchAdmissionRule {
+            headroom_floor_kib: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// Outcome of evaluating [`decide_dispatch`] on one shared [`probe::SensorReading`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DispatchDecision {
+    pub allow: bool,
+    /// `None` when allowed; `"pressure_veto"` or `"memory"` when refused.
+    pub reason: Option<String>,
+    pub headroom_kib: u64,
+    pub reserved_kib: u64,
+    pub allowance_kib: u64,
+    pub floor_kib: u64,
+    /// `headroom_kib - reserved_kib - allowance_kib` (must be `>= floor_kib` to allow).
+    pub remaining_after_kib: i128,
+    pub peak_source: PeakSource,
+}
+
+/// Pure dispatcher admission check extending `cida::admit` with the section-3 rule:
+/// - Free memory (effective headroom `H`) minus outstanding startup allowances (`B`), minus the
+///   job's own allowance (`A`), must be at least `headroom_floor_kib` (4 GiB).
+/// - Sustained memory pressure (`full` PSI + swap-OUT) vetoes; swap-in alone never vetoes.
+/// - Never forces admission based on elapsed time.
+pub fn decide_dispatch(
+    reading: &probe::SensorReading,
+    rule: &DispatchAdmissionRule,
+    peak: PeakSource,
+    reserved_kib: u64,
+) -> DispatchDecision {
+    let allowance_kib = peak.kib().max(1);
+    let remaining_after_kib =
+        reading.headroom_kib as i128 - reserved_kib as i128 - allowance_kib as i128;
+    let reason = if reading.sustained_pressure_veto {
+        Some("pressure_veto".to_string())
+    } else if remaining_after_kib < rule.headroom_floor_kib as i128 {
+        Some("memory".to_string())
+    } else {
+        None
+    };
+    DispatchDecision {
+        allow: reason.is_none(),
+        reason,
+        headroom_kib: reading.headroom_kib,
+        reserved_kib,
+        allowance_kib,
+        floor_kib: rule.headroom_floor_kib,
+        remaining_after_kib,
+        peak_source: peak,
+    }
+}
+
 /// Whole peaks that fit in `room_kib` (0 when the room is negative or less than one peak).
 fn whole_peaks(room_kib: i128, peak_kib: u64) -> u64 {
     if room_kib < peak_kib as i128 {
@@ -1756,6 +1825,8 @@ pub(crate) struct Parsed {
     pub(crate) reserve_id: Option<String>,
     /// `--boot-id <id>` (reserve/release only): pin the boot id.
     pub(crate) boot_id: Option<String>,
+    /// `--ledger-dir <dir>` (status only): ledger directory for engine counts.
+    pub(crate) ledger_dir: Option<PathBuf>,
 }
 
 pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
@@ -1812,6 +1883,7 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
         now_epoch: None,
         reserve_id: None,
         boot_id: None,
+        ledger_dir: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -2101,6 +2173,9 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
             "--id" if mode == "release" => p.reserve_id = Some(value(&mut i)?),
             "--boot-id" if mode == "reserve" || mode == "release" => {
                 p.boot_id = Some(value(&mut i)?)
+            }
+            "--ledger-dir" if mode == "status" => {
+                p.ledger_dir = Some(PathBuf::from(value(&mut i)?))
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -2758,6 +2833,7 @@ fn enter_main(args: &[String]) -> i32 {
     let mut proc_root: Option<PathBuf> = None;
     let mut cgroup_root: Option<PathBuf> = None;
     let mut systemctl: Option<String> = None;
+    let mut peak_out: Option<PathBuf> = None;
     // Same config layering as every other admit entry point: an explicit
     // --config in the head args wins, else $CIDA_ADMIT_CONFIG, then env.
     let mut enter_config: Option<PathBuf> = None;
@@ -2810,6 +2886,10 @@ fn enter_main(args: &[String]) -> i32 {
                 Ok(v) => systemctl = Some(v),
                 Err(e) => return usage_err(&e),
             },
+            "--peak-out" => match take(&mut i) {
+                Ok(v) => peak_out = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
             // Already consumed by the pre-scan above (which fed `load_with_env`);
             // consume the value here too so `--config <p>` is not unknown.
             "--config" => match take(&mut i) {
@@ -2837,7 +2917,7 @@ fn enter_main(args: &[String]) -> i32 {
     let proc_root = proc_root.unwrap_or_else(|| PathBuf::from("/proc"));
     let cgroup_root = cgroup_root.unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
     let systemctl = systemctl.unwrap_or_else(|| "systemctl".to_string());
-    run::enter_scope(
+    run::enter_scope_with_peak_out(
         &id,
         &state_dir,
         &proc_root,
@@ -2845,6 +2925,7 @@ fn enter_main(args: &[String]) -> i32 {
         &systemctl,
         &settings,
         &command,
+        peak_out.as_deref(),
     )
 }
 

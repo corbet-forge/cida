@@ -460,6 +460,31 @@ pub fn enter_scope(
     settings: &Settings,
     command: &[String],
 ) -> i32 {
+    enter_scope_with_peak_out(
+        id,
+        state_dir,
+        proc_root,
+        cgroup_root,
+        systemctl,
+        settings,
+        command,
+        None,
+    )
+}
+
+/// Like [`enter_scope`], optionally writing the measured cgroup peak (in KiB) to `peak_out`
+/// right before the scope exits and its cgroup directory is reclaimed by systemd.
+#[allow(clippy::too_many_arguments)]
+pub fn enter_scope_with_peak_out(
+    id: &str,
+    state_dir: &Path,
+    proc_root: &Path,
+    cgroup_root: &Path,
+    systemctl: &str,
+    settings: &Settings,
+    command: &[String],
+    peak_out: Option<&Path>,
+) -> i32 {
     let boot_id = reservations::current_boot_id(proc_root);
     let uid = reservations::self_uid(proc_root);
     let refuse = |why: &str| -> i32 {
@@ -583,6 +608,12 @@ pub fn enter_scope(
         .saturating_add(swap_peak_kib)
         .max(committed_kib);
     if peak_kib > 0 {
+        if let Some(path) = peak_out {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, format!("{peak_kib}\n"));
+        }
         let class_repo = reservations::with_reservations(state_dir, &boot_id, |res| {
             res.find(id).map(|r| (r.class.clone(), r.repo.clone()))
         })

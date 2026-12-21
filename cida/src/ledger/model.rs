@@ -476,6 +476,10 @@ pub struct WorkItem {
     pub outcome: Option<Outcome>,
     #[serde(default)]
     pub successor_ids: Vec<String>,
+    /// Measured peak memory (KiB) of this job's cgroup when it finished (used to refine future
+    /// allowances for the same kind of job).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_kib: Option<u64>,
     pub created_at: i64,
     pub updated_at: i64,
     pub details: ItemDetails,

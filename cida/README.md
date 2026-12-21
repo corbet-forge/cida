@@ -621,3 +621,29 @@ cida ledger why <item-id> [--state-dir <dir>] [--json]
 cida ledger reconcile [--state-dir <dir>] [--json]
 cida ledger rules [--json]
 ```
+
+## run (dispatcher loop)
+
+`cida run --executors <file.toml>` runs one self-regulating dispatch loop over the durable ledger
+(`cida::dispatch`). On every job completion event and at least once per second it reconciles
+expired/dead leases, samples host/cgroup memory and pressure sensors, commissions ready slices,
+and starts every ready item that fits until none fits:
+
+- **Fits**: effective headroom `H = min(MemAvailable, finite cgroup limit - current)` minus
+  outstanding startup allowances `B` minus the job's own allowance `A` is at least 4 GiB, and
+  sustained memory pressure (`full` PSI >= 1% AND swap-out >= 10 MiB/s across two consecutive
+  5-second windows) is false. Swap-in alone never vetoes; elapsed time never forces admission.
+- **Isolation & peak learning**: each job runs in its own `systemd-run --user --scope` with
+  `TasksMax` via `cida admit enter`. Before the scope exits, its cgroup `memory.peak` is saved
+  both into the ledger item and `peaks.json`, raising the next allowance for that kind of job.
+- **Executors**: commands live outside `cida` in a small TOML file (`[defaults]` and
+  `[executors.<kind>]` with `command`, `timeout_secs`, `allowance_mib`, `exit_codes`, `outcomes`).
+- **Publication**: only `landing` is serialized per repository; attempts, reviews, and checks of
+  the same repository run side by side.
+- **Holds & self-check**: every unstarted ready item appends one JSON line to `holds.jsonl` and
+  updates `holds.json`; any ready item that fits and stays unstarted for 5 seconds raises an
+  `engine_fault` event in `events.jsonl` and triggers immediate reconciliation.
+- **`cida status`**: one lock-free screen showing items by state, landed per hour (1 h, 6 h, 24 h),
+  unfinished work by reason, the oldest hold, host CPU busy % from `/proc/stat` deltas (never
+  load average), free memory, and paging rates (`swapin` and `swapout`).
+

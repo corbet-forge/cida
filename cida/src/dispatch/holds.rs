@@ -1,0 +1,281 @@
+//! Hold logging and 5-second stall self-check for the `cida run` dispatcher.
+//!
+//! - Every time a ready item is not started during a dispatch cycle, one JSON line is appended
+//!   to `<state_dir>/holds.jsonl` with: item, reason, since when, free bytes, reservations,
+//!   requested bytes, and the lock or prerequisite it waits on.
+//! - The current active hold set is atomically written to `<state_dir>/holds.json` so
+//!   `cida status` can inspect unfinished holds and the oldest hold lock-free.
+//! - If a ready item fits admission and stays unstarted for `stall_fault_secs` (default 5 s),
+//!   [`SelfCheckTracker`] records an `engine_fault` event to `<state_dir>/events.jsonl` and
+//!   triggers immediate reconciliation.
+
+use crate::admit::peaks::format_iso8601_utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+/// One recorded hold for a ready item that was not started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldEntry {
+    pub item: String,
+    pub kind: String,
+    pub repo: String,
+    pub reason: String,
+    /// Epoch seconds when this item first entered this hold.
+    pub since: i64,
+    /// Epoch seconds of this dispatch observation.
+    pub recorded_at: i64,
+    /// Effective free headroom bytes (`H * 1024`).
+    pub free_bytes: u64,
+    /// Outstanding startup reservations in bytes (`B * 1024`).
+    pub reservations_bytes: u64,
+    /// Job's own startup allowance in bytes (`A * 1024`).
+    pub requested_bytes: u64,
+    /// Lock holder, prerequisite, executor name, or pressure/memory detail waited on.
+    pub waiting_on: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub psi_full_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swapout_mib_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swapin_mib_per_s: Option<f64>,
+    pub next_wakeup_epoch: i64,
+}
+
+/// Atomic lock-free snapshot of currently active dispatcher holds (`holds.json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveHoldsSnapshot {
+    pub updated_at: i64,
+    pub holds: Vec<HoldEntry>,
+}
+
+/// Event recorded when a fitting ready item stays unstarted for `>= stall_fault_secs` (5 s).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineFaultEvent {
+    pub ts: String,
+    pub epoch: i64,
+    pub event: String,
+    pub code: String,
+    pub item: String,
+    pub kind: String,
+    pub repo: String,
+    pub unstarted_secs: i64,
+    pub free_bytes: u64,
+    pub reservations_bytes: u64,
+    pub allowance_bytes: u64,
+    pub detail: String,
+}
+
+pub fn holds_log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("holds.jsonl")
+}
+
+pub fn holds_snapshot_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("holds.json")
+}
+
+pub fn events_log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("events.jsonl")
+}
+
+/// Lock-free read of active holds (`holds.json`) for `cida status`.
+pub fn load_active_holds(state_dir: &Path) -> Vec<HoldEntry> {
+    let Ok(raw) = fs::read_to_string(holds_snapshot_path(state_dir)) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<ActiveHoldsSnapshot>(&raw)
+        .map(|s| s.holds)
+        .unwrap_or_default()
+}
+
+/// Lock-free read of engine fault events (`events.jsonl`) for `cida status`.
+pub fn load_engine_faults(state_dir: &Path) -> Vec<EngineFaultEvent> {
+    let Ok(raw) = fs::read_to_string(events_log_path(state_dir)) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<EngineFaultEvent>(l).ok())
+        .collect()
+}
+
+/// Manages active hold timestamps (`since`), append-only `holds.jsonl`, atomic `holds.json`,
+/// and `events.jsonl`.
+#[derive(Debug, Clone)]
+pub struct HoldStore {
+    state_dir: PathBuf,
+    active: BTreeMap<String, HoldEntry>,
+}
+
+impl HoldStore {
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        let dir = state_dir.into();
+        let mut active = BTreeMap::new();
+        for h in load_active_holds(&dir) {
+            active.insert(h.item.clone(), h);
+        }
+        HoldStore {
+            state_dir: dir,
+            active,
+        }
+    }
+
+    /// Record one hold observation for an unstarted ready item: preserves `since` while the
+    /// same `(item, reason)` persists, updates the in-memory map, and appends one line to
+    /// `<state_dir>/holds.jsonl`.
+    pub fn record_hold(&mut self, mut entry: HoldEntry) -> Result<HoldEntry, String> {
+        if let Some(prev) = self.active.get(&entry.item) {
+            if prev.reason == entry.reason {
+                entry.since = prev.since;
+            }
+        }
+        let line =
+            serde_json::to_string(&entry).map_err(|e| format!("serialize hold entry: {e}"))?;
+        fs::create_dir_all(&self.state_dir)
+            .map_err(|e| format!("create state dir {}: {e}", self.state_dir.display()))?;
+        let path = holds_log_path(&self.state_dir);
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        writeln!(f, "{line}").map_err(|e| format!("write {}: {e}", path.display()))?;
+        self.active.insert(entry.item.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    /// Remove any item that is no longer held (e.g. started or no longer ready) and atomically
+    /// persist `<state_dir>/holds.json`.
+    pub fn sync_active(&mut self, still_held: &BTreeSet<String>, now: i64) -> Result<(), String> {
+        self.active.retain(|id, _| still_held.contains(id));
+        fs::create_dir_all(&self.state_dir)
+            .map_err(|e| format!("create state dir {}: {e}", self.state_dir.display()))?;
+        let snap = ActiveHoldsSnapshot {
+            updated_at: now,
+            holds: self.active.values().cloned().collect(),
+        };
+        let encoded =
+            serde_json::to_string_pretty(&snap).map_err(|e| format!("serialize holds: {e}"))?;
+        let target = holds_snapshot_path(&self.state_dir);
+        let tmp = self
+            .state_dir
+            .join(format!(".holds.json.tmp.{}", std::process::id()));
+        fs::write(&tmp, format!("{encoded}\n"))
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &target)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), target.display()))?;
+        Ok(())
+    }
+
+    pub fn active_holds(&self) -> Vec<HoldEntry> {
+        self.active.values().cloned().collect()
+    }
+
+    /// Append one [`EngineFaultEvent`] to `<state_dir>/events.jsonl`.
+    pub fn record_fault(&self, fault: &EngineFaultEvent) -> Result<(), String> {
+        fs::create_dir_all(&self.state_dir)
+            .map_err(|e| format!("create state dir {}: {e}", self.state_dir.display()))?;
+        let path = events_log_path(&self.state_dir);
+        let line =
+            serde_json::to_string(fault).map_err(|e| format!("serialize fault event: {e}"))?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        writeln!(f, "{line}").map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Candidate information passed to [`SelfCheckTracker`] for a ready item that fits admission
+/// yet stayed unstarted after a dispatch pass.
+#[derive(Debug, Clone)]
+pub struct FittingUnstarted {
+    pub item: String,
+    pub kind: String,
+    pub repo: String,
+    pub free_bytes: u64,
+    pub reservations_bytes: u64,
+    pub allowance_bytes: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedStall {
+    first_seen: i64,
+    last_fault_emitted: Option<i64>,
+}
+
+/// Self-check: if a ready item fits admission and stays unstarted for `>= stall_fault_secs`
+/// (default 5 seconds), raise an [`EngineFaultEvent`].
+#[derive(Debug, Clone)]
+pub struct SelfCheckTracker {
+    stall_fault_secs: i64,
+    tracked: BTreeMap<String, TrackedStall>,
+}
+
+impl SelfCheckTracker {
+    pub fn new(stall_fault_secs: i64) -> Self {
+        SelfCheckTracker {
+            stall_fault_secs: stall_fault_secs.max(1),
+            tracked: BTreeMap::new(),
+        }
+    }
+
+    /// Update tracked fitting-but-unstarted ready items at epoch `now` and return any new
+    /// [`EngineFaultEvent`]s raised on this check.
+    pub fn observe(
+        &mut self,
+        fitting_unstarted: &[FittingUnstarted],
+        now: i64,
+    ) -> Vec<EngineFaultEvent> {
+        let current_ids: BTreeSet<&str> =
+            fitting_unstarted.iter().map(|c| c.item.as_str()).collect();
+        self.tracked
+            .retain(|id, _| current_ids.contains(id.as_str()));
+
+        let mut faults = Vec::new();
+        for cand in fitting_unstarted {
+            let entry = self
+                .tracked
+                .entry(cand.item.clone())
+                .or_insert(TrackedStall {
+                    first_seen: now,
+                    last_fault_emitted: None,
+                });
+            let elapsed = now.saturating_sub(entry.first_seen);
+            if elapsed >= self.stall_fault_secs {
+                let should_emit = match entry.last_fault_emitted {
+                    None => true,
+                    Some(prev) => now.saturating_sub(prev) >= self.stall_fault_secs,
+                };
+                if should_emit {
+                    entry.last_fault_emitted = Some(now);
+                    faults.push(EngineFaultEvent {
+                        ts: format_iso8601_utc(now),
+                        epoch: now,
+                        event: "engine_fault".to_string(),
+                        code: "ready_item_fitting_unstarted".to_string(),
+                        item: cand.item.clone(),
+                        kind: cand.kind.clone(),
+                        repo: cand.repo.clone(),
+                        unstarted_secs: elapsed,
+                        free_bytes: cand.free_bytes,
+                        reservations_bytes: cand.reservations_bytes,
+                        allowance_bytes: cand.allowance_bytes,
+                        detail: cand.detail.clone(),
+                    });
+                }
+            }
+        }
+        faults
+    }
+
+    pub fn clear(&mut self, item_id: &str) {
+        self.tracked.remove(item_id);
+    }
+}

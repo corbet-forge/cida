@@ -19,11 +19,17 @@
 //! (`memory.unreadable`), never a panic: the bar still sees the workers and stops.
 
 use crate::admit::peaks;
-use crate::admit::probe::{parse_vmstat_pswpin, parse_vmstat_refault_anon, Probe as _, ProcProbe};
+use crate::admit::probe::{
+    pages_per_s_to_mib_per_s, parse_proc_stat, parse_vmstat_pswpin, parse_vmstat_pswpout,
+    parse_vmstat_refault_anon, CpuUtilization, Probe as _, ProcProbe, ProcStatSample,
+};
 use crate::admit::requeue::{self, RequeueEntry, StopEvent};
 use crate::admit::reservations::{self, ResState, Reservation};
 use crate::admit::{format_gib, Settings};
-use std::collections::HashMap;
+use crate::dispatch::holds::{self, EngineFaultEvent, HoldEntry};
+use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome};
+use crate::ledger::store::load_store;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -82,6 +88,13 @@ pub struct MemoryStatus {
     /// Swap-ins per second from the swap-rate cache, a delta over the previous
     /// reading; `None` when no usable previous reading exists.
     pub swapin_per_s: Option<f64>,
+    /// Swap-ins in MiB/s (assuming 4 KiB pages); `None` when `swapin_per_s` is `None`.
+    pub swapin_mib_per_s: Option<f64>,
+    /// Swap-outs (`pswpout`) per second from the swap-rate cache; `None` when no
+    /// usable previous reading exists.
+    pub swapout_per_s: Option<f64>,
+    /// Swap-outs in MiB/s (assuming 4 KiB pages); `None` when `swapout_per_s` is `None`.
+    pub swapout_mib_per_s: Option<f64>,
     /// Anonymous working-set refaults per second, likewise from the cache;
     /// `None` when no usable previous reading exists or the counter is absent.
     pub refault_anon_per_s: Option<f64>,
@@ -97,6 +110,65 @@ pub struct MemoryStatus {
     pub unreadable: Option<String>,
 }
 
+/// Host CPU status computed strictly from `/proc/stat` deltas (never load average).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuStatus {
+    pub busy_pct: Option<f64>,
+    pub idle_pct: Option<f64>,
+    pub iowait_pct: Option<f64>,
+    pub steal_pct: Option<f64>,
+    pub ctxt_per_s: Option<f64>,
+    pub processes_per_s: Option<f64>,
+    pub procs_running: Option<u64>,
+    pub procs_blocked: Option<u64>,
+}
+
+/// Counts of ledger work items by lifecycle state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemsByState {
+    pub waiting: usize,
+    pub ready: usize,
+    pub running: usize,
+    pub held: usize,
+    pub terminal: usize,
+    pub total: usize,
+}
+
+/// Landed throughput over the last 1 h, 6 h, and 24 h.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LandedThroughput {
+    pub last_1h_count: usize,
+    pub last_1h_per_hour: f64,
+    pub last_6h_count: usize,
+    pub last_6h_per_hour: f64,
+    pub last_24h_count: usize,
+    pub last_24h_per_hour: f64,
+}
+
+/// Summary of the oldest active hold across dispatcher holds and ledger held items.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OldestHoldSummary {
+    pub item: String,
+    pub kind: String,
+    pub repo: String,
+    pub reason: String,
+    pub since: i64,
+    pub age_secs: i64,
+    pub waiting_on: String,
+    pub free_bytes: Option<u64>,
+    pub reservations_bytes: Option<u64>,
+}
+
+/// One-screen summary of the dispatcher ledger, holds, throughput, and engine faults.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineStatus {
+    pub items_by_state: ItemsByState,
+    pub landed: LandedThroughput,
+    pub unfinished_by_reason: BTreeMap<String, usize>,
+    pub oldest_hold: Option<OldestHoldSummary>,
+    pub faults_today: Vec<EngineFaultEvent>,
+}
+
 /// The whole state report: one reading, one timestamp.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusReport {
@@ -105,6 +177,8 @@ pub struct StatusReport {
     /// `YYYY-MM-DD`, the first 10 bytes of `timestamp`.
     pub today_utc: String,
     pub memory: MemoryStatus,
+    pub cpu: CpuStatus,
+    pub engine: EngineStatus,
     pub workers: Vec<WorkerStatus>,
     /// Stops whose `ts` starts with `today_utc`, in file order.
     pub stops_today: Vec<StopEvent>,
@@ -203,6 +277,7 @@ fn worker_status(
 struct SwapCache {
     recorded_at_epoch_s: i64,
     pswpin: Option<u64>,
+    pswpout: Option<u64>,
     workingset_refault_anon: Option<u64>,
 }
 
@@ -217,6 +292,7 @@ fn read_swap_cache(state_dir: &Path) -> Option<SwapCache> {
     Some(SwapCache {
         recorded_at_epoch_s: obj.get("recorded_at_epoch_s")?.as_i64()?,
         pswpin: obj.get("pswpin").and_then(serde_json::Value::as_u64),
+        pswpout: obj.get("pswpout").and_then(serde_json::Value::as_u64),
         workingset_refault_anon: obj
             .get("workingset_refault_anon")
             .and_then(serde_json::Value::as_u64),
@@ -227,6 +303,7 @@ fn write_swap_cache(state_dir: &Path, cache: &SwapCache) {
     let doc = serde_json::json!({
         "recorded_at_epoch_s": cache.recorded_at_epoch_s,
         "pswpin": cache.pswpin,
+        "pswpout": cache.pswpout,
         "workingset_refault_anon": cache.workingset_refault_anon,
     });
     let target = swap_cache_path(state_dir);
@@ -248,10 +325,11 @@ fn cached_swap_rates(
     proc_root: &Path,
     now_epoch: i64,
     psi_full_avg10: Option<f64>,
-) -> (Option<f64>, Option<f64>, bool) {
+) -> (Option<f64>, Option<f64>, Option<f64>, bool) {
     // The current raw counters, read directly in this call (lock-free, no sleep).
     let vmstat = std::fs::read_to_string(proc_root.join("vmstat")).ok();
     let cur_pswpin = vmstat.as_deref().and_then(parse_vmstat_pswpin);
+    let cur_pswpout = vmstat.as_deref().and_then(parse_vmstat_pswpout);
     let cur_refault_anon = vmstat.as_deref().and_then(parse_vmstat_refault_anon);
     let previous = read_swap_cache(state_dir);
     // Always record this reading for the next invocation, best-effort: a
@@ -261,15 +339,16 @@ fn cached_swap_rates(
         &SwapCache {
             recorded_at_epoch_s: now_epoch,
             pswpin: cur_pswpin,
+            pswpout: cur_pswpout,
             workingset_refault_anon: cur_refault_anon,
         },
     );
     let Some(prev) = previous else {
-        return (None, None, false);
+        return (None, None, None, false);
     };
     let elapsed = now_epoch - prev.recorded_at_epoch_s;
     if elapsed <= 0 || elapsed > 300 {
-        return (None, None, false);
+        return (None, None, None, false);
     }
     let secs = elapsed as f64;
     let rate = |old: Option<u64>, new: Option<u64>| match (old, new) {
@@ -277,6 +356,7 @@ fn cached_swap_rates(
         _ => None,
     };
     let swapin_per_s = rate(prev.pswpin, cur_pswpin);
+    let swapout_per_s = rate(prev.pswpout, cur_pswpout);
     let refault_anon_per_s = rate(prev.workingset_refault_anon, cur_refault_anon);
     let swap_active = match (swapin_per_s, refault_anon_per_s, psi_full_avg10) {
         (Some(rate), refault_anon, Some(full)) => {
@@ -286,7 +366,270 @@ fn cached_swap_rates(
         }
         _ => false,
     };
-    (swapin_per_s, refault_anon_per_s, swap_active)
+    (swapin_per_s, swapout_per_s, refault_anon_per_s, swap_active)
+}
+
+struct CpuCache {
+    recorded_at_epoch_s: i64,
+    sample: ProcStatSample,
+}
+
+fn cpu_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("status-cpu-cache.json")
+}
+
+fn read_cpu_cache(state_dir: &Path) -> Option<CpuCache> {
+    let text = std::fs::read_to_string(cpu_cache_path(state_dir)).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let obj = doc.as_object()?;
+    let get_u64 = |k: &str| obj.get(k).and_then(serde_json::Value::as_u64);
+    Some(CpuCache {
+        recorded_at_epoch_s: obj.get("recorded_at_epoch_s")?.as_i64()?,
+        sample: ProcStatSample {
+            user: get_u64("user")?,
+            nice: get_u64("nice")?,
+            system: get_u64("system")?,
+            idle: get_u64("idle")?,
+            iowait: get_u64("iowait")?,
+            irq: get_u64("irq")?,
+            softirq: get_u64("softirq")?,
+            steal: get_u64("steal")?,
+            ctxt: get_u64("ctxt"),
+            processes: get_u64("processes"),
+            procs_running: get_u64("procs_running"),
+            procs_blocked: get_u64("procs_blocked"),
+        },
+    })
+}
+
+fn write_cpu_cache(state_dir: &Path, cache: &CpuCache) {
+    let s = &cache.sample;
+    let doc = serde_json::json!({
+        "recorded_at_epoch_s": cache.recorded_at_epoch_s,
+        "user": s.user,
+        "nice": s.nice,
+        "system": s.system,
+        "idle": s.idle,
+        "iowait": s.iowait,
+        "irq": s.irq,
+        "softirq": s.softirq,
+        "steal": s.steal,
+        "ctxt": s.ctxt,
+        "processes": s.processes,
+        "procs_running": s.procs_running,
+        "procs_blocked": s.procs_blocked,
+    });
+    let target = cpu_cache_path(state_dir);
+    let tmp = state_dir.join(format!(".status-cpu-cache.json.tmp{}", std::process::id()));
+    if std::fs::write(&tmp, format!("{doc}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    }
+}
+
+/// Host CPU utilization from `/proc/stat` deltas (never `/proc/loadavg`).
+fn cached_cpu_status(state_dir: &Path, proc_root: &Path, now_epoch: i64) -> CpuStatus {
+    let cur = std::fs::read_to_string(proc_root.join("stat"))
+        .ok()
+        .and_then(|c| parse_proc_stat(&c));
+    let Some(cur) = cur else {
+        return CpuStatus {
+            busy_pct: None,
+            idle_pct: None,
+            iowait_pct: None,
+            steal_pct: None,
+            ctxt_per_s: None,
+            processes_per_s: None,
+            procs_running: None,
+            procs_blocked: None,
+        };
+    };
+    let prev = read_cpu_cache(state_dir);
+    write_cpu_cache(
+        state_dir,
+        &CpuCache {
+            recorded_at_epoch_s: now_epoch,
+            sample: cur,
+        },
+    );
+    let delta = prev.and_then(|p| {
+        let elapsed = now_epoch - p.recorded_at_epoch_s;
+        if elapsed <= 0 || elapsed > 300 {
+            None
+        } else {
+            CpuUtilization::from_delta(&p.sample, &cur, elapsed as f64)
+        }
+    });
+    match delta {
+        Some(u) => CpuStatus {
+            busy_pct: Some(u.busy_pct),
+            idle_pct: Some(u.idle_pct),
+            iowait_pct: Some(u.iowait_pct),
+            steal_pct: Some(u.steal_pct),
+            ctxt_per_s: u.ctxt_per_s,
+            processes_per_s: u.processes_per_s,
+            procs_running: cur.procs_running,
+            procs_blocked: cur.procs_blocked,
+        },
+        None => CpuStatus {
+            busy_pct: None,
+            idle_pct: None,
+            iowait_pct: None,
+            steal_pct: None,
+            ctxt_per_s: None,
+            processes_per_s: None,
+            procs_running: cur.procs_running,
+            procs_blocked: cur.procs_blocked,
+        },
+    }
+}
+
+fn collect_engine_status(
+    state_dir: &Path,
+    ledger_dir: Option<&Path>,
+    now_epoch: i64,
+    today_utc: &str,
+) -> EngineStatus {
+    let active_holds: Vec<HoldEntry> = holds::load_active_holds(state_dir);
+    let hold_by_item: HashMap<&str, &HoldEntry> =
+        active_holds.iter().map(|h| (h.item.as_str(), h)).collect();
+    let faults_today: Vec<EngineFaultEvent> = holds::load_engine_faults(state_dir)
+        .into_iter()
+        .filter(|ev| ev.ts.starts_with(today_utc))
+        .collect();
+
+    let mut items_by_state = ItemsByState::default();
+    let mut landed_1h = 0usize;
+    let mut landed_6h = 0usize;
+    let mut landed_24h = 0usize;
+    let mut unfinished_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    let mut oldest_hold: Option<OldestHoldSummary> = None;
+
+    let mut consider_hold = |cand: OldestHoldSummary| {
+        let replace = match &oldest_hold {
+            None => true,
+            Some(cur) => {
+                cand.since < cur.since || (cand.since == cur.since && cand.item < cur.item)
+            }
+        };
+        if replace {
+            oldest_hold = Some(cand);
+        }
+    };
+
+    for h in &active_holds {
+        consider_hold(OldestHoldSummary {
+            item: h.item.clone(),
+            kind: h.kind.clone(),
+            repo: h.repo.clone(),
+            reason: h.reason.clone(),
+            since: h.since,
+            age_secs: now_epoch.saturating_sub(h.since).max(0),
+            waiting_on: h.waiting_on.clone(),
+            free_bytes: Some(h.free_bytes),
+            reservations_bytes: Some(h.reservations_bytes),
+        });
+    }
+
+    if let Some(dir) = ledger_dir {
+        if let Ok(loaded) = load_store(dir) {
+            let state = loaded.state;
+            for item in state.items.values() {
+                items_by_state.total += 1;
+                match item.state {
+                    ItemState::Waiting => items_by_state.waiting += 1,
+                    ItemState::Ready => items_by_state.ready += 1,
+                    ItemState::Running => items_by_state.running += 1,
+                    ItemState::Held => items_by_state.held += 1,
+                    ItemState::Terminal => items_by_state.terminal += 1,
+                }
+
+                // Landed throughput: count landed Slices plus standalone Landings (no owning slice).
+                let is_landed_unit = matches!(item.outcome, Some(Outcome::Landed { .. }))
+                    && (item.kind == ItemKind::Slice
+                        || (item.kind == ItemKind::Landing && item.slice_id.is_none()));
+                if is_landed_unit {
+                    let age = now_epoch.saturating_sub(item.updated_at);
+                    if (0..=3600).contains(&age) {
+                        landed_1h += 1;
+                    }
+                    if (0..=6 * 3600).contains(&age) {
+                        landed_6h += 1;
+                    }
+                    if (0..=24 * 3600).contains(&age) {
+                        landed_24h += 1;
+                    }
+                }
+
+                // Unfinished work by reason (skip `Waiting` slices that are simply waiting on an
+                // active child work item so we don't double-count the same in-flight slice).
+                if item.state != ItemState::Terminal {
+                    let is_container_waiting_on_child = item.state == ItemState::Waiting
+                        && matches!(
+                            &item.details,
+                            ItemDetails::Slice(sd) if sd.active_work_id.is_some()
+                        );
+                    if !is_container_waiting_on_child {
+                        let reason_key = match item.state {
+                            ItemState::Running => "running".to_string(),
+                            ItemState::Held => {
+                                let r = item
+                                    .hold
+                                    .as_ref()
+                                    .map(|h| h.reason.as_str())
+                                    .unwrap_or("held");
+                                if let Some(h) = &item.hold {
+                                    consider_hold(OldestHoldSummary {
+                                        item: item.id.clone(),
+                                        kind: item.kind.as_str().to_string(),
+                                        repo: item.repo.clone(),
+                                        reason: h.reason.clone(),
+                                        since: h.since,
+                                        age_secs: now_epoch.saturating_sub(h.since).max(0),
+                                        waiting_on: h
+                                            .detail
+                                            .clone()
+                                            .or_else(|| h.owner.clone())
+                                            .unwrap_or_else(|| "manual_hold".to_string()),
+                                        free_bytes: None,
+                                        reservations_bytes: None,
+                                    });
+                                }
+                                format!("held:{r}")
+                            }
+                            ItemState::Waiting => {
+                                if !item.prerequisites.is_empty() {
+                                    "waiting:prerequisite".to_string()
+                                } else {
+                                    "waiting:other".to_string()
+                                }
+                            }
+                            ItemState::Ready => match hold_by_item.get(item.id.as_str()) {
+                                Some(h) => format!("ready:{}", h.reason),
+                                None => "ready:eligible".to_string(),
+                            },
+                            ItemState::Terminal => unreachable!(),
+                        };
+                        *unfinished_by_reason.entry(reason_key).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    EngineStatus {
+        items_by_state,
+        landed: LandedThroughput {
+            last_1h_count: landed_1h,
+            last_1h_per_hour: landed_1h as f64,
+            last_6h_count: landed_6h,
+            last_6h_per_hour: landed_6h as f64 / 6.0,
+            last_24h_count: landed_24h,
+            last_24h_per_hour: landed_24h as f64 / 24.0,
+        },
+        unfinished_by_reason,
+        oldest_hold,
+        faults_today,
+    }
 }
 
 /// Collect one lock-free, sleep-free state report. `now_epoch` pins the timestamp
@@ -295,6 +638,19 @@ fn cached_swap_rates(
 pub fn collect_status(
     settings: &Settings,
     state_dir: &Path,
+    proc_root: &Path,
+    cgroup_root: &Path,
+    now_epoch: i64,
+) -> StatusReport {
+    collect_status_with_ledger(settings, state_dir, None, proc_root, cgroup_root, now_epoch)
+}
+
+/// Like [`collect_status`], also loading durable ledger counts, landed throughput, unfinished
+/// work by reason, and oldest hold from `ledger_dir` (lock-free).
+pub fn collect_status_with_ledger(
+    settings: &Settings,
+    state_dir: &Path,
+    ledger_dir: Option<&Path>,
     proc_root: &Path,
     cgroup_root: &Path,
     now_epoch: i64,
@@ -320,7 +676,7 @@ pub fn collect_status(
                     .min(u64::MAX as u128) as u64;
             let budget_kib =
                 snap.mem_available as i128 + arc_credit_kib as i128 - reserved_kib as i128;
-            let (swapin_per_s, refault_anon_per_s, swap_active) = cached_swap_rates(
+            let (swapin_per_s, swapout_per_s, refault_anon_per_s, swap_active) = cached_swap_rates(
                 settings,
                 state_dir,
                 proc_root,
@@ -341,6 +697,9 @@ pub fn collect_status(
                 psi_full_avg10: Some(snap.psi_full_avg10),
                 psi_full_avg60: Some(snap.psi_full_avg60),
                 swapin_per_s,
+                swapin_mib_per_s: swapin_per_s.map(pages_per_s_to_mib_per_s),
+                swapout_per_s,
+                swapout_mib_per_s: swapout_per_s.map(pages_per_s_to_mib_per_s),
                 refault_anon_per_s,
                 swapin_gate_per_s: settings.swapin_gate_per_s,
                 guard_swapin_gate_per_s: settings.guard_swapin_gate_per_s,
@@ -362,6 +721,9 @@ pub fn collect_status(
             psi_full_avg10: None,
             psi_full_avg60: None,
             swapin_per_s: None,
+            swapin_mib_per_s: None,
+            swapout_per_s: None,
+            swapout_mib_per_s: None,
             refault_anon_per_s: None,
             swapin_gate_per_s: settings.swapin_gate_per_s,
             guard_swapin_gate_per_s: settings.guard_swapin_gate_per_s,
@@ -369,6 +731,9 @@ pub fn collect_status(
             unreadable: Some(reason),
         },
     };
+
+    let cpu = cached_cpu_status(state_dir, proc_root, now_epoch);
+    let engine = collect_engine_status(state_dir, ledger_dir, now_epoch, &today_utc);
 
     // Stop events are loaded once: today's stops for the report, and the
     // paused map for the workers (file order; latest pause wins, a later
@@ -401,6 +766,8 @@ pub fn collect_status(
         timestamp,
         today_utc,
         memory,
+        cpu,
+        engine,
         workers,
         stops_today,
         requeue: requeue_entries,
@@ -452,6 +819,9 @@ impl StatusReport {
                 "psi_full_avg10": opt_f64(m.psi_full_avg10),
                 "psi_full_avg60": opt_f64(m.psi_full_avg60),
                 "swapin_per_s": opt_f64(m.swapin_per_s),
+                "swapin_mib_per_s": opt_f64(m.swapin_mib_per_s),
+                "swapout_per_s": opt_f64(m.swapout_per_s),
+                "swapout_mib_per_s": opt_f64(m.swapout_mib_per_s),
                 "refault_anon_per_s": opt_f64(m.refault_anon_per_s),
                 "swapin_gate_per_s": m.swapin_gate_per_s,
                 "guard_swapin_gate_per_s": m.guard_swapin_gate_per_s,
@@ -459,6 +829,53 @@ impl StatusReport {
                 "unreadable": match &m.unreadable {
                     Some(r) => serde_json::json!(r),
                     None => serde_json::Value::Null,
+                },
+            },
+            "cpu": {
+                "busy_pct": opt_f64(self.cpu.busy_pct),
+                "idle_pct": opt_f64(self.cpu.idle_pct),
+                "iowait_pct": opt_f64(self.cpu.iowait_pct),
+                "steal_pct": opt_f64(self.cpu.steal_pct),
+                "ctxt_per_s": opt_f64(self.cpu.ctxt_per_s),
+                "processes_per_s": opt_f64(self.cpu.processes_per_s),
+                "procs_running": opt_u64(self.cpu.procs_running),
+                "procs_blocked": opt_u64(self.cpu.procs_blocked),
+            },
+            "engine": {
+                "items_by_state": {
+                    "waiting": self.engine.items_by_state.waiting,
+                    "ready": self.engine.items_by_state.ready,
+                    "running": self.engine.items_by_state.running,
+                    "held": self.engine.items_by_state.held,
+                    "terminal": self.engine.items_by_state.terminal,
+                    "total": self.engine.items_by_state.total,
+                },
+                "landed_per_hour": {
+                    "last_1h_count": self.engine.landed.last_1h_count,
+                    "last_1h_per_hour": self.engine.landed.last_1h_per_hour,
+                    "last_6h_count": self.engine.landed.last_6h_count,
+                    "last_6h_per_hour": self.engine.landed.last_6h_per_hour,
+                    "last_24h_count": self.engine.landed.last_24h_count,
+                    "last_24h_per_hour": self.engine.landed.last_24h_per_hour,
+                },
+                "unfinished_by_reason": self.engine.unfinished_by_reason,
+                "oldest_hold": match &self.engine.oldest_hold {
+                    Some(h) => serde_json::json!({
+                        "item": h.item,
+                        "kind": h.kind,
+                        "repo": h.repo,
+                        "reason": h.reason,
+                        "since": h.since,
+                        "age_secs": h.age_secs,
+                        "waiting_on": h.waiting_on,
+                        "free_bytes": opt_u64(h.free_bytes),
+                        "reservations_bytes": opt_u64(h.reservations_bytes),
+                    }),
+                    None => serde_json::Value::Null,
+                },
+                "faults_today": {
+                    "count": self.engine.faults_today.len(),
+                    "events": self.engine.faults_today,
                 },
             },
             "workers": self.workers.iter().map(|w| serde_json::json!({
@@ -508,16 +925,95 @@ impl StatusReport {
                 Some(rate) => format!("swapin {}/s", format_rate_value(rate)),
                 None => "swapin: not available".to_string(),
             };
+            let swapout = match m.swapout_per_s {
+                Some(rate) => format!("swapout {}/s", format_rate_value(rate)),
+                None => "swapout: not available".to_string(),
+            };
             let refaults_anon = match m.refault_anon_per_s {
                 Some(rate) => format!("refaults-anon {}/s", format_rate_value(rate)),
                 None => "refaults-anon: not available".to_string(),
             };
             out.push_str(&format!(
-                "memory: free {}, reserved {}, budget {}, {swapin}, {refaults_anon}, pressure-full avg10 {:.2} %\n",
+                "memory: free {}, reserved {}, budget {}, {swapin}, {swapout}, {refaults_anon}, pressure-full avg10 {:.2} %\n",
                 format_gib(m.mem_available_kib.unwrap_or(0)),
                 format_gib(m.reserved_kib),
                 crate::admit::format_gib_signed(m.budget_kib.unwrap_or(0)),
                 m.psi_full_avg10.unwrap_or(0.0),
+            ));
+        }
+        // Host processors busy (from /proc/stat delta, never load average).
+        if let Some(busy) = self.cpu.busy_pct {
+            let idle = self.cpu.idle_pct.unwrap_or(0.0);
+            let iowait = self.cpu.iowait_pct.unwrap_or(0.0);
+            let steal = self.cpu.steal_pct.unwrap_or(0.0);
+            let running = self
+                .cpu
+                .procs_running
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let blocked = self
+                .cpu
+                .procs_blocked
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "cpu: busy {busy:.1}% (idle {idle:.1}%, iowait {iowait:.1}%, steal {steal:.1}%), procs running {running} blocked {blocked}\n"
+            ));
+        } else if self.cpu.procs_running.is_some() || self.cpu.procs_blocked.is_some() {
+            let running = self
+                .cpu
+                .procs_running
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let blocked = self
+                .cpu
+                .procs_blocked
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "cpu: busy not available, procs running {running} blocked {blocked}\n"
+            ));
+        } else {
+            out.push_str("cpu: not available\n");
+        }
+        // Engine one-screen summary: items by state, landed/h, unfinished by reason, oldest hold.
+        let s = &self.engine.items_by_state;
+        let l = &self.engine.landed;
+        out.push_str(&format!(
+            "items: waiting {}, ready {}, running {}, held {}, terminal {} (total {})\n",
+            s.waiting, s.ready, s.running, s.held, s.terminal, s.total
+        ));
+        out.push_str(&format!(
+            "landed/h: 1h {:.1} ({}), 6h {:.1} ({}), 24h {:.1} ({})\n",
+            l.last_1h_per_hour,
+            l.last_1h_count,
+            l.last_6h_per_hour,
+            l.last_6h_count,
+            l.last_24h_per_hour,
+            l.last_24h_count
+        ));
+        if self.engine.unfinished_by_reason.is_empty() {
+            out.push_str("unfinished by reason: none\n");
+        } else {
+            let parts: Vec<String> = self
+                .engine
+                .unfinished_by_reason
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            out.push_str(&format!("unfinished by reason: {}\n", parts.join(", ")));
+        }
+        match &self.engine.oldest_hold {
+            Some(h) => out.push_str(&format!(
+                "oldest hold: {} [{}] ({}, age {}s, waiting_on {})\n",
+                h.item, h.repo, h.reason, h.age_secs, h.waiting_on
+            )),
+            None => out.push_str("oldest hold: none\n"),
+        }
+        if !self.engine.faults_today.is_empty() {
+            out.push_str(&format!(
+                "engine faults today: {}\n",
+                self.engine.faults_today.len()
             ));
         }
         out.push_str(&format!("workers: {}\n", self.workers.len()));
@@ -607,7 +1103,7 @@ impl StatusReport {
     }
 }
 
-const STATUS_USAGE: &str = "usage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
+const STATUS_USAGE: &str = "usage: cida status [--json] [--state-dir <dir>] [--ledger-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--ledger-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
 fn status_usage_err(msg: &str) -> i32 {
     eprintln!("cida status: {msg}");
@@ -615,11 +1111,35 @@ fn status_usage_err(msg: &str) -> i32 {
     2
 }
 
+fn resolve_status_ledger_dir(
+    explicit: Option<&PathBuf>,
+    state_dir_flag: Option<&PathBuf>,
+    state_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(d) = explicit {
+        return Some(d.clone());
+    }
+    if let Ok(v) = std::env::var("CIDA_LEDGER_DIR") {
+        if !v.trim().is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if state_dir_flag.is_some() {
+        // When an isolated `--state-dir` is supplied (such as in tests), only read a ledger
+        // stored alongside it rather than leaking the host's default user ledger.
+        if state_dir.join("ledger.log").exists() || state_dir.join("ledger.snap.json").exists() {
+            return Some(state_dir.to_path_buf());
+        }
+        return None;
+    }
+    Some(crate::ledger::default_ledger_dir())
+}
+
 /// `cida status [--json]` (also `cida guard status [--json]`): one fast,
-/// lock-free reading of the memory gate state. Exit 0 when the memory reading
-/// is readable, 1 when it is unreadable (the report is still printed), 2 on
-/// usage error. Accepts the standard settings flags plus the hidden
-/// `--proc-root`, `--cgroup-root` and `--now-epoch <secs>` test seams.
+/// lock-free reading of the memory gate and dispatcher engine state. Exit 0 when
+/// the memory reading is readable, 1 when it is unreadable (the report is still
+/// printed), 2 on usage error. Accepts the standard settings flags plus
+/// `--ledger-dir`, `--proc-root`, `--cgroup-root` and `--now-epoch <secs>`.
 pub fn status_main(args: &[String]) -> i32 {
     let parsed = match crate::admit::parse_args(args, "status") {
         Ok(p) => p,
@@ -628,10 +1148,22 @@ pub fn status_main(args: &[String]) -> i32 {
     let json = parsed.json;
     let settings = parsed.settings.clone();
     let state_dir = crate::admit::state_dir_from(parsed.state_dir_flag.as_ref());
+    let ledger_dir = resolve_status_ledger_dir(
+        parsed.ledger_dir.as_ref(),
+        parsed.state_dir_flag.as_ref(),
+        &state_dir,
+    );
     let proc_root = crate::admit::proc_root_of(&parsed);
     let cgroup_root = crate::admit::cgroup_root_of(&parsed);
     let now = parsed.now_epoch.unwrap_or_else(reservations::now_epoch);
-    let report = collect_status(&settings, &state_dir, &proc_root, &cgroup_root, now);
+    let report = collect_status_with_ledger(
+        &settings,
+        &state_dir,
+        ledger_dir.as_deref(),
+        &proc_root,
+        &cgroup_root,
+        now,
+    );
     if json {
         crate::admit::print_line(&report.to_json().to_string());
     } else {

@@ -12,7 +12,7 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 
 | Package | Kind | What | Where |
 |---|---|---|---|
-| `cida` | library and three binaries (`cida`, `fleet-wait`, `cida-order-replay`) | Put commits into a repository's push queue (`cida push`, `cida main-push`), wait for a fact of a deployment (`fleet-wait`, `cida wait`), the memory admission gate, watcher and event-driven guard (`cida admit`, `cida guard`), the one lock-free state reading for humans and the desktop bar (`cida status`), the durable work-item ledger (`cida ledger`), and runner job ordering and preemption (`cida::order`, `cida-order-replay`) | [`cida/`](cida/README.md) |
+| `cida` | library and three binaries (`cida`, `fleet-wait`, `cida-order-replay`) | Put commits into a repository's push queue (`cida push`, `cida main-push`), wait for a fact of a deployment (`fleet-wait`, `cida wait`), the memory admission gate, watcher and event-driven guard (`cida admit`, `cida guard`), the one lock-free state reading for humans and the desktop bar (`cida status`), the durable work-item ledger (`cida ledger`), the self-regulating dispatcher loop (`cida run`), and runner job ordering and preemption (`cida::order`, `cida-order-replay`) | [`cida/`](cida/README.md) |
 | `cfrga` | library | The `cfrg land` and `cfrg observe` commands, consumed by `cfrg` | [`cfrga/`](cfrga/) |
 
 CI is declared once, in `.ci/ccid.toml`.

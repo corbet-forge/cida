@@ -303,6 +303,7 @@ impl Ledger {
                 hold: None,
                 outcome: None,
                 successor_ids: Vec::new(),
+                peak_kib: None,
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Order(OrderDetails {
@@ -415,6 +416,7 @@ impl Ledger {
                 hold: None,
                 outcome: None,
                 successor_ids: Vec::new(),
+                peak_kib: None,
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Slice(SliceDetails {
@@ -529,6 +531,7 @@ impl Ledger {
                 hold: None,
                 outcome: None,
                 successor_ids: Vec::new(),
+                peak_kib: None,
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Attempt(AttemptDetails {
@@ -873,6 +876,7 @@ impl Ledger {
                     hold: None,
                     outcome: None,
                     successor_ids: Vec::new(),
+                    peak_kib: None,
                     created_at: now,
                     updated_at: now,
                     details: ItemDetails::Slice(SliceDetails {
@@ -982,7 +986,20 @@ impl Ledger {
         outcome: Outcome,
         now: i64,
     ) -> Result<OutcomeResult, LedgerError> {
-        self.mutate(|state| apply_outcome_atomic(state, id, outcome, now))
+        self.record_outcome_with_peak(id, outcome, None, now)
+    }
+
+    /// Like [`Ledger::record_outcome`], also storing the job's measured cgroup peak (`peak_kib`)
+    /// on the item in the same atomic transaction so future runs of that kind use the updated
+    /// allowance.
+    pub fn record_outcome_with_peak(
+        &self,
+        id: &str,
+        outcome: Outcome,
+        peak_kib: Option<u64>,
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
+        self.mutate(|state| apply_outcome_atomic(state, id, outcome, peak_kib, now))
     }
 
     /// Test-only helper (used by crash-recovery integration tests) that persists ONLY a
@@ -1248,6 +1265,7 @@ fn apply_outcome_atomic(
     state: &mut LedgerState,
     id: &str,
     outcome: Outcome,
+    peak_kib: Option<u64>,
     now: i64,
 ) -> Result<(StatePatch, OutcomeResult), LedgerError> {
     let existing = state
@@ -1352,6 +1370,12 @@ fn apply_outcome_atomic(
     let mut upserts: BTreeMap<String, WorkItem> = BTreeMap::new();
     let mut item = existing;
     apply_outcome_fields_to_item(&mut item, &outcome, now);
+    if let Some(pk) = peak_kib.filter(|&k| k > 0) {
+        item.peak_kib = Some(item.peak_kib.map_or(pk, |old| old.max(pk)));
+        if let ItemDetails::Attempt(a) = &mut item.details {
+            a.peak_kib = Some(a.peak_kib.map_or(pk, |old| old.max(pk)));
+        }
+    }
     let outcome = item.outcome.clone().unwrap_or(outcome);
 
     let mut created = Vec::new();
@@ -1502,8 +1526,11 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
             if builder_maker.is_some() {
                 ad.builder_maker = builder_maker.clone();
             }
-            if peak_kib.is_some() {
-                ad.peak_kib = *peak_kib;
+            if let Some(pk) = *peak_kib {
+                ad.peak_kib = Some(pk);
+                if pk > 0 {
+                    item.peak_kib = Some(item.peak_kib.map_or(pk, |old| old.max(pk)));
+                }
             }
         }
         (
@@ -1847,6 +1874,54 @@ pub fn default_ledger_dir() -> PathBuf {
 /// Current epoch seconds (re-exported for callers and CLI).
 pub fn current_epoch() -> i64 {
     now_epoch()
+}
+
+/// Compute the measured peak allowance (KiB, with `margin_percent` applied) for `(kind, repo)`
+/// from the last `window` terminal items of that kind stored in the ledger. Prefers repo-specific
+/// peaks when present, falling back to kind-wide peaks across all repos.
+pub fn measured_peak_for(
+    state: &LedgerState,
+    kind: ItemKind,
+    repo: Option<&str>,
+    window: usize,
+    margin_percent: u64,
+) -> Option<(u64, usize)> {
+    let window = window.max(1);
+    let collect = |filter_repo: Option<&str>| -> Vec<(i64, u64)> {
+        let mut peaks: Vec<(i64, u64)> = state
+            .items
+            .values()
+            .filter(|it| it.kind == kind)
+            .filter(|it| filter_repo.is_none_or(|r| it.repo == r))
+            .filter_map(|it| {
+                let pk = it.peak_kib.or(match &it.details {
+                    ItemDetails::Attempt(a) => a.peak_kib,
+                    _ => None,
+                })?;
+                (pk > 0).then_some((it.updated_at, pk))
+            })
+            .collect();
+        peaks.sort_by_key(|(ts, _)| *ts);
+        if peaks.len() > window {
+            let drop = peaks.len() - window;
+            peaks.drain(..drop);
+        }
+        peaks
+    };
+
+    let chosen = repo
+        .filter(|r| !r.is_empty())
+        .map(|r| collect(Some(r)))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| collect(None));
+
+    if chosen.is_empty() {
+        return None;
+    }
+    let max_kib = chosen.iter().map(|(_, pk)| *pk).max()?;
+    let with_margin =
+        (max_kib as u128 * margin_percent.max(100) as u128 / 100).min(u64::MAX as u128) as u64;
+    Some((with_margin.max(1), chosen.len()))
 }
 
 /// Expose [`SUCCESSOR_TABLE`] length & reference directly from `cida::ledger`.

@@ -5,6 +5,7 @@
 //! missing refault counter is not an error; that input simply counts as absent. Nothing here
 //! spawns a process: files are read, the refault rate waits between two reads of one counter.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -678,6 +679,492 @@ impl Probe for RollingProbe {
             swapin_per_s,
         ))
     }
+}
+
+/// `(avg10, avg60, total_us)` of the `full` line from PSI pressure content.
+/// `None` when the `full` line is absent or unparsable.
+pub fn parse_psi_full_total(content: &str) -> Option<(f64, f64, Option<u64>)> {
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("full") {
+            continue;
+        }
+        let (mut avg10, mut avg60, mut total) = (None, None, None);
+        for field in fields {
+            if let Some(v) = field.strip_prefix("avg10=") {
+                avg10 = v.parse::<f64>().ok();
+            } else if let Some(v) = field.strip_prefix("avg60=") {
+                avg60 = v.parse::<f64>().ok();
+            } else if let Some(v) = field.strip_prefix("total=") {
+                total = v.parse::<u64>().ok();
+            }
+        }
+        return match (avg10, avg60) {
+            (Some(a10), Some(a60)) if a10.is_finite() && a60.is_finite() => Some((a10, a60, total)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// One raw reading of host `/proc/stat`: the first eight aggregate CPU jiffy counters
+/// (never double-counting `guest`/`guest_nice`), plus context switches, process creations,
+/// runnable and blocked process counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcStatSample {
+    pub user: u64,
+    pub nice: u64,
+    pub system: u64,
+    pub idle: u64,
+    pub iowait: u64,
+    pub irq: u64,
+    pub softirq: u64,
+    pub steal: u64,
+    pub ctxt: Option<u64>,
+    pub processes: Option<u64>,
+    pub procs_running: Option<u64>,
+    pub procs_blocked: Option<u64>,
+}
+
+impl ProcStatSample {
+    /// Busy jiffies: `user + nice + system + irq + softirq`.
+    pub fn busy_jiffies(&self) -> u64 {
+        self.user
+            .saturating_add(self.nice)
+            .saturating_add(self.system)
+            .saturating_add(self.irq)
+            .saturating_add(self.softirq)
+    }
+
+    /// Total of the first eight fields (`user..=steal`). Guest fields are excluded so they are
+    /// never double-counted.
+    pub fn total_jiffies(&self) -> u64 {
+        self.busy_jiffies()
+            .saturating_add(self.idle)
+            .saturating_add(self.iowait)
+            .saturating_add(self.steal)
+    }
+}
+
+/// Parse host `/proc/stat` content into a [`ProcStatSample`].
+pub fn parse_proc_stat(content: &str) -> Option<ProcStatSample> {
+    let mut cpu_fields: Option<[u64; 8]> = None;
+    let mut ctxt = None;
+    let mut processes = None;
+    let mut procs_running = None;
+    let mut procs_blocked = None;
+
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("cpu") => {
+                let mut vals = [0u64; 8];
+                let mut count = 0usize;
+                for slot in &mut vals {
+                    if let Some(tok) = fields.next() {
+                        *slot = tok.parse::<u64>().ok()?;
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Linux kernels always expose at least 7 (and since 2.6.11, 8+) fields;
+                // accept 7 with steal=0 for older/minimal fixtures.
+                if count >= 7 {
+                    cpu_fields = Some(vals);
+                }
+            }
+            Some("ctxt") => ctxt = fields.next().and_then(|v| v.parse::<u64>().ok()),
+            Some("processes") => processes = fields.next().and_then(|v| v.parse::<u64>().ok()),
+            Some("procs_running") => {
+                procs_running = fields.next().and_then(|v| v.parse::<u64>().ok())
+            }
+            Some("procs_blocked") => {
+                procs_blocked = fields.next().and_then(|v| v.parse::<u64>().ok())
+            }
+            _ => {}
+        }
+    }
+
+    let [user, nice, system, idle, iowait, irq, softirq, steal] = cpu_fields?;
+    Some(ProcStatSample {
+        user,
+        nice,
+        system,
+        idle,
+        iowait,
+        irq,
+        softirq,
+        steal,
+        ctxt,
+        processes,
+        procs_running,
+        procs_blocked,
+    })
+}
+
+/// Host CPU utilization computed strictly from deltas of `/proc/stat` fields (never load average).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuUtilization {
+    /// `Δ(user + nice + system + irq + softirq) / Δ(first eight fields) * 100`.
+    pub busy_pct: f64,
+    pub idle_pct: f64,
+    pub iowait_pct: f64,
+    pub steal_pct: f64,
+    pub ctxt_per_s: Option<f64>,
+    pub processes_per_s: Option<f64>,
+    pub procs_running: Option<u64>,
+    pub procs_blocked: Option<u64>,
+}
+
+impl CpuUtilization {
+    /// Compute utilization percentages and rates from two `/proc/stat` samples separated by
+    /// `elapsed_secs`. Returns `None` if counters decreased or the total jiffy delta is zero.
+    pub fn from_delta(
+        prev: &ProcStatSample,
+        cur: &ProcStatSample,
+        elapsed_secs: f64,
+    ) -> Option<CpuUtilization> {
+        let d_busy = cur.busy_jiffies().checked_sub(prev.busy_jiffies())?;
+        let d_idle = cur.idle.checked_sub(prev.idle)?;
+        let d_iowait = cur.iowait.checked_sub(prev.iowait)?;
+        let d_steal = cur.steal.checked_sub(prev.steal)?;
+        let d_total = d_busy
+            .saturating_add(d_idle)
+            .saturating_add(d_iowait)
+            .saturating_add(d_steal);
+        if d_total == 0 {
+            return None;
+        }
+        let denom = d_total as f64;
+        let rate = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) if y >= x && elapsed_secs > 0.0 => {
+                Some((y - x) as f64 / elapsed_secs)
+            }
+            _ => None,
+        };
+        Some(CpuUtilization {
+            busy_pct: (d_busy as f64 / denom) * 100.0,
+            idle_pct: (d_idle as f64 / denom) * 100.0,
+            iowait_pct: (d_iowait as f64 / denom) * 100.0,
+            steal_pct: (d_steal as f64 / denom) * 100.0,
+            ctxt_per_s: rate(prev.ctxt, cur.ctxt),
+            processes_per_s: rate(prev.processes, cur.processes),
+            procs_running: cur.procs_running,
+            procs_blocked: cur.procs_blocked,
+        })
+    }
+}
+
+/// Convert 4 KiB pages/s into MiB/s.
+pub fn pages_per_s_to_mib_per_s(pages_per_s: f64) -> f64 {
+    pages_per_s / 256.0
+}
+
+/// Effective memory headroom `H = min(host MemAvailable, caller cgroup limit - current)` in KiB.
+/// Fails closed to `0` when a finite cgroup limit exists whose current usage is unreadable.
+pub fn headroom_kib(snapshot: &Snapshot) -> u64 {
+    match snapshot.caller_limit {
+        Some(limit) => match snapshot.caller_current {
+            Some(current) => snapshot.mem_available.min(limit.saturating_sub(current)),
+            None => 0,
+        },
+        None => snapshot.mem_available,
+    }
+}
+
+/// Configuration for [`SensorSampler`]. Defaults match section 3 of the dispatcher specification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SensorSamplerConfig {
+    /// Window length over which deltas are computed (default: 5 seconds).
+    pub window: Duration,
+    /// Rolling history retention (default: 60 seconds).
+    pub history: Duration,
+    /// Consecutive windows required to sustain a pressure veto (default: 2).
+    pub pressure_windows: usize,
+    /// Full memory PSI threshold in percent (default: 1.0%).
+    pub pressure_full_pct: f64,
+    /// Swap-out rate threshold in MiB/s (default: 10.0 MiB/s).
+    pub swapout_veto_mib_per_s: f64,
+}
+
+impl Default for SensorSamplerConfig {
+    fn default() -> Self {
+        SensorSamplerConfig {
+            window: Duration::from_secs(5),
+            history: Duration::from_secs(60),
+            pressure_windows: 2,
+            pressure_full_pct: 1.0,
+            swapout_veto_mib_per_s: 10.0,
+        }
+    }
+}
+
+/// One shared sensor reading consumed by the dispatcher admission rule and hold logger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SensorReading {
+    pub snapshot: Snapshot,
+    /// `H = min(host MemAvailable, each applicable finite cgroup limit - current)` in KiB.
+    pub headroom_kib: u64,
+    /// Effective full memory pressure percent over the latest window (max of host and container).
+    pub psi_full_pct: f64,
+    pub swapout_pages_per_s: Option<f64>,
+    pub swapout_mib_per_s: Option<f64>,
+    pub swapin_pages_per_s: Option<f64>,
+    pub swapin_mib_per_s: Option<f64>,
+    /// Whether the most recent window alone satisfies `psi_full >= gate && swapout >= gate`.
+    pub pressure_veto_now: bool,
+    /// Whether `pressure_veto_now` held for `pressure_windows` consecutive windows (e.g. two 5s
+    /// windows). Isolated swap-in never vetoes.
+    pub sustained_pressure_veto: bool,
+    /// Host CPU utilization from `/proc/stat` deltas (never load average).
+    pub cpu: Option<CpuUtilization>,
+}
+
+#[derive(Debug, Clone)]
+struct TimedSample {
+    at: Instant,
+    host_psi_full_avg10: f64,
+    host_psi_full_total_us: Option<u64>,
+    cgroup_psi_full_avg10: f64,
+    cgroup_psi_full_total_us: Option<u64>,
+    pswpout: Option<u64>,
+    pswpin: Option<u64>,
+    cpu: Option<ProcStatSample>,
+}
+
+/// Shared monotonic-clock sampler for the dispatcher loop: reads `/proc` and cgroup files once
+/// per tick, retains a rolling minute of samples, and computes 5-second deltas and the sustained
+/// `(memory full PSI >= 1% AND swap-out >= 10 MiB/s)` pressure veto.
+pub struct SensorSampler {
+    pub proc_root: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub cgroup_path: Option<PathBuf>,
+    pub config: SensorSamplerConfig,
+    samples: Mutex<VecDeque<TimedSample>>,
+    now: Clock,
+}
+
+impl SensorSampler {
+    pub fn new(
+        proc_root: impl Into<PathBuf>,
+        cgroup_root: impl Into<PathBuf>,
+        config: SensorSamplerConfig,
+    ) -> Self {
+        SensorSampler {
+            proc_root: proc_root.into(),
+            cgroup_root: cgroup_root.into(),
+            cgroup_path: None,
+            config,
+            samples: Mutex::new(VecDeque::new()),
+            now: Box::new(Instant::now),
+        }
+    }
+
+    pub fn with_clock(
+        proc_root: impl Into<PathBuf>,
+        cgroup_root: impl Into<PathBuf>,
+        config: SensorSamplerConfig,
+        now: Box<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
+        SensorSampler {
+            proc_root: proc_root.into(),
+            cgroup_root: cgroup_root.into(),
+            cgroup_path: None,
+            config,
+            samples: Mutex::new(VecDeque::new()),
+            now,
+        }
+    }
+
+    fn read_cgroup_psi(&self) -> (f64, Option<u64>) {
+        let Some((dir, _)) = caller_cgroup_dir(
+            &self.proc_root,
+            &self.cgroup_root,
+            self.cgroup_path.as_deref(),
+        ) else {
+            return (0.0, None);
+        };
+        read_string(&dir.join("memory.pressure"))
+            .as_deref()
+            .and_then(parse_psi_full_total)
+            .map(|(a10, _a60, total)| (a10, total))
+            .unwrap_or((0.0, None))
+    }
+
+    /// Take one reading at the current monotonic instant, update the rolling minute history,
+    /// and evaluate the 5-second deltas and sustained pressure veto.
+    pub fn sample(&self) -> Result<SensorReading, String> {
+        let base = read_base(
+            &self.proc_root,
+            &self.cgroup_root,
+            self.cgroup_path.as_deref(),
+        )?;
+        let host_psi_total = read_string(&self.proc_root.join("pressure").join("memory"))
+            .as_deref()
+            .and_then(parse_psi_full_total)
+            .and_then(|(_, _, t)| t);
+        let (cg_psi_avg10, cg_psi_total) = self.read_cgroup_psi();
+        let cpu_raw = read_string(&self.proc_root.join("stat"))
+            .as_deref()
+            .and_then(parse_proc_stat);
+        let at = (self.now)();
+
+        let current = TimedSample {
+            at,
+            host_psi_full_avg10: base.psi_full_avg10,
+            host_psi_full_total_us: host_psi_total,
+            cgroup_psi_full_avg10: cg_psi_avg10,
+            cgroup_psi_full_total_us: cg_psi_total,
+            pswpout: base.pswpout,
+            pswpin: base.pswpin,
+            cpu: cpu_raw,
+        };
+
+        let mut samples = self.samples.lock().expect("sensor sampler lock");
+        samples.push_back(current.clone());
+        // Retain at least history (60s) and enough samples for pressure_windows * window + margin.
+        let keep = self.config.history.max(
+            self.config
+                .window
+                .saturating_mul(self.config.pressure_windows.max(1) as u32 + 2),
+        );
+        while samples.len() > 2 {
+            let Some(front) = samples.front() else {
+                break;
+            };
+            if at.saturating_duration_since(front.at) > keep {
+                samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let window = self.config.window.max(Duration::from_millis(1));
+        let prev_for_latest = find_sample_at_or_before(&samples, at, window)
+            .or_else(|| (samples.len() >= 2).then(|| &samples[samples.len() - 2]));
+
+        let (psi_full_pct, swapout_pages_per_s, swapin_pages_per_s, cpu) = match prev_for_latest {
+            Some(prev) => {
+                let elapsed = at.saturating_duration_since(prev.at);
+                let psi = window_psi_full_pct(prev, &current, elapsed);
+                let out_r = counter_rate(prev.pswpout, current.pswpout, elapsed);
+                let in_r = counter_rate(prev.pswpin, current.pswpin, elapsed);
+                let cpu_u = match (prev.cpu, current.cpu) {
+                    (Some(p), Some(c)) => CpuUtilization::from_delta(&p, &c, elapsed.as_secs_f64()),
+                    _ => None,
+                };
+                (psi, out_r, in_r, cpu_u)
+            }
+            None => (
+                current
+                    .host_psi_full_avg10
+                    .max(current.cgroup_psi_full_avg10),
+                None,
+                None,
+                None,
+            ),
+        };
+
+        let swapout_mib_per_s = swapout_pages_per_s.map(pages_per_s_to_mib_per_s);
+        let swapin_mib_per_s = swapin_pages_per_s.map(pages_per_s_to_mib_per_s);
+        let pressure_veto_now = self.window_vetoes(psi_full_pct, swapout_mib_per_s);
+
+        // Sustained veto: check `pressure_windows` consecutive non-overlapping windows walking
+        // backward from `at`: [at - W, at], [at - 2W, at - W], ...
+        let needed = self.config.pressure_windows.max(1);
+        let mut sustained = true;
+        let mut end_sample: &TimedSample = &current;
+        for _ in 0..needed {
+            let Some(start_sample) = find_sample_at_or_before(&samples, end_sample.at, window)
+            else {
+                sustained = false;
+                break;
+            };
+            let elapsed = end_sample.at.saturating_duration_since(start_sample.at);
+            if elapsed < window {
+                sustained = false;
+                break;
+            }
+            let w_psi = window_psi_full_pct(start_sample, end_sample, elapsed);
+            let w_out_mib = counter_rate(start_sample.pswpout, end_sample.pswpout, elapsed)
+                .map(pages_per_s_to_mib_per_s);
+            if !self.window_vetoes(w_psi, w_out_mib) {
+                sustained = false;
+                break;
+            }
+            end_sample = start_sample;
+        }
+
+        let snapshot = base_snapshot(&base, None, None, swapout_pages_per_s, swapin_pages_per_s);
+        let h_kib = headroom_kib(&snapshot);
+
+        Ok(SensorReading {
+            snapshot,
+            headroom_kib: h_kib,
+            psi_full_pct,
+            swapout_pages_per_s,
+            swapout_mib_per_s,
+            swapin_pages_per_s,
+            swapin_mib_per_s,
+            pressure_veto_now,
+            sustained_pressure_veto: sustained,
+            cpu,
+        })
+    }
+
+    fn window_vetoes(&self, psi_full_pct: f64, swapout_mib_per_s: Option<f64>) -> bool {
+        psi_full_pct >= self.config.pressure_full_pct
+            && swapout_mib_per_s.is_some_and(|r| r >= self.config.swapout_veto_mib_per_s)
+    }
+}
+
+/// Find the latest sample in `samples` that is at least `window` older than `end`.
+fn find_sample_at_or_before(
+    samples: &VecDeque<TimedSample>,
+    end: Instant,
+    window: Duration,
+) -> Option<&TimedSample> {
+    let target = end.checked_sub(window)?;
+    let mut best: Option<&TimedSample> = None;
+    for s in samples {
+        if s.at <= target {
+            best = Some(s);
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+fn psi_delta_or_avg10(
+    prev_total: Option<u64>,
+    cur_total: Option<u64>,
+    cur_avg10: f64,
+    elapsed: Duration,
+) -> f64 {
+    let elapsed_us = elapsed.as_secs_f64() * 1_000_000.0;
+    let delta_pct = match (prev_total, cur_total) {
+        (Some(a), Some(b)) if b >= a && elapsed_us > 0.0 => ((b - a) as f64 / elapsed_us) * 100.0,
+        _ => 0.0,
+    };
+    delta_pct.max(cur_avg10)
+}
+
+fn window_psi_full_pct(prev: &TimedSample, cur: &TimedSample, elapsed: Duration) -> f64 {
+    let host = psi_delta_or_avg10(
+        prev.host_psi_full_total_us,
+        cur.host_psi_full_total_us,
+        cur.host_psi_full_avg10,
+        elapsed,
+    );
+    let cgroup = psi_delta_or_avg10(
+        prev.cgroup_psi_full_total_us,
+        cur.cgroup_psi_full_total_us,
+        cur.cgroup_psi_full_avg10,
+        elapsed,
+    );
+    host.max(cgroup)
 }
 
 #[cfg(test)]
