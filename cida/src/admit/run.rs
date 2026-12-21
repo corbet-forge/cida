@@ -103,12 +103,13 @@ pub fn run_scope_with_waiter(
         .wait_timeout_s
         .map(|s| reservations::now_epoch().saturating_add(s as i64));
     loop {
-        match run_scope_attempt(settings, request, probe_impl, opts, id_out) {
+        match run_scope_attempt(settings, request, probe_impl, opts, id_out, false) {
             AttemptOutcome::Done(code) => return code,
-            AttemptOutcome::Refused { reasons } => {
+            AttemptOutcome::Refused { reasons, doc, text } => {
                 let transient =
                     !reasons.is_empty() && reasons.iter().all(|r| is_transient_reason(r));
                 if !transient {
+                    print_run_verdict(request, settings, doc, text, id_out.as_deref());
                     return 3;
                 }
                 let now = reservations::now_epoch();
@@ -116,6 +117,7 @@ pub fn run_scope_with_waiter(
                     Some(dl) => {
                         let left = dl.saturating_sub(now);
                         if left <= 0 {
+                            print_run_verdict(request, settings, doc, text, id_out.as_deref());
                             return 3;
                         }
                         Some(std::time::Duration::from_secs(left as u64))
@@ -142,7 +144,10 @@ pub fn run_scope_with_waiter(
                 };
                 match waiter.wait(Some(sleep_for)) {
                     Ok(_) => {}
-                    Err(_) => return 3,
+                    Err(_) => {
+                        print_run_verdict(request, settings, doc, text, id_out.as_deref());
+                        return 3;
+                    }
                 }
             }
         }
@@ -166,7 +171,13 @@ pub fn run_scope(
 
 enum AttemptOutcome {
     Done(i32),
-    Refused { reasons: Vec<String> },
+    Refused {
+        reasons: Vec<String>,
+        /// The last verdict's printable forms, for the wait loop to emit
+        /// once as the final verdict when the wait ends in a refusal.
+        doc: serde_json::Value,
+        text: String,
+    },
 }
 
 /// One gate attempt: snapshot before the lock, decide + `push_pending` under one
@@ -179,6 +190,7 @@ fn run_scope_attempt(
     probe_impl: &dyn Probe,
     opts: &RunToEnter,
     id_out: &mut Option<String>,
+    print_verdict: bool,
 ) -> AttemptOutcome {
     let now = reservations::now_epoch();
     let state_dir = &opts.state_dir;
@@ -258,23 +270,19 @@ fn run_scope_attempt(
     let Some((allow, _peak_kib, stop_kib, reasons, doc, text)) = verdict else {
         return AttemptOutcome::Done(1);
     };
-    if request.json {
-        if doc.is_null() {
-            print_json_refusal(request, settings, text);
-        } else {
-            eprintln!("{}", insert_run_fields(&doc, id_out.as_deref()));
-        }
-    } else {
-        eprintln!("{text}");
-        if let Some(id) = id_out.as_deref() {
-            if allow {
-                eprintln!("scope: {}", reservations::unit_for(id));
-            }
-        }
-    }
     if !allow {
-        return AttemptOutcome::Refused { reasons };
+        if print_verdict {
+            print_run_verdict(
+                request,
+                settings,
+                doc.clone(),
+                text.clone(),
+                id_out.as_deref(),
+            );
+        }
+        return AttemptOutcome::Refused { reasons, doc, text };
     }
+    print_run_verdict(request, settings, doc, text, id_out.as_deref());
     let Some(id) = id_out.clone() else {
         return AttemptOutcome::Done(1);
     };
@@ -368,9 +376,35 @@ pub fn run_scope_once(
 ) -> i32 {
     // One-shot and unreadable-prints-same behaviour are preserved by delegating to
     // the attempt; a refusal is exit 3 here (no wait).
-    match run_scope_attempt(settings, request, probe_impl, opts, id_out) {
+    match run_scope_attempt(settings, request, probe_impl, opts, id_out, true) {
         AttemptOutcome::Done(code) => code,
         AttemptOutcome::Refused { .. } => 3,
+    }
+}
+
+/// Print one `admit run` verdict to stderr (the child's stdio is inherited, so
+/// stdout stays the command's). The wait loop calls this only for the final
+/// verdict, never per retry.
+fn print_run_verdict(
+    request: &Request,
+    settings: &Settings,
+    doc: serde_json::Value,
+    text: String,
+    id: Option<&str>,
+) {
+    if request.json {
+        if doc.is_null() {
+            print_json_refusal(request, settings, text);
+        } else {
+            eprintln!("{}", insert_run_fields(&doc, id));
+        }
+    } else {
+        eprintln!("{text}");
+        if let Some(id) = id {
+            if request.want >= 1 && doc.get("verdict").and_then(|v| v.as_str()) == Some("allow") {
+                eprintln!("scope: {}", reservations::unit_for(id));
+            }
+        }
     }
 }
 

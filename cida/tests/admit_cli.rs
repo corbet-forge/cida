@@ -1207,5 +1207,167 @@ fn cli_guard_requeue_marks_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // admit run --json on a stop-mark: exit 3 (not 1), refusal on stderr.
+    seed_mark("requeued", 1);
+    let out = admit_run(&["--work-id", "step-9", "--json"], &["/bin/true"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "admit run --json stop-marked must exit 3: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stop-marked"),
+        "admit run stop-marked refusal must be on stderr: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("stop-marked"),
+        "admit run stop-marked refusal must not be on stdout"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Fix1: `admit run --wait --json` prints exactly one JSON verdict (the final
+/// one), not one per retry; `admit run --json` admissions/refusals keep the
+/// single-verdict-to-stderr shape.
+#[test]
+fn cli_admit_run_wait_json_single_verdict() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT6: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT6.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!("cida-admit-cli-fix1-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-fix1-test\n").expect("w");
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 1048576 kB\n",
+    )
+    .expect("w");
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("vmstat"), "workingset_refault_file 100\n").expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.current"), "1288192\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.max"), "max\n").expect("w");
+
+    let systemd_run = root.join("systemd-run-fake.sh");
+    std::fs::write(
+        &systemd_run,
+        "#!/bin/sh\nunit=\"\"\nfor a in \"$@\"; do case \"$a\" in --unit=*) unit=${a#--unit=};; esac; done\ncg=\"/user.slice/user-1000.slice/$unit\"\ndir=\"$FAKE_CG_ROOT$cg\"\nmkdir -p \"$dir\"\nprintf 'anon 1048576\\nshmem 0\\n' > \"$dir/memory.stat\"\nprintf '1048576\\n' > \"$dir/memory.current\"\nprintf '2097152\\n' > \"$dir/memory.peak\"\nprintf '2500\\n' > \"$dir/pids.max\"\nprintf '3\\n' > \"$dir/pids.current\"\nprintf 'max 0\\n' > \"$dir/pids.events\"\n: > \"$dir/memory.events\"\nprintf '0::%s\\n' \"$cg\" > \"$FAKE_PROC_ROOT/self/cgroup\"\nwhile [ $# -gt 0 ]; do case \"$1\" in -*=*) shift;; -*p) shift 2;; --unit=*) shift;; --description=*) shift;; -p) shift 2;; --*) shift;; *) break;; esac; done\nexec \"$@\"\n",
+    )
+    .expect("w");
+    let systemctl = root.join("systemctl-fake.sh");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
+    )
+    .expect("w");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&systemd_run, &systemctl] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+
+    // Hold the budget with a pending reservation, cleared after 600 ms.
+    let boot = "boot-fix1-test".to_string();
+    let doc = serde_json::json!({
+        "version": 2, "boot_id": boot, "last_admitted_at": serde_json::Value::Null,
+        "reservations": [{
+            "id": "hold-fix1", "class": "builder", "peak_kib": 8 * 1024 * 1024,
+            "stop_kib": 0, "owner_uid": 1000, "boot_id": boot,
+            "unit": "cida-admit-hold-fix1.scope", "granted_at": 0,
+            "state": "pending", "invocation_id": serde_json::Value::Null,
+            "cgroup": serde_json::Value::Null, "cgroup_inode": serde_json::Value::Null,
+            "armed_at": serde_json::Value::Null, "repo": serde_json::Value::Null,
+            "work_id": serde_json::Value::Null, "tasks_max": 0
+        }]
+    });
+    std::fs::write(state.join("reservations.json"), format!("{doc}\n")).expect("hold");
+
+    let state2 = state.clone();
+    let boot2 = boot.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let doc = serde_json::json!({
+            "version": 2, "boot_id": boot2, "last_admitted_at": serde_json::Value::Null,
+            "reservations": []
+        });
+        let _ = std::fs::write(state2.join("reservations.json"), format!("{doc}\n"));
+    });
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "admit",
+        "run",
+        "--class",
+        "builder",
+        "--peak-mib",
+        "512",
+        "--reserve-mib",
+        "0",
+        "--refault-window-ms",
+        "0",
+        "--json",
+        "--wait",
+        "--wait-timeout-s",
+        "10",
+        "--wait-retry-ms",
+        "100",
+    ])
+    .arg("--proc-root")
+    .arg(&proc)
+    .arg("--cgroup-root")
+    .arg(&cgroup)
+    .arg("--state-dir")
+    .arg(&state)
+    .arg("--systemd-run")
+    .arg(&systemd_run)
+    .arg("--systemctl")
+    .arg(&systemctl)
+    .arg("--")
+    .args(["/bin/sh", "-c", "exit 0"])
+    .env("FAKE_CG_ROOT", &cgroup)
+    .env("FAKE_PROC_ROOT", &proc);
+    let out = cmd.output().expect("admit run --wait --json");
+    handle.join().expect("clearer");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let json_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.trim_start().starts_with('{'))
+        .collect();
+    assert_eq!(
+        json_lines.len(),
+        1,
+        "exactly one JSON verdict expected, got {}: {stderr}",
+        json_lines.len()
+    );
+    let doc: serde_json::Value = serde_json::from_str(json_lines[0]).expect("json verdict");
+    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+
     let _ = std::fs::remove_dir_all(&root);
 }

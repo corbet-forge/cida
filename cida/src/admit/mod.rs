@@ -1300,11 +1300,19 @@ fn guard_usage_err(msg: &str) -> i32 {
     2
 }
 
-/// The stop-mark refusal for `admit` (exit 1) and `admit run` (exit 3): printed in the
-/// caller's mode, never floored, never waited on.
-fn stop_marked_refusal(parsed: &Parsed, class: &str, json: bool, peak: &PeakSource) -> i32 {
-    if json {
-        let doc = serde_json::json!({
+/// The stop-mark refusal document/line, never floored, never waited on.
+/// `to_stderr` selects the stream: plain `admit` prints its verdict on stdout
+/// (exit 1); `admit run` prints its verdict on stderr like every other
+/// `admit run` verdict (exit 3).
+fn stop_marked_refusal(
+    parsed: &Parsed,
+    class: &str,
+    json: bool,
+    peak: &PeakSource,
+    to_stderr: bool,
+) -> i32 {
+    let line = if json {
+        serde_json::json!({
             "verdict": "refuse", "granted": 0, "want": parsed.want.max(1), "floored": false,
             "reasons": ["stop-marked"], "class": class,
             "repo": match &parsed.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
@@ -1321,15 +1329,21 @@ fn stop_marked_refusal(parsed: &Parsed, class: &str, json: bool, peak: &PeakSour
             "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
             "caller_slots": serde_json::Value::Null, "reserved_kib": 0,
             "settings": settings_value(&parsed.settings),
-        });
-        print_line(&doc.to_string());
+        })
+        .to_string()
     } else {
-        print_line(&format!(
+        format!(
             "refuse (stop-marked) (class {class}, peak {}): this work was stopped by the guard; retry once with --from-requeue or clear it with `cida guard clear <work-id>`",
             peak.describe()
-        ));
+        )
+    };
+    if to_stderr {
+        eprintln!("{line}");
+        3
+    } else {
+        print_line(&line);
+        1
     }
-    1
 }
 
 fn usage_err(msg: &str) -> i32 {
@@ -2078,7 +2092,7 @@ pub fn admit_main(args: &[String]) -> i32 {
             };
             let state = peaks::load(&state_dir);
             let peak = resolve_peak(&request0, &settings, &state);
-            return stop_marked_refusal(&parsed, &class, parsed.json, &peak);
+            return stop_marked_refusal(&parsed, &class, parsed.json, &peak, false);
         }
     }
     let current_boot = reservations::current_boot_id(&proc_root_of(&parsed));
@@ -2178,7 +2192,6 @@ pub fn admit_main(args: &[String]) -> i32 {
                     "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
                     "slots": 0, "psi_some_avg10": serde_json::Value::Null,
                     "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null,
-                    "swapout_per_s": serde_json::Value::Null,
                     "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
                     "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
                     "caller_slots": serde_json::Value::Null, "reserved_kib": reserved_kib,
@@ -2265,8 +2278,7 @@ fn run_main(args: &[String]) -> i32 {
             };
             let state = peaks::load(&state_dir);
             let peak = resolve_peak(&request0, &settings, &state);
-            let code = stop_marked_refusal(&parsed, &class, parsed.json, &peak);
-            return if parsed.json { code } else { 3 };
+            return stop_marked_refusal(&parsed, &class, parsed.json, &peak, true);
         }
         if parsed.from_requeue {
             // The single requeue is consumed here (before the scope spawns);
@@ -2342,7 +2354,23 @@ fn enter_main(args: &[String]) -> i32 {
     let mut proc_root: Option<PathBuf> = None;
     let mut cgroup_root: Option<PathBuf> = None;
     let mut systemctl: Option<String> = None;
-    let mut settings = match Settings::from_env() {
+    // Same config layering as every other admit entry point: an explicit
+    // --config in the head args wins, else $CIDA_ADMIT_CONFIG, then env.
+    let mut enter_config: Option<PathBuf> = None;
+    {
+        let mut scan = 0usize;
+        while scan < expanded.len() {
+            if expanded[scan] == "--config" {
+                match expanded.get(scan + 1) {
+                    Some(v) => enter_config = Some(PathBuf::from(v.clone())),
+                    None => return usage_err("--config needs a value"),
+                }
+                break;
+            }
+            scan += 1;
+        }
+    }
+    let mut settings = match Settings::load_with_env(enter_config.as_deref()) {
         Ok(s) => s,
         Err(e) => return usage_err(&e),
     };

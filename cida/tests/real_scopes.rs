@@ -239,17 +239,42 @@ struct GuardProcess {
     child: Option<Child>,
     root: PathBuf,
     state_dir: PathBuf,
+    /// Only the process that owns the test root removes it on drop. A
+    /// candidate that lost its `_measure` race must not delete the shared
+    /// root out from under the retry that reuses it.
+    owns_root: bool,
 }
 
 impl GuardProcess {
-    fn spawn(root: PathBuf, state_dir: PathBuf, mut cmd: Command) -> GuardProcess {
+    fn spawn(root: PathBuf, state_dir: PathBuf, cmd: Command) -> GuardProcess {
+        Self::spawn_inner(root, state_dir, cmd, true)
+    }
+
+    /// Spawn without owning the test root: dropping this process kills the
+    /// child and its scopes but leaves the shared root for a retry.
+    fn spawn_detached(root: PathBuf, state_dir: PathBuf, cmd: Command) -> GuardProcess {
+        Self::spawn_inner(root, state_dir, cmd, false)
+    }
+
+    fn spawn_inner(
+        root: PathBuf,
+        state_dir: PathBuf,
+        mut cmd: Command,
+        owns_root: bool,
+    ) -> GuardProcess {
         cmd.stdin(Stdio::null());
         let child = cmd.spawn().expect("spawn background cida process");
         GuardProcess {
             child: Some(child),
             root,
             state_dir,
+            owns_root,
         }
+    }
+
+    /// Take ownership of the shared test root (removed when this process drops).
+    fn claim_root(&mut self) {
+        self.owns_root = true;
     }
 
     fn try_wait(&mut self) -> Option<ExitStatus> {
@@ -314,7 +339,9 @@ impl Drop for GuardProcess {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        if self.owns_root {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -767,14 +794,12 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
     let rec = &records[0];
     assert_eq!(rec["work_id"], serde_json::json!("fork-step-1"));
     assert_eq!(rec["why"], serde_json::json!("pids_ceiling"));
-    // The guard reads pids.max after the TERM, when the cgroup may already
-    // be gone: accept the recorded 16, or 0 meaning "unreadable at the stop"
-    // (the stop itself above proves the 16 ceiling was enforced).
-    let recorded_pids_max = rec["pids_max"].as_u64().unwrap_or(u64::MAX);
-    assert!(
-        recorded_pids_max == 16 || recorded_pids_max == 0,
-        "pids_max {} is neither the scope ceiling (16) nor unreadable (0)",
-        rec["pids_max"]
+    // The guard snapshots pids.max before the TERM (with the reservation's
+    // tasks_max as fallback), so the record carries the scope ceiling.
+    assert_eq!(
+        rec["pids_max"],
+        serde_json::json!(16),
+        "pids_max must be the scope ceiling (16): {rec:?}"
     );
     assert_eq!(rec["requeued"], serde_json::json!(true));
     assert_eq!(rec["restart_blocked"], serde_json::json!(false));
@@ -943,7 +968,10 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
                 &[],
                 &["/bin/sleep".to_string(), "2".to_string()],
             );
-            let mut candidate = GuardProcess::spawn(root.to_path_buf(), state.to_path_buf(), cmd);
+            // Detached: a candidate that never arms drops without deleting
+            // the shared root the next `_measure` iteration reuses.
+            let mut candidate =
+                GuardProcess::spawn_detached(root.to_path_buf(), state.to_path_buf(), cmd);
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut armed = false;
             while Instant::now() < deadline {
@@ -961,6 +989,7 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
             }
 
             let mut worker1 = candidate;
+            worker1.claim_root();
             let worker2_cmd = admit_run_command(
                 state,
                 "check",

@@ -379,6 +379,11 @@ impl<'a> Engine<'a> {
         if res.stop_kib == 0 || res.state != ResState::Armed {
             return (None, false);
         }
+        // Already being stopped this wake (e.g. by the ceiling sweep): never
+        // stop the same scope twice in one wake.
+        if self.pending_kills.iter().any(|p| p.res.id == res.id) {
+            return (None, false);
+        }
         let Some(cgroup) = res.cgroup.as_deref() else {
             return (None, false);
         };
@@ -500,6 +505,19 @@ impl<'a> Engine<'a> {
                 self.log_line(&line);
                 continue;
             }
+            // Snapshot the scope metrics BEFORE the TERM: with `--collect` the
+            // cgroup may be gone by the time the stop record is written.
+            let cg_dir = res
+                .cgroup
+                .as_deref()
+                .map(|cg| reservations::cgroup_dir(&self.watcher.cgroup_root, cg));
+            let snap_memory_current = cg_dir.as_deref().and_then(reservations::memory_current_kib);
+            let snap_memory_peak = cg_dir.as_deref().and_then(reservations::memory_peak_kib);
+            let snap_pids_current = cg_dir.as_deref().and_then(reservations::pids_current);
+            let snap_pids_max = cg_dir
+                .as_deref()
+                .and_then(reservations::pids_max)
+                .unwrap_or(res.tasks_max);
             // Observed peak just before the TERM (a failure never prevents the stop).
             let peak_kib = res.cgroup.as_deref().and_then(|cg| {
                 peaks::peak_from_cgroup(&reservations::cgroup_dir(&self.watcher.cgroup_root, cg))
@@ -574,10 +592,7 @@ impl<'a> Engine<'a> {
             }
             // Structured stop record + requeue-once mark (never in dry-run: handled
             // above). The mark is written first so its outcome lands in the record.
-            let cg_dir = res
-                .cgroup
-                .as_deref()
-                .map(|cg| reservations::cgroup_dir(&self.watcher.cgroup_root, cg));
+            // Metrics are the pre-TERM snapshot taken above.
             let mut event = requeue::new_event(
                 &res.id,
                 &res.unit,
@@ -589,12 +604,10 @@ impl<'a> Engine<'a> {
                 usage,
                 res.peak_kib,
             );
-            if let Some(dir) = &cg_dir {
-                event.memory_current_kib = reservations::memory_current_kib(dir);
-                event.memory_peak_kib = reservations::memory_peak_kib(dir);
-                event.pids_current = reservations::pids_current(dir);
-                event.pids_max = reservations::pids_max(dir).unwrap_or(0);
-            }
+            event.memory_current_kib = snap_memory_current;
+            event.memory_peak_kib = snap_memory_peak;
+            event.pids_current = snap_pids_current;
+            event.pids_max = snap_pids_max;
             if let Some(work_id) = res.work_id.as_deref() {
                 match requeue::record_stop_mark(&self.watcher.state_dir, work_id, &event) {
                     Ok((requeued, restart_blocked)) => {
@@ -993,6 +1006,11 @@ impl<'a> Engine<'a> {
                 // Not fatal: the scope may have just ended. Log one line, evaluate this
                 // reservation once immediately (drops it if its cgroup is gone).
                 None => {
+                    // The pids watch was already added above: remove it now
+                    // or it leaks (never tracked, never removed).
+                    if let Some(wd) = pids_wd {
+                        waiter.remove_watch(wd);
+                    }
                     self.log_line(&format!(
                         "cida-admit: cannot watch {} for {}",
                         events_file.display(),
@@ -1012,6 +1030,10 @@ impl<'a> Engine<'a> {
     /// and exit. Does not wait for events.
     pub fn run_once(&mut self, waiter: &mut dyn Waiter, confirm_now: bool) {
         let table = self.load();
+        // Ceilings first: `guard --once` must catch pids-ceiling hits too,
+        // not only over-reservation stops.
+        self.sweep_pids_ceilings(&table);
+        let table = self.load();
         self.evaluate_all(&table, confirm_now, waiter);
     }
 
@@ -1028,6 +1050,10 @@ impl<'a> Engine<'a> {
     ) -> Result<(), String> {
         self.setup_loop(waiter)?;
         let mut table = self.load();
+        // Catch scopes already over their process ceiling before watches are
+        // armed (a `pids.events` wake may never come for a pre-existing hit).
+        self.sweep_pids_ceilings(&table);
+        table = self.load();
         self.sync_watches(waiter, &table);
         // Evaluate every armed scope once at start.
         self.evaluate_all(&table, false, waiter);
@@ -1122,9 +1148,17 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            if !ceiling_touched.is_empty() || pressure_fired {
+                // Ceiling stops removed their reservations: reload before any
+                // further evaluation this wake so a scope is never stopped twice.
+                table = self.load();
+            }
             if state_changed {
                 table = self.load();
                 self.sync_watches(waiter, &table);
+                // A newly armed scope may already be over its process ceiling.
+                self.sweep_pids_ceilings(&table);
+                table = self.load();
                 // Evaluate every armed scope whenever the reservation file changes.
                 self.evaluate_all(&table, false, waiter);
                 // Drop watches/samples of vanished reservations is handled by sync.
@@ -2216,6 +2250,366 @@ mod tests {
             String::from_utf8_lossy(&log).contains("would stop"),
             "{}",
             String::from_utf8_lossy(&log)
+        );
+    }
+
+    /// A `Units` that deletes the scope's cgroup metrics on TERM, like a
+    /// `--collect` scope vanishing after the signal.
+    struct VanishingUnits {
+        inner: FakeUnits,
+        dir: PathBuf,
+    }
+    impl crate::admit::units::Units for VanishingUnits {
+        fn show(&self, unit: &str) -> Result<UnitFacts, String> {
+            self.inner.show(unit)
+        }
+        fn kill(&self, unit: &str, signal: Signal) -> Result<(), String> {
+            let out = self.inner.kill(unit, signal);
+            if signal == Signal::Term {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn stop_snapshots_metrics_before_term_with_tasks_max_fallback() {
+        let w = World::new("snapshot-before-term");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"g".repeat(32), 4 * gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        std::fs::write(dir.join("pids.max"), "2500\n").expect("w");
+        std::fs::write(dir.join("memory.current"), format!("{}\n", 4 * gib * 1024)).expect("w");
+        let mut r = w.armed(
+            &"g".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-snap".to_string());
+        w.save(vec![r.clone()]);
+        let mut inner = FakeUnits::new();
+        inner.set(&r.unit, w.facts_for(&r));
+        let units = VanishingUnits {
+            inner,
+            dir: dir.clone(),
+        };
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event {
+            path: dir.join("pids.events"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: false,
+            delete: false,
+            close_write: false,
+            pressure: false,
+        }]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].pids_current, Some(999), "{events:?}");
+        assert_eq!(events[0].pids_max, 2500, "{events:?}");
+        assert!(
+            events[0].memory_current_kib.is_some_and(|v| v > 0),
+            "{events:?}"
+        );
+        assert!(
+            events[0].memory_peak_kib.is_some_and(|v| v > 0),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn pids_max_falls_back_to_tasks_max_when_unreadable() {
+        let w = World::new("pids-max-fallback");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"h".repeat(32), 4 * gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        // No pids.max file at all.
+        let mut r = w.armed(
+            &"h".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-fallback".to_string());
+        w.save(vec![r.clone()]);
+        let units = VanishingUnits {
+            inner: {
+                let mut u = FakeUnits::new();
+                u.set(&r.unit, w.facts_for(&r));
+                u
+            },
+            dir: dir.clone(),
+        };
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event {
+            path: dir.join("pids.events"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: false,
+            delete: false,
+            close_write: false,
+            pressure: false,
+        }]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].pids_max, 2500, "{events:?}");
+    }
+
+    #[test]
+    fn run_once_stops_pids_ceiling_hits() {
+        let w = World::new("run-once-pids");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"i".repeat(32), gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        let mut r = w.armed(
+            &"i".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-once".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_once(&mut waiter, true);
+        assert!(
+            units
+                .kill_calls()
+                .iter()
+                .any(|(u, s)| u == &r.unit && *s == Signal::Term),
+            "{:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn startup_sweep_stops_pids_ceiling_before_watch_arming() {
+        let w = World::new("startup-pids");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"j".repeat(32), gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        let mut r = w.armed(
+            &"j".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-startup".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        // No events: startup must catch the ceiling hit already present.
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(1)).expect("loop");
+        assert!(
+            units
+                .kill_calls()
+                .iter()
+                .any(|(u, s)| u == &r.unit && *s == Signal::Term),
+            "{:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn state_changed_sweep_stops_new_pids_ceiling_hit() {
+        let w = World::new("state-changed-pids");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"k".repeat(32), gib * 1024);
+        let mut r = w.armed(
+            &"k".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-state".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        // Wake 1: state file changed. The ceiling hit appears only now
+        // (written before the loop's first reload would see it is not needed:
+        // the sweep must run in the state_changed branch itself).
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        waiter.push(vec![Event {
+            path: w.state.join("reservations.json"),
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: true,
+            delete: false,
+            close_write: true,
+            pressure: false,
+        }]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(1)).expect("loop");
+        assert!(
+            units
+                .kill_calls()
+                .iter()
+                .any(|(u, s)| u == &r.unit && *s == Signal::Term),
+            "{:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn ceiling_and_memory_wake_stops_once_not_twice() {
+        let w = World::new("double-stop");
+        let gib = 1024u64 * 1024;
+        // Over memory threshold AND over pids ceiling: one wake with both
+        // event files must stop once (requeued, not blocked).
+        let (cg, ino, dir) = w.make_scope(&"l".repeat(32), 8 * gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        let mut r = w.armed(
+            &"l".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-double".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        // stop_samples = 1 so evaluate_one hits on the first sample.
+        let mut watcher = pressure_watcher(&w, false);
+        watcher.settings.stop_samples = 1;
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![
+            Event {
+                path: dir.join("pids.events"),
+                modify: true,
+                ignored: false,
+                create: false,
+                moved_to: false,
+                delete: false,
+                close_write: false,
+                pressure: false,
+            },
+            Event {
+                path: dir.join("memory.events"),
+                modify: true,
+                ignored: false,
+                create: false,
+                moved_to: false,
+                delete: false,
+                close_write: false,
+                pressure: false,
+            },
+        ]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(1)).expect("loop");
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].requeued && !events[0].restart_blocked,
+            "{events:?}"
+        );
+        let terms = units
+            .kill_calls()
+            .iter()
+            .filter(|(_, s)| *s == Signal::Term)
+            .count();
+        assert_eq!(terms, 1, "{:?}", units.kill_calls());
+    }
+
+    /// A waiter that fails `add_watch` only for `memory.events`.
+    struct MemoryEventsFailWaiter {
+        inner: FakeWaiter,
+    }
+    impl Waiter for MemoryEventsFailWaiter {
+        fn add_watch(&mut self, path: &Path) -> Option<i32> {
+            if path.ends_with("memory.events") {
+                return None;
+            }
+            self.inner.add_watch(path)
+        }
+        fn remove_watch(&mut self, wd: i32) {
+            self.inner.remove_watch(wd)
+        }
+        fn wait(&mut self, deadline: Option<Duration>) -> Result<Vec<Event>, String> {
+            self.inner.wait(deadline)
+        }
+    }
+
+    #[test]
+    fn sync_watches_removes_pids_watch_when_memory_watch_fails() {
+        let w = World::new("sync-leak");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, _dir) = w.make_scope(&"m".repeat(32), gib * 1024);
+        let r = w.armed(
+            &"m".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        w.save(vec![r.clone()]);
+        let units = FakeUnits::new();
+        let watcher = w.watcher(false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        let mut waiter = MemoryEventsFailWaiter {
+            inner: FakeWaiter::new(),
+        };
+        eng.sync_watches(&mut waiter, std::slice::from_ref(&r));
+        assert!(
+            waiter.inner.watches.is_empty(),
+            "pids watch leaked: {:?}",
+            waiter.inner.watched_paths()
         );
     }
 }
