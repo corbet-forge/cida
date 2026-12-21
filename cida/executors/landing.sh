@@ -22,12 +22,13 @@ main_now() {
 before=$(main_now) || refused transport "cannot read main of $REPO"
 ! contained "$commit" "$url" || result outcome landed commit_id "$commit"
 
-# Nothing lands on a red main; a wait, not a fault of this commit.
+# Lands only on a green main; a wait, not a fault of this commit. The one exception: work marked as
+# repairing a red commit lands on exactly that commit while it is red.
 if [ -n "$before" ]; then
   ci=0
   main_ci "$before" || ci=$?
-  [ "$ci" != 1 ] || refused transport "main of $REPO is red at $before"
-  [ "$ci" = 0 ] || refused transport "cannot read the CI status of main of $REPO at $before"
+  [ "$ci" = 1 ] && [ "${CIDA_ITEM_REPAIRS:-}" = "$before" ] && ci=0
+  [ "$ci" = 0 ] || refused transport "main of $REPO $ci_why at $before; the queue waits"
 fi
 
 mkdir -p "$WORK_ROOT/landing"

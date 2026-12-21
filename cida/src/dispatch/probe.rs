@@ -21,6 +21,7 @@ pub fn ask(argv: &[String], env: &[(String, String)], timeout: Duration) -> Answ
     let child = Command::new(program)
         .args(args)
         .env_remove(super::FORGE_TOKEN)
+        .env_remove(super::FORGE_TOKEN_CMD)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
