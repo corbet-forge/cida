@@ -16,7 +16,8 @@
 use crate::admit::peaks;
 use crate::admit::Settings;
 use serde_json::{Map, Value};
-use std::io::Write as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
 /// Why the watcher stopped a scope.
@@ -182,12 +183,25 @@ pub fn append_stop_event(path: &Path, event: &StopEvent) -> Result<(), String> {
                 .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
         }
     }
-    let mut f = std::fs::OpenOptions::new()
+    append_line(path, &event.to_value().to_string())
+        .map_err(|e| format!("cannot append to {}: {e}", path.display()))
+}
+
+/// Append one record to a file of one record per line, in a single write. A half line that a
+/// crash left behind is ended first, so that it cannot take this record with it.
+pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    writeln!(f, "{}", event.to_value()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .open(path)?;
+    let mut last = *b"\n";
+    let length = file.seek(SeekFrom::End(0))?;
+    if length > 0 {
+        file.read_exact_at(&mut last, length - 1)?;
+    }
+    let end_first = if last == *b"\n" { "" } else { "\n" };
+    file.write_all(format!("{end_first}{line}\n").as_bytes())
 }
 
 /// The pause event behind every currently-paused id in `events`: the latest
@@ -620,6 +634,20 @@ mod tests {
         assert_eq!(StopReason::from_wire("nonsense"), None);
         assert_eq!(StopEvent::parse("{}"), None);
         assert_eq!(StopEvent::parse("not json"), None);
+    }
+
+    #[test]
+    fn a_half_line_does_not_take_the_next_record_with_it() {
+        let t = TempDir::new("torn");
+        let path = t.path().join("stops.jsonl");
+        append_stop_event(&path, &event("w1", StopReason::PidsCeiling)).expect("append 1");
+        let mut raw = std::fs::read(&path).expect("read");
+        raw.extend_from_slice(b"{\"why\":\"half");
+        std::fs::write(&path, raw).expect("tear");
+        append_stop_event(&path, &event("w2", StopReason::OverReservation)).expect("append 2");
+        let got = read_stop_events(&path);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1].work_id.as_deref(), Some("w2"));
     }
 
     #[test]

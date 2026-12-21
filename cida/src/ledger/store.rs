@@ -3,7 +3,9 @@
 //!
 //! Readers are lock-free: they read `ledger.snap.json` (atomically replaced via temp-file +
 //! `fsync` + `rename`) and replay trailing `ledger.log` records with `seq > snap.seq`, safely
-//! ignoring a truncated partial trailing line left by a mid-write crash. A compaction between
+//! ignoring a truncated partial trailing line left by a mid-write crash. A line that ends in a
+//! newline was written whole: if it does not decode it is damage, which stops every read and
+//! write, and a copy of it is kept as `ledger.damaged.<byte offset>`. A compaction between
 //! those two reads is noticed by the snapshot having been replaced, and the read is repeated.
 //!
 //! `ledger.seq` holds the sequence number of the last durable record. Finding less than that in
@@ -155,8 +157,38 @@ pub fn load_store(dir: &Path) -> Result<LoadedStore, LedgerError> {
             failed += 1;
             continue;
         }
+        if result.is_err() {
+            keep_damaged_line(dir);
+        }
         return result;
     }
+}
+
+/// Copy the first whole line of the log that does not decode beside it, so that it outlives
+/// whatever is done to the log. Best effort: the read has failed either way.
+fn keep_damaged_line(dir: &Path) {
+    let Ok(raw) = fs::read(log_path(dir)) else {
+        return;
+    };
+    let mut offset = 0;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        let damaged = line.strip_suffix(b"\n").is_some_and(|body| {
+            !body.is_empty()
+                && std::str::from_utf8(body).map_or(true, |t| decode_log_line(t).is_err())
+        });
+        if damaged {
+            let aside = damaged_path(dir, offset);
+            if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(aside) {
+                let _ = file.write_all(line).and_then(|()| file.sync_all());
+            }
+            return;
+        }
+        offset += line.len();
+    }
+}
+
+fn damaged_path(dir: &Path, offset: usize) -> PathBuf {
+    dir.join(format!("ledger.damaged.{offset}"))
 }
 
 fn read_recorded_seq(dir: &Path) -> Result<Option<u64>, LedgerError> {
@@ -260,6 +292,7 @@ fn read_store(dir: &Path, snapshot: Option<&File>) -> Result<LoadedStore, Ledger
         .map_err(|e| LedgerError::Io(format!("read log {}: {e}", log_p.display())))?;
 
     let mut applied = 0usize;
+    let mut number = 0usize;
     let mut offset = 0usize;
     let mut valid_end = 0usize;
     let mut repair_truncate_to = None;
@@ -272,7 +305,7 @@ fn read_store(dir: &Path, snapshot: Option<&File>) -> Result<LoadedStore, Ledger
             None => (rest, raw.len(), false),
         };
 
-        let is_final = next_offset >= raw.len();
+        number += 1;
 
         // A line without a terminating newline is always an incomplete tail from a crash.
         if !has_newline {
@@ -286,31 +319,17 @@ fn read_store(dir: &Path, snapshot: Option<&File>) -> Result<LoadedStore, Ledger
             continue;
         }
 
-        let line_str = match std::str::from_utf8(line_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                if is_final {
-                    repair_truncate_to = Some(valid_end as u64);
-                    break;
-                }
-                return Err(LedgerError::Corrupt(format!(
-                    "non-UTF8 WAL record at byte {offset}: {e}"
-                )));
-            }
-        };
-
-        let entry = match decode_log_line(line_str) {
-            Ok(e) => e,
-            Err(e) => {
-                if is_final {
-                    repair_truncate_to = Some(valid_end as u64);
-                    break;
-                }
-                return Err(LedgerError::Corrupt(format!(
-                    "corrupt WAL record at byte {offset}: {e}"
-                )));
-            }
-        };
+        let entry = std::str::from_utf8(line_bytes)
+            .map_err(|e| format!("not UTF-8: {e}"))
+            .and_then(decode_log_line)
+            .map_err(|e| {
+                LedgerError::Corrupt(format!(
+                    "damaged WAL record at line {number} (byte {offset}) of {}: {e}; copy in {}; restore the line, or remove it and {} to accept the loss",
+                    log_p.display(),
+                    damaged_path(dir, offset).display(),
+                    seq_path(dir).display()
+                ))
+            })?;
 
         if entry.seq > state.seq {
             if entry.seq != state.seq + 1 {

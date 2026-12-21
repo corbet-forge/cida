@@ -392,6 +392,9 @@ fn print_item_human(item: &WorkItem) {
             if !d.superseded_by.is_empty() {
                 println!("superseded_by: {}", d.superseded_by.join(", "));
             }
+            if let Some(c) = &d.landed_commit {
+                println!("landed_commit: {c} (superseded while its landing ran; on main)");
+            }
         }
         ItemDetails::Attempt(d) => {
             println!("attempt_number: {}", d.attempt_number);

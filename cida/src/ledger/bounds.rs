@@ -20,8 +20,19 @@ pub struct BoundReached {
     pub reason: String,
 }
 
+/// Something a person should hear about once. Whoever records the outcome raises it as an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub event: &'static str,
+    pub slice_id: String,
+    pub repo: String,
+    pub reason: String,
+}
+
 impl SuccessorAction {
-    /// Whether this goes back over ground already covered (a retry or a repair).
+    /// Whether this goes back over ground already covered (a retry or a repair). A landing that
+    /// could not reach its target is not counted: it costs no model, so it is retried, with
+    /// growing waits, for as long as it takes.
     pub const fn is_repair_round(self) -> bool {
         matches!(
             self,
@@ -32,7 +43,6 @@ impl SuccessorAction {
                 | SuccessorAction::RetryReview
                 | SuccessorAction::RepairAttemptWithLog
                 | SuccessorAction::WatchQueuedLanding
-                | SuccessorAction::RetryLanding
                 | SuccessorAction::SeedEmptyRepoAttempt
         )
     }

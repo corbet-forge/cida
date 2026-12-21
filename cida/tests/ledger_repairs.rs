@@ -832,8 +832,15 @@ fn an_order_closes_itself_when_its_plan_is_complete_and_all_has_landed() {
     let held = order("held");
     let s = under(&held);
     l.set_order_plan_empty(&held.id, true, 10).unwrap();
+    // Only a landing that already runs can still arrive under a held order.
+    let landing = to_landing(&l, &s.id, "EMPTY", "a3");
+    l.acquire_lease(&landing.id, "h", 0, 60, 10).unwrap();
     l.hold(&held.id, "look first", None, None, 11).unwrap();
-    land_slice(&l, &s.id, "a3");
+    let arrived = Outcome::Landed {
+        commit_id: "a3".into(),
+    };
+    l.record_outcome(&landing.id, arrived, 11).unwrap();
+    assert!(matches!(outcome(&s.id), Some(Outcome::Landed { .. })));
     assert_eq!(outcome(&held.id), None);
     assert_eq!(l.unhold(&held.id, 12).unwrap().outcome, Some(Outcome::Done));
 }
@@ -1045,4 +1052,280 @@ fn zone_and_kind_of_work_are_handed_to_the_executor() {
     assert_eq!(handed(&attempt), pair("confidential", "agentic-coding"));
     let review = next(&l, &attempt.id, passed("c"));
     assert_eq!(handed(&review), pair("confidential", "code-review"));
+}
+
+// The owner's stop on a whole order.
+
+fn part(l: &Ledger, order: &str, repo: &str, after: &[String]) -> WorkItem {
+    l.add_slice(
+        repo,
+        "t",
+        Some(order),
+        None,
+        after,
+        Some("b"),
+        None,
+        CLASS,
+        1,
+    )
+    .expect("part")
+}
+
+fn order(l: &Ledger) -> String {
+    l.add_order("o/r", "t", None, 1).expect("order").id
+}
+
+fn now_at(l: &Ledger, id: &str) -> WorkItem {
+    l.get(id).expect("read").expect("item")
+}
+
+fn cause(item: &WorkItem) -> Option<HoldCause> {
+    item.hold.as_ref().map(|h| h.cause)
+}
+
+fn stop(l: &Ledger, id: &str) {
+    l.hold(id, "stop", None, None, 3).expect("hold");
+}
+
+#[test]
+fn holding_an_order_stops_its_slices_and_unhold_brings_back_only_those() {
+    let l = Ledger::open(dir("order-hold"));
+    let o = order(&l);
+    let ready = part(&l, &o, "o/r", &[]);
+    let attempted = part(&l, &o, "o/r", &[]);
+    let attempt = l.commission_attempt(&attempted.id, 2).unwrap();
+    let own = part(&l, &o, "o/r", &[]);
+    l.hold(&own.id, "mine", None, None, 2).unwrap();
+    let waiting = part(&l, &o, "o/r", std::slice::from_ref(&ready.id));
+    let elsewhere = slice(&l, "o/r", &[], None);
+    stop(&l, &o);
+
+    for id in [&ready.id, &attempted.id, &waiting.id, &attempt.id] {
+        assert_eq!(now_at(&l, id).state, ItemState::Held, "{id}");
+    }
+    assert!(l.commission_attempt(&ready.id, 3).is_err());
+    assert!(l.acquire_lease(&attempt.id, "h", 0, 60, 3).is_err());
+    assert_eq!(cause(&now_at(&l, &own.id)), Some(HoldCause::Manual));
+    assert_eq!(now_at(&l, &elsewhere.id).state, ItemState::Ready);
+    let refused = l.unhold(&ready.id, 4).unwrap_err().to_string();
+    assert!(refused.contains(&o), "{refused}");
+    assert!(l.unhold(&attempt.id, 4).is_err());
+    assert!(l.unhold(&own.id, 4).is_err(), "not past the order's stop");
+
+    l.reconcile(5).unwrap();
+    assert_eq!(now_at(&l, &ready.id).state, ItemState::Held);
+
+    l.unhold(&o, 6).unwrap();
+    assert_eq!(now_at(&l, &ready.id).state, ItemState::Ready);
+    assert_eq!(now_at(&l, &attempted.id).state, ItemState::Waiting);
+    assert_eq!(now_at(&l, &attempt.id).state, ItemState::Ready);
+    assert_eq!(now_at(&l, &waiting.id).state, ItemState::Waiting);
+    let own = now_at(&l, &own.id);
+    assert_eq!(
+        (own.state, cause(&own)),
+        (ItemState::Held, Some(HoldCause::Manual))
+    );
+}
+
+#[test]
+fn what_runs_under_a_held_order_finishes_and_nothing_follows_it() {
+    let l = Ledger::open(dir("order-hold-running"));
+    let o = order(&l);
+    let s = part(&l, &o, "o/r", &[]);
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let review = next(&l, &attempt.id, passed("c"));
+    l.acquire_lease(&review.id, "h", 0, 60, 2).unwrap();
+    stop(&l, &o);
+    assert_eq!(now_at(&l, &review.id).state, ItemState::Running);
+
+    let check = next(&l, &review.id, land("b", "c"));
+    assert_eq!(check.state, ItemState::Held);
+    assert!(l.acquire_lease(&check.id, "h", 0, 60, 3).is_err());
+
+    l.unhold(&o, 4).unwrap();
+    assert_eq!(now_at(&l, &check.id).state, ItemState::Ready);
+}
+
+#[test]
+fn a_slice_added_or_replaced_under_a_held_order_is_born_held() {
+    let l = Ledger::open(dir("order-hold-new"));
+    let o = order(&l);
+    let old = part(&l, &o, "o/r", &[]);
+    stop(&l, &o);
+    let added = part(&l, &o, "o/r", &[]);
+    assert_eq!(
+        (added.state, cause(&added)),
+        (ItemState::Held, Some(HoldCause::Order))
+    );
+    let split = l
+        .supersede_slice(&old.id, &[replacement("half", vec![])], 4)
+        .unwrap();
+    assert_eq!(split.created.len(), 1);
+    assert_eq!(now_at(&l, "half").state, ItemState::Held);
+    l.unhold(&o, 5).unwrap();
+    assert_eq!(now_at(&l, "half").state, ItemState::Ready);
+    assert_eq!(now_at(&l, &added.id).state, ItemState::Ready);
+}
+
+#[test]
+fn an_order_hold_reaches_through_replan_orders_and_leaves_their_own_holds() {
+    let l = Ledger::open(dir("order-hold-replan"));
+    let o = order(&l);
+    let big = part(&l, &o, "o/r", &[]);
+    let replan = replan_of(&l, &big.id);
+    let half = part(&l, &replan.id, "o/r", &[]);
+    stop(&l, &o);
+    assert_eq!(now_at(&l, &replan.id).state, ItemState::Held);
+    assert_eq!(now_at(&l, &half.id).state, ItemState::Held);
+    assert!(l.unhold(&replan.id, 4).is_err());
+
+    stop(&l, &replan.id);
+    l.unhold(&o, 5).unwrap();
+    assert_eq!(now_at(&l, &replan.id).state, ItemState::Held);
+    assert_eq!(cause(&now_at(&l, &half.id)), Some(HoldCause::Order));
+    l.unhold(&replan.id, 6).unwrap();
+    assert_eq!(now_at(&l, &half.id).state, ItemState::Ready);
+}
+
+#[test]
+fn abandoning_an_order_drops_its_slices() {
+    let l = Ledger::open(dir("order-abandon"));
+    let o = order(&l);
+    let idle = part(&l, &o, "o/r", &[]);
+    let idle_attempt = l.commission_attempt(&idle.id, 2).unwrap();
+    let busy = part(&l, &o, "o/r", &[]);
+    let running = l.commission_attempt(&busy.id, 2).unwrap();
+    l.acquire_lease(&running.id, "h", 0, 60, 2).unwrap();
+    let big = part(&l, &o, "o/r", &[]);
+    let replan = replan_of(&l, &big.id);
+    l.acquire_lease(&replan.id, "planner", 0, 60, 2).unwrap();
+    let outside = slice(&l, "o/r", std::slice::from_ref(&idle.id), None);
+
+    l.record_outcome(&o, abandoned(), 3).unwrap();
+
+    for id in [&idle.id, &idle_attempt.id, &busy.id, &big.id] {
+        let item = now_at(&l, id);
+        assert!(
+            matches!(item.outcome, Some(Outcome::Abandoned { .. })),
+            "{item:?}"
+        );
+    }
+    assert_eq!(now_at(&l, &outside.id).state, ItemState::Held);
+    assert_eq!(now_at(&l, &running.id).state, ItemState::Running);
+    let review = next(&l, &running.id, passed("c"));
+    assert!(
+        matches!(
+            now_at(&l, &review.id).outcome,
+            Some(Outcome::Abandoned { .. })
+        ),
+        "nothing follows it"
+    );
+    let added = l.add_slice(
+        "o/r",
+        "t",
+        Some(&replan.id),
+        None,
+        &[],
+        None,
+        None,
+        CLASS,
+        4,
+    );
+    assert!(added.is_err(), "the planner may not add to it: {added:?}");
+}
+
+#[test]
+fn a_damaged_complete_last_line_is_not_dropped() {
+    for counted in [true, false] {
+        let d = dir("damaged-last-line");
+        let l = Ledger::open(&d);
+        l.add_order("o/r", "t", None, 1).unwrap();
+        let kept = fs::metadata(log_path(&d)).unwrap().len() as usize;
+        let s = slice(&l, "o/r", &[], None);
+        let mut raw = fs::read(log_path(&d)).unwrap();
+        let at = raw.len() - 10;
+        raw[at] ^= 1;
+        fs::write(log_path(&d), &raw).unwrap();
+        if !counted {
+            // A crash between the record and its counter, or a ledger without one.
+            fs::remove_file(seq_path(&d)).unwrap();
+        }
+
+        let read = l.get(&s.id).map_err(|e| e.to_string());
+        let message = read.expect_err("the event must not vanish");
+        assert!(message.contains("line 2"), "{counted}: {message}");
+        assert!(l.add_order("o/r", "t", None, 2).is_err(), "{counted}");
+        assert_eq!(fs::read(log_path(&d)).unwrap(), raw, "{counted}: untouched");
+        let aside = d.join(format!("ledger.damaged.{kept}"));
+        assert_eq!(fs::read(aside).unwrap(), &raw[kept..], "{counted}");
+    }
+}
+
+#[test]
+fn a_clock_jump_does_not_take_a_lease_from_its_living_process() {
+    let l = Ledger::open(dir("clock-jump"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let a = l.commission_attempt(&s.id, 2).unwrap();
+    l.acquire_lease(&a.id, "w", std::process::id(), 60, 1000)
+        .unwrap();
+    let report = l.reconcile(1000 + 3600).unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(now_at(&l, &a.id).state, ItemState::Running);
+    let why = l.why(&a.id, 1000 + 3600).unwrap().summary;
+    assert!(why.contains("still runs"), "{why}");
+
+    // A lease that names no process is taken by time, as before.
+    l.release_lease(&a.id, "w", 1000).unwrap();
+    l.acquire_lease(&a.id, "w", 0, 60, 1000).unwrap();
+    assert_eq!(l.reconcile(1061).unwrap().reclaimed_expired, vec![a.id]);
+}
+
+#[test]
+fn a_landing_that_cannot_reach_its_target_is_retried_without_end_and_told_once() {
+    let l = Ledger::open(dir("landing-transport"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let mut landing = to_landing(&l, &s.id, "b", "c");
+    let mut told = Vec::new();
+    for _ in 0..40 {
+        let result = l
+            .record_outcome(&landing.id, refused(RefusalReason::Transport), 3)
+            .unwrap();
+        assert!(result.bound_reached.is_none());
+        told.extend(result.notices);
+        landing = result.created[0].clone();
+        assert_eq!(landing.state, ItemState::Ready);
+    }
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].event, "landing_unreachable");
+    assert_eq!(told[0].slice_id, s.id);
+    let ItemDetails::Slice(details) = now_at(&l, &s.id).details else {
+        panic!("slice");
+    };
+    assert_eq!(details.repair_rounds, 0, "it costs no model");
+}
+
+#[test]
+fn a_landing_that_arrives_for_a_superseded_slice_stays_on_its_record() {
+    let l = Ledger::open(dir("landed-after-supersede"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let landing = to_landing(&l, &s.id, "b", "reached-main");
+    l.acquire_lease(&landing.id, "h", 0, 60, 3).unwrap();
+    l.supersede_slice(&s.id, &[replacement("half", vec![])], 4)
+        .unwrap();
+    let arrived = Outcome::Landed {
+        commit_id: "reached-main".into(),
+    };
+    let result = l.record_outcome(&landing.id, arrived, 5).unwrap();
+    assert_eq!(result.notices.len(), 1, "{:?}", result.notices);
+    assert_eq!(result.notices[0].event, "landed_after_supersede");
+
+    let old = now_at(&l, &s.id);
+    assert!(matches!(old.outcome, Some(Outcome::Superseded { .. })));
+    let ItemDetails::Slice(details) = old.details else {
+        panic!("slice");
+    };
+    assert_eq!(details.landed_commit.as_deref(), Some("reached-main"));
+    let why = l.why(&s.id, 6).unwrap().summary;
+    assert!(why.contains("reached-main"), "{why}");
+    assert!(l.reconcile(7).unwrap().is_empty());
 }

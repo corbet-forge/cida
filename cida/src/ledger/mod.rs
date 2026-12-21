@@ -14,11 +14,11 @@ pub mod rules;
 pub mod store;
 
 use crate::admit::reservations::{current_boot_id, now_epoch};
-pub use bounds::{BoundReached, DEFAULT_REPAIR_BOUND};
+pub use bounds::{BoundReached, Notice, DEFAULT_REPAIR_BOUND};
 use model::{
     AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
-    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport, SliceClass,
-    SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
+    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
+    RefusalReason, SliceClass, SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
 };
 use rules::{
     build_single_successor, classify_outcome, lookup_rule, unproven_maker, SuccessorAction,
@@ -41,6 +41,8 @@ pub struct OutcomeResult {
     pub landed_slice: Option<String>,
     /// Set when this outcome used up a slice's repair rounds; the slice is held now.
     pub bound_reached: Option<BoundReached>,
+    /// What else this outcome gives a person to know.
+    pub notices: Vec<Notice>,
 }
 
 /// Handle to a file-backed work-item ledger directory.
@@ -132,7 +134,7 @@ impl Ledger {
                     .map(Outcome::label)
                     .unwrap_or("terminal")
                     .to_string();
-                let summary = if item.successor_ids.is_empty() {
+                let mut summary = if item.successor_ids.is_empty() {
                     format!("terminal ({label}); no successor")
                 } else {
                     format!(
@@ -140,6 +142,13 @@ impl Ledger {
                         item.successor_ids.join(", ")
                     )
                 };
+                if let ItemDetails::Slice(SliceDetails {
+                    landed_commit: Some(c),
+                    ..
+                }) = &item.details
+                {
+                    summary.push_str(&format!("; {c} landed all the same and is on main"));
+                }
                 (
                     WhyReason::Terminal {
                         outcome: label,
@@ -177,7 +186,9 @@ impl Ledger {
                 let expired = lease.expires_at <= now;
                 let boot = current_boot_id(&self.proc_root);
                 let alive = lease_process_alive(&self.proc_root, &boot, &lease);
-                let note = if expired {
+                let note = if expired && lease_process_proven(&boot, &lease, alive) {
+                    " [lease expired; its process still runs, so it keeps it]"
+                } else if expired {
                     " [lease expired; pending reconcile]"
                 } else if !alive {
                     " [process gone; pending reconcile]"
@@ -421,6 +432,12 @@ impl Ledger {
                         "cannot add slice to terminal order {oid}"
                     )));
                 }
+                if let Some(gone) = orders::abandoned_above(state, &ord) {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot add slice to order {oid}: order {} is abandoned",
+                        gone.id
+                    )));
+                }
                 if let Some(target) = orders::replan_target(&ord) {
                     orders::never_wider(state, target, class.zone)?;
                 }
@@ -471,20 +488,26 @@ impl Ledger {
                     latest_commit: None,
                     latest_ref: None,
                     superseded_by: Vec::new(),
+                    landed_commit: None,
                     repair_rounds: 0,
                     zone: Some(class.zone),
                     work_kind: Some(class.work_kind),
                 }),
             };
 
-            let mut upserts = vec![item.clone()];
+            let id = item.id.clone();
+            let mut simulated = state.clone();
+            let mut upserts = BTreeMap::new();
+            chain::store(&mut simulated, &mut upserts, item);
             if let Some(ord) = updated_order {
-                upserts.push(ord);
+                chain::store(&mut simulated, &mut upserts, ord);
             }
+            orders::enforce_holds(&mut simulated, &mut upserts, now);
+            let item = simulated.items[&id].clone();
             Ok((
                 StatePatch {
                     next_id: state.next_id,
-                    upserts,
+                    upserts: upserts.into_values().collect(),
                 },
                 item,
             ))
@@ -892,6 +915,9 @@ impl Ledger {
             if item.kind == ItemKind::Slice {
                 chain::hold_chain(state, &mut upserts, id, &hold, now);
             }
+            if item.kind == ItemKind::Order {
+                orders::enforce_holds(state, &mut upserts, now);
+            }
             Ok((
                 StatePatch {
                     next_id: state.next_id,
@@ -915,6 +941,12 @@ impl Ledger {
                 return Err(LedgerError::InvalidTransition(format!(
                     "item {id} is {}, not held",
                     item.state
+                )));
+            }
+            if let Some(order) = orders::stopping_order(state, &item) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} stays stopped while order {0} is held: unhold {0}",
+                    order.id
                 )));
             }
             if let Some(slice) = chain::owning_slice(state, &item) {
@@ -961,6 +993,12 @@ impl Ledger {
             chain::store(state, &mut upserts, item.clone());
             if item.kind == ItemKind::Slice {
                 chain::unhold_chain(state, &mut upserts, id, now);
+            }
+            if item.kind == ItemKind::Order {
+                orders::enforce_holds(state, &mut upserts, now);
+                // What was kept from being marked while the order's hold covered it.
+                graph::settle_dependents(state, &mut upserts, now);
+                chain::hold_unclassified(state, &mut upserts, now);
             }
             orders::close_finished(state, &mut upserts, now);
             let item = state.items[id].clone();
@@ -1069,6 +1107,7 @@ impl Ledger {
                         latest_commit: None,
                         latest_ref: None,
                         superseded_by: Vec::new(),
+                        landed_commit: None,
                         repair_rounds: 0,
                         zone: match &slice.details {
                             ItemDetails::Slice(sd) => sd.zone,
@@ -1151,6 +1190,7 @@ impl Ledger {
             chain::drop_chain(&mut simulated, &mut upserts, slice_id, now);
             graph::settle_dependents(&mut simulated, &mut upserts, now);
             graph::no_cycle(&simulated)?;
+            orders::enforce_holds(&mut simulated, &mut upserts, now);
             orders::close_finished(&mut simulated, &mut upserts, now);
 
             state.next_id = simulated.next_id;
@@ -1166,6 +1206,7 @@ impl Ledger {
                     released: Vec::new(),
                     landed_slice: None,
                     bound_reached: None,
+                    notices: Vec::new(),
                 },
             ))
         })
@@ -1261,8 +1302,9 @@ impl Ledger {
             let (expired, dead) = match &item.lease {
                 None => (true, false),
                 Some(l) => {
-                    let exp = l.expires_at <= now;
                     let alive = lease_process_alive(&proc_root, &boot, l);
+                    // Time alone, which a clock jump moves, never takes a lease from its process.
+                    let exp = l.expires_at <= now && !lease_process_proven(&boot, l, alive);
                     (exp, !alive)
                 }
             };
@@ -1305,6 +1347,9 @@ impl Ledger {
                         sd.latest_commit = Some(commit_id);
                     }
                     report.landed_slices.push(slice.id.clone());
+                    state.items.insert(slice.id.clone(), slice.clone());
+                    upserts.insert(slice.id.clone(), slice);
+                } else if record_late_landing(&mut slice, &commit_id, now) {
                     state.items.insert(slice.id.clone(), slice.clone());
                     upserts.insert(slice.id.clone(), slice);
                 }
@@ -1407,6 +1452,7 @@ impl Ledger {
         graph::settle_dependents(&mut state, &mut upserts, now);
 
         chain::hold_unclassified(&mut state, &mut upserts, now);
+        orders::enforce_holds(&mut state, &mut upserts, now);
 
         // 4c: An order with a complete plan and nothing left to land is done.
         orders::close_finished(&mut state, &mut upserts, now);
@@ -1593,6 +1639,7 @@ fn apply_outcome_atomic(
                     released: Vec::new(),
                     landed_slice: None,
                     bound_reached: None,
+                    notices: Vec::new(),
                 },
             ));
         }
@@ -1670,6 +1717,7 @@ fn apply_outcome_atomic(
     let mut released = Vec::new();
     let mut landed_slice = None;
     let mut bound_reached = None;
+    let mut notices = Vec::new();
 
     match rule.action {
         SuccessorAction::TerminalNoSuccessor => {}
@@ -1697,6 +1745,18 @@ fn apply_outcome_atomic(
                             sd.active_work_id = None;
                             sd.latest_commit = Some(commit_id);
                         }
+                        simulated.items.insert(slice.id.clone(), slice.clone());
+                        upserts.insert(slice.id.clone(), slice);
+                    } else if record_late_landing(&mut slice, &commit_id, now) {
+                        notices.push(Notice {
+                            event: "landed_after_supersede",
+                            slice_id: slice.id.clone(),
+                            repo: slice.repo.clone(),
+                            reason: format!(
+                                "slice {} was superseded, but {commit_id} landed and is on main",
+                                slice.id
+                            ),
+                        });
                         simulated.items.insert(slice.id.clone(), slice.clone());
                         upserts.insert(slice.id.clone(), slice);
                     }
@@ -1757,6 +1817,9 @@ fn apply_outcome_atomic(
                         );
                     }
                 }
+                if rule.action == SuccessorAction::RetryLanding {
+                    notices.extend(landing_unreachable(&simulated, &item));
+                }
                 // The slice may be held or dropped by now; its successor goes with it.
                 if chain::owning_slice(&simulated, &succ)
                     .is_some_and(|s| s.hold.is_some() || chain::dropped(s).is_some())
@@ -1800,10 +1863,15 @@ fn apply_outcome_atomic(
         }
         chain::drop_chain(&mut simulated, &mut upserts, &item.id, now);
     }
-    if item.kind == ItemKind::Slice || landed_slice.is_some() {
+    if let (ItemKind::Order, Outcome::Abandoned { reason, by }) = (item.kind, &outcome) {
+        simulated.items.insert(item.id.clone(), item.clone());
+        orders::abandon_below(&mut simulated, &mut upserts, &item, reason, by, now);
+    }
+    if matches!(item.kind, ItemKind::Slice | ItemKind::Order) || landed_slice.is_some() {
         simulated.items.insert(item.id.clone(), item.clone());
         graph::settle_dependents(&mut simulated, &mut upserts, now);
         graph::no_cycle(&simulated)?;
+        orders::enforce_holds(&mut simulated, &mut upserts, now);
         orders::close_finished(&mut simulated, &mut upserts, now);
     }
     if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {
@@ -1845,8 +1913,52 @@ fn apply_outcome_atomic(
             released,
             landed_slice,
             bound_reached,
+            notices,
         },
     ))
+}
+
+/// The notice that a slice's landing cannot reach its target, raised when that begins: the
+/// landing before this one did not fail the same way.
+fn landing_unreachable(state: &LedgerState, landing: &WorkItem) -> Option<Notice> {
+    let before = landing.parent_id.as_ref().and_then(|p| state.items.get(p));
+    if before.is_some_and(|b| {
+        matches!(
+            b.outcome,
+            Some(Outcome::Refused {
+                reason: RefusalReason::Transport,
+                ..
+            })
+        )
+    }) {
+        return None;
+    }
+    let slice = chain::owning_slice(state, landing).filter(|s| chain::dropped(s).is_none())?;
+    Some(Notice {
+        event: "landing_unreachable",
+        slice_id: slice.id.clone(),
+        repo: slice.repo.clone(),
+        reason: format!(
+            "landing {} cannot reach its target; it is retried with growing waits until it does",
+            landing.id
+        ),
+    })
+}
+
+/// Keep on a superseded slice the commit its landing still got onto main. Whether it was news.
+fn record_late_landing(slice: &mut WorkItem, commit_id: &str, now: i64) -> bool {
+    if !matches!(slice.outcome, Some(Outcome::Superseded { .. })) {
+        return false;
+    }
+    let ItemDetails::Slice(sd) = &mut slice.details else {
+        return false;
+    };
+    if sd.landed_commit.as_deref() == Some(commit_id) {
+        return false;
+    }
+    sd.landed_commit = Some(commit_id.to_string());
+    slice.updated_at = now;
+    true
 }
 
 /// A landing that succeeded is a fact: it also lands a slice abandoned while it ran.
@@ -2214,6 +2326,16 @@ fn lease_process_alive(proc_root: &Path, current_boot: &str, lease: &Lease) -> b
         }
     }
     true
+}
+
+/// Whether the process that took the lease is known to be the one still running: it lives, on
+/// the same boot, with the start time it had then. A lease without a process is not.
+fn lease_process_proven(current_boot: &str, lease: &Lease, alive: bool) -> bool {
+    alive
+        && lease.pid != 0
+        && lease.pid_starttime.is_some()
+        && !current_boot.is_empty()
+        && lease.boot_id == current_boot
 }
 
 /// Default ledger directory: `$CIDA_LEDGER_DIR`, else `$XDG_STATE_HOME/cida/ledger`,
