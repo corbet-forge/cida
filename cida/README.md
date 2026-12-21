@@ -651,27 +651,23 @@ and starts every ready item that fits until none fits:
 
 ## Running the factory
 
-An operator needs five commands to run and observe the factory:
+An operator needs four commands to run and observe the factory:
 
-1. **Take over in-flight stopgap work** (dry-run by default; pass `--apply` to write idempotently):
-   ```text
-   cida import-scripts <stopgap-dir> [--apply] [--ledger-dir <dir>] [--json]
-   ```
-2. **Add or inspect work in the durable ledger** (`add-order`, `add-slice`, `list`, `why`, `reconcile`):
+1. **Add or inspect work in the durable ledger** (`add-order`, `add-slice`, `list`, `why`, `reconcile`):
    ```text
    cida ledger add-slice --repo <org/repo> --title "<slice>" [--order <id>] [--after <prereq>]
    cida ledger why <item-id>
    ```
-3. **Run the self-regulating dispatcher loop** (using [`stopgap-executors.toml`](stopgap-executors.toml)
-   with `CIDA_STOPGAP_DIR` and `CIDA_LAND_TOOLS_DIR`, or any custom TOML executor file):
+2. **Run the self-regulating dispatcher loop** with an executors file (the shipped one is
+   [`executors/claude.toml`](executors/README.md)):
    ```text
-   cida run --executors cida/stopgap-executors.toml
+   cida run --executors cida/executors/claude.toml
    ```
-4. **Run the event-driven memory/PSI/TasksMax guard** (normally enabled via [`systemd/cida-guard.service`](systemd/cida-guard.service)):
+3. **Run the event-driven memory/PSI/TasksMax guard** (normally enabled via [`systemd/cida-guard.service`](systemd/cida-guard.service)):
    ```text
    cida guard
    ```
-5. **Read the whole factory on one lock-free screen**:
+4. **Read the whole factory on one lock-free screen**:
    ```text
    cida status [--json]
    ```
