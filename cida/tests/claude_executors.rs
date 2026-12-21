@@ -9,6 +9,7 @@ use cida::ledger::model::{
 };
 use cida::ledger::Ledger;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -651,7 +652,7 @@ fn ten_slices_of_one_repository_are_each_built_and_reviewed_once() {
     assert!(replayed <= 9, "{replayed}");
 }
 
-/// The landing script alone: main changes a line next to ours, or far from it.
+/// The landing script alone: main changes another file, the file of our change, our very line.
 #[test]
 fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
     let rig = Rig::new("replay-script");
@@ -682,12 +683,26 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
     rig.git(&rig.root, &["init", "-q", "--bare", &keep]);
     rig.git(&author, &["push", "-q", &keep, "HEAD:refs/cida/attempts/t"]);
 
-    let land = |may_rewrite: &str| {
+    // A git that cannot list what a commit changes.
+    let broken = rig.root.join("broken");
+    write(
+        &broken.join("git"),
+        "#!/usr/bin/env bash\nfor a; do [ \"$a\" != diff-tree ] || exit 1; done\n\
+         PATH=${PATH#*:} exec git \"$@\"\n",
+    );
+    fs::set_permissions(broken.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let land_with = |may_rewrite: &str, path: Option<&Path>| {
         let result = rig.root.join("landing-result.json");
         let _ = fs::remove_file(&result);
-        let status = Command::new("bash")
+        let mut script = Command::new("bash");
+        script
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/landing.sh"))
-            .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())));
+        if let Some(path) = path {
+            let now = std::env::var("PATH").expect("PATH");
+            script.env("PATH", format!("{}:{now}", path.display()));
+        }
+        let status = script
             .env("CIDA_ITEM_REPO", "org/repo")
             .env("CIDA_ITEM_ID", "lnd-1")
             .env("CIDA_ITEM_COMMIT_ID", &tip)
@@ -699,6 +714,7 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
         assert!(status.success());
         fs::read_to_string(&result).expect("result")
     };
+    let land = |may_rewrite: &str| land_with(may_rewrite, None);
     let main_changes = |line: usize| {
         rig.git(&author, &["reset", "-q", "--hard", &base]);
         write_line(line, "theirs");
@@ -706,18 +722,33 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
         rig.git(&author, &["push", "-qf", "origin", "HEAD:main"]);
     };
 
-    main_changes(25);
+    rig.git(&author, &["reset", "-q", "--hard", &base]);
+    fs::write(author.join("other"), "theirs\n").expect("file");
+    rig.git(&author, &["add", "other"]);
+    rig.git(&author, &["commit", "-q", "-m", "theirs"]);
+    rig.git(&author, &["push", "-qf", "origin", "HEAD:main"]);
     let said = land("0");
     assert!(said.contains("\"conflict\""), "not ours: {said}");
     let said = land("1");
     assert!(said.contains("\"replayed\""), "{said}");
     assert!(said.contains("\"identical\": \"yes\""), "{said}");
-    main_changes(12);
-    let said = land("1");
+    // What cannot be listed is not identical.
+    let said = land_with("1", Some(&broken));
     assert!(said.contains("\"identical\": \"no\""), "{said}");
+    // The same file, far from our line or near it: what our change does may differ.
+    for line in [25, 12] {
+        main_changes(line);
+        let said = land("1");
+        assert!(said.contains("\"identical\": \"no\""), "{line}: {said}");
+    }
     main_changes(10);
     let said = land("1");
     assert!(said.contains("\"conflict\""), "{said}");
+
+    // A reviewed commit that is no longer kept is not waited for.
+    fs::remove_dir_all(&keep).expect("lose the kept commits");
+    let said = land("1");
+    assert!(said.contains("\"lost\""), "{said}");
 }
 
 #[test]

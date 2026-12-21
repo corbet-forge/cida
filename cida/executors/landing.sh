@@ -35,7 +35,14 @@ mkdir -p "$WORK_ROOT/landing"
 dir=$(mktemp -d "$WORK_ROOT/landing/$ID.XXXXXX")
 log=$LOGS/$(basename "$dir").landing.log
 trap 'remove_tree "$dir"' EXIT
-fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 || refused transport "cannot check out $commit, see $log"
+if ! fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1; then
+  # A commit that is no longer kept cannot be published by waiting: it is built again.
+  if [ ! -e "$KEEP" ] ||
+    { git -C "$KEEP" rev-parse --git-dir > /dev/null 2>&1 && ! git -C "$KEEP" cat-file -e "$commit^{commit}" 2> /dev/null; }; then
+    refused lost "the reviewed commit $commit is no longer kept in $KEEP"
+  fi
+  refused transport "cannot check out $commit, see $log"
+fi
 if [ -n "$before" ]; then
   git -C "$dir/repo" fetch -q "$url" refs/heads/main >> "$log" 2>&1 || refused transport "cannot fetch main of $REPO, see $log"
 fi
@@ -47,15 +54,17 @@ elif [ -z "$before" ] || ! git -C "$dir/repo" merge-base --is-ancestor "$base" "
   refused conflict "main (${before:-absent}) does not contain the reviewed base ${base:-unknown}: publishing $commit would publish more than was reviewed"
 fi
 
-# changes <from> <to>: each commit of the range with its change, without what only says where it
-# applies.
+# changes <from> <to>: each commit of the range with what it says and which file it takes from
+# which content to which. So a file main has changed too is never the same change. Fails when
+# it cannot list all of it.
 changes() {
-  local c
-  for c in $(git -C "$dir/repo" rev-list --reverse "$1..$2"); do
-    git -C "$dir/repo" -c log.showSignature=false show --format='commit %an <%ae> %ai%n%B' \
-      --full-index --text --no-renames --no-ext-diff --no-textconv --no-color "$c" |
-      sed -E '/^index [0-9a-f]+\.\.[0-9a-f]+/d; s/^@@ .*$/@@/'
-  done | git hash-object --stdin
+  local c list
+  list=$(git -C "$dir/repo" rev-list --reverse "$1..$2") && [ -n "$list" ] || return 1
+  for c in $list; do
+    git -C "$dir/repo" -c log.showSignature=false log -1 --format='commit %an <%ae> %ai%n%B' "$c" &&
+      git -C "$dir/repo" diff-tree -r --root --no-commit-id --no-renames --full-index "$c" ||
+      return 1
+  done
 }
 
 # Main moved under the reviewed change. Our own builders' commits are replayed on it, without a
@@ -76,7 +85,9 @@ if [ -n "$before" ] && ! git -C "$dir/repo" merge-base --is-ancestor "$before" "
   git -C "$dir/repo" push -q "$KEEP" "HEAD:refs/cida/replays/$ID-${new:0:16}" >> "$log" 2>&1 ||
     refused transport "cannot keep the replayed $new, see $log"
   identical=no
-  [ "$(changes "$base" "$commit")" != "$(changes "$before" "$new")" ] || identical=yes
+  if was=$(changes "$base" "$commit") && now=$(changes "$before" "$new") && [ "$was" = "$now" ]; then
+    identical=yes
+  fi
   result outcome replayed base_commit "$before" commit_id "$new" identical "$identical"
 fi
 
