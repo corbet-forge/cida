@@ -74,25 +74,50 @@ fn cli_binary_against_fake_roots_allow_and_refuse() {
     assert_eq!(doc["peak_source"], serde_json::json!("declared"));
     assert_eq!(doc["peak_kib"], serde_json::json!(3072 * 1024));
     assert_eq!(doc["mem_available_kib"], serde_json::json!(56623104));
-    assert_eq!(doc["slots"], serde_json::json!(13));
+    assert_eq!(doc["slots"], serde_json::json!(18));
 
-    // Same fake tree, but pressure at the gate: refuse, exit 1.
+    // Same fake tree, but PSI `some` at/above the old gates and file refaults
+    // high: measurements only now — swap is quiet, so admission allows.
     std::fs::write(
         proc.join("pressure/memory"),
-        "some avg10=0.00 avg60=1.00 avg300=0.00 total=1\n",
+        "some avg10=9.00 avg60=9.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .expect("w");
+    std::fs::write(
+        proc.join("vmstat"),
+        "workingset_refault_file 100\nworkingset_refault_anon 100\npswpout 900000\npswpin 100\n",
     )
     .expect("w");
     let out = run(&[]);
     assert_eq!(
         out.status.code(),
-        Some(1),
+        Some(0),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(doc["verdict"], serde_json::json!("refuse"));
-    assert_eq!(doc["reasons"], serde_json::json!(["pressure"]));
-    assert_eq!(doc["granted"], serde_json::json!(0));
+    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+    assert_eq!(doc["reasons"], serde_json::json!([]));
+
+    // Active swap: anon refaults present but the swap-in rate is None at a zero
+    // window, so swap-in alone cannot refuse; a nonzero window with advancing
+    // counters is exercised by the proof script. Here psi `full` at its gate
+    // plus a swap-in rate cannot occur at window 0, so this tree still allows
+    // (one noisy counter alone never refuses).
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=9.00 avg60=9.00 avg300=0.00 total=1\nfull avg10=9.00 avg60=9.00 avg300=0.00 total=0\n",
+    )
+    .expect("w");
+    let out = run(&[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
 
     // And unreadable MemAvailable fails closed with exit 1.
     std::fs::remove_file(proc.join("meminfo")).expect("rm");
@@ -295,13 +320,14 @@ fn cli_run_creates_own_scope_and_records_peak() {
         "{peaks_text}"
     );
 
-    // Refused start: pressure at the gate -> exit 3, systemd-run never called, nothing started.
+    // Refused start: no space for one peak (memory) -> exit 3, nothing started.
     std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
     std::fs::write(
         proc.join("pressure/memory"),
-        "some avg10=0.00 avg60=1.00 avg300=0.00 total=1\n",
+        "some avg10=9.00 avg60=9.00 avg300=0.00 total=1\n",
     )
     .expect("w");
+    std::fs::write(proc.join("meminfo"), "MemAvailable: 1024 kB\n").expect("w");
     std::fs::remove_file(&rec_log).ok();
     let out = run_admit(&[], &["/bin/true"], &systemd_run);
     assert_eq!(
@@ -314,6 +340,12 @@ fn cli_run_creates_own_scope_and_records_peak() {
         !rec_log.exists(),
         "a refused start must not call systemd-run"
     );
+
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+    )
+    .expect("w");
 
     // Missing systemd-run: fail closed, exit 1, no reservation left.
     std::fs::write(
@@ -1411,6 +1443,132 @@ fn cli_admit_run_wait_json_single_verdict() {
     );
     let doc: serde_json::Value = serde_json::from_str(json_lines[0]).expect("json verdict");
     assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Slice 02: active swap refuses with the `swapin` reason through the real
+/// binary. The probe takes two vmstat readings `refault_window_ms` apart, so a
+/// background thread advances `pswpin`/`workingset_refault_anon` between them:
+/// swap-in at/above the gate together with anon refaults refuses as `swapin`,
+/// while quiet swap admits however pressured the machine looks.
+#[test]
+fn cli_active_swap_refuses_swapin_reason() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT_SWAPIN: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT_SWAPIN.fetch_add(1, AtomicOrdering::SeqCst);
+    let root =
+        std::env::temp_dir().join(format!("cida-admit-cli-swapin-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-swapin-test\n").expect("w");
+    std::fs::write(proc.join("meminfo"), "MemAvailable: 56623104 kB\n").expect("w");
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=9.00 avg60=9.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.current"), "1288192\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.max"), "max\n").expect("w");
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let run = |extra: &[&str]| {
+        std::process::Command::new(bin)
+            .args([
+                "admit",
+                "--class",
+                "builder",
+                "--peak-mib",
+                "3072",
+                "--want",
+                "1",
+                "--refault-window-ms",
+                "600",
+                "--json",
+            ])
+            .args(extra)
+            .arg("--proc-root")
+            .arg(&proc)
+            .arg("--cgroup-root")
+            .arg(&cgroup)
+            .arg("--state-dir")
+            .arg(&state)
+            .output()
+            .expect("run cida")
+    };
+
+    // Quiet swap (counters barely move) under max `some` pressure: admitted.
+    std::fs::write(
+        proc.join("vmstat"),
+        "workingset_refault_file 100\nworkingset_refault_anon 100\npswpout 100\npswpin 100\n",
+    )
+    .expect("w");
+    let proc_w = proc.clone();
+    let advancer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = std::fs::write(
+            proc_w.join("vmstat"),
+            "workingset_refault_file 200\nworkingset_refault_anon 110\npswpout 200\npswpin 110\n",
+        );
+    });
+    let out = run(&[]);
+    advancer.join().expect("advancer");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "quiet swap must admit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("allow"), "{doc}");
+
+    // Active swap: pswpin advances 6000 pages over the 0.6 s window (10000/s,
+    // above the 2560/s gate) with anon refaults advancing too: refuse `swapin`.
+    std::fs::write(
+        proc.join("vmstat"),
+        "workingset_refault_file 100\nworkingset_refault_anon 100\npswpout 100\npswpin 100\n",
+    )
+    .expect("w");
+    let proc_w = proc.clone();
+    let advancer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = std::fs::write(
+            proc_w.join("vmstat"),
+            "workingset_refault_file 200\nworkingset_refault_anon 10600\npswpout 200\npswpin 6100\n",
+        );
+    });
+    let out = run(&[]);
+    advancer.join().expect("advancer");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "active swap must refuse: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("refuse"), "{doc}");
+    assert_eq!(doc["reasons"], serde_json::json!(["swapin"]));
+    assert_eq!(doc["granted"], serde_json::json!(0));
+    assert!(
+        doc["swapin_per_s"].as_f64().expect("swapin rate") >= 2560.0,
+        "{doc}"
+    );
+
+    // No space refuses as `memory` (exit 1) even with quiet swap.
+    std::fs::write(proc.join("meminfo"), "MemAvailable: 1024 kB\n").expect("w");
+    let out = run(&["--refault-window-ms", "0"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["verdict"], serde_json::json!("refuse"), "{doc}");
+    assert_eq!(doc["reasons"], serde_json::json!(["memory"]));
 
     let _ = std::fs::remove_dir_all(&root);
 }

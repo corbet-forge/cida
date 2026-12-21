@@ -1,8 +1,11 @@
 //! `cida status`: the one fast, lock-free state reading, for a human and for the
 //! desktop bar (`cbar`). Live admitted workers (kind, repository, work id, reservation,
 //! current/committed/peak memory, process count against its ceiling, state), the system
-//! memory facts (free memory, ARC credit, reserve, total reserved, budget, guard floor,
-//! PSI pressure), today's stops, and the requeued/blocked work waiting.
+//! memory facts (free memory, ARC credit, total reserved, budget, guard floor,
+//! PSI pressure), today's stops, and the requeued/blocked work waiting. The
+//! budget follows the admission policy (owner policy 2026-12-21): available +
+//! credited ARC − reserved, with no reserve subtracted; `reserve_kib` is still
+//! reported, now always 0, for JSON compatibility.
 //!
 //! Lock-free and sleep-free by construction: the probe is called with a zero window
 //! (never sleeps), reservations and the requeue marks are read with the lock-free
@@ -160,7 +163,9 @@ pub fn collect_status(
     // consistent and never blocks behind a writer holding reservations.lock.
     let res = reservations::peek_reservations(state_dir, &boot_id);
     let reserved_kib = reservations::count_reserved_kib(&res, settings, now_epoch, cgroup_root);
-    let reserve_kib = settings.reserve_mib.saturating_mul(1024);
+    // No reserve is subtracted from the budget any more (owner policy
+    // 2026-12-21); the field is kept for JSON compatibility, always 0.
+    let reserve_kib = 0u64;
     let guard_floor_kib = settings.guard_floor_mib.saturating_mul(1024);
 
     // Zero window: the probe reads the same counters twice and never sleeps.
@@ -170,9 +175,8 @@ pub fn collect_status(
             let arc_credit_kib =
                 ((snap.arc_reclaimable() as u128 * settings.arc_credit_percent as u128) / 100)
                     .min(u64::MAX as u128) as u64;
-            let budget_kib = snap.mem_available as i128 + arc_credit_kib as i128
-                - reserve_kib as i128
-                - reserved_kib as i128;
+            let budget_kib =
+                snap.mem_available as i128 + arc_credit_kib as i128 - reserved_kib as i128;
             MemoryStatus {
                 mem_available_kib: Some(snap.mem_available),
                 arc_available: snap.arc_available(),
@@ -300,11 +304,10 @@ impl StatusReport {
             out.push_str(&format!("memory: unreadable ({reason})\n"));
         } else {
             out.push_str(&format!(
-                "memory: free {}, reserved {}, budget {} (reserve {}, guard floor {}), pressure avg10 {:.2} % avg60 {:.2} %\n",
+                "memory: free {}, reserved {}, budget {} (guard floor {}), pressure avg10 {:.2} % avg60 {:.2} %\n",
                 format_gib(m.mem_available_kib.unwrap_or(0)),
                 format_gib(m.reserved_kib),
                 crate::admit::format_gib_signed(m.budget_kib.unwrap_or(0)),
-                format_gib(m.reserve_kib),
                 format_gib(m.guard_floor_kib),
                 m.psi_some_avg10.unwrap_or(0.0),
                 m.psi_some_avg60.unwrap_or(0.0),
@@ -574,10 +577,7 @@ mod tests {
         assert_eq!(report.memory.arc_reclaimable_kib, 3145728);
         assert_eq!(report.memory.arc_credit_kib, 1572864);
         assert_eq!(report.memory.reserved_kib, 1310720);
-        assert_eq!(
-            report.memory.budget_kib,
-            Some(56623104 + 1572864 - 16777216 - 1310720)
-        );
+        assert_eq!(report.memory.budget_kib, Some(56623104 + 1572864 - 1310720));
         assert_eq!(report.stops_today.len(), 1);
         assert_eq!(report.stops_today[0].work_id.as_deref(), Some("step-1"));
         assert_eq!(report.requeue.len(), 1);

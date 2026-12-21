@@ -80,8 +80,8 @@ pub struct RunToEnter {
 /// The gate + scope start of `cida admit run`. `on_pending` prints the verdict line; the
 /// caller prints according to `--json`.
 ///
-/// With `opts.wait`, a transient refusal (memory, pressure, refaults, swapping,
-/// caller-limit, cooldown) waits on `waiter` OUTSIDE the reservations lock and
+/// With `opts.wait`, a transient refusal (memory, swapin, caller-limit,
+/// cooldown) waits on `waiter` OUTSIDE the reservations lock and
 /// retries; the decision and `push_pending` stay in one critical section on every
 /// attempt (`run_scope_attempt`). A non-transient refusal returns at once (exit 3).
 /// The production `run_scope` injects a real inotify waiter; tests inject a fake.

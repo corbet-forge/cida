@@ -36,43 +36,46 @@ use std::time::Duration;
 /// environment variable `CIDA_ADMIT_<NAME>`; the flag wins over the environment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// Memory kept for the services of the machine, in MiB. Taken from today's hand rule
-    /// (16 GiB): admission must never be able to starve the machine itself into swapping.
+    /// Deprecated: still parsed for config compatibility; admission no longer
+    /// reads it (owner policy 2026-12-21: space + quiet swap decide). The budget
+    /// is `mem_available + arc_credit - reserved`, with no reserve subtracted.
     pub reserve_mib: u64,
     /// How much of the ARC above its floor counts as available, in percent. The ARC is given
     /// back more slowly than a link step grabs memory, so only half of it is credited
     /// (from the hand rule).
     pub arc_credit_percent: u64,
-    /// Refuse at or above this memory pressure (`some`, `avg60`, percent). From the hand
-    /// rule: 1 % of runnable time stalled on memory over a minute means the cache is
-    /// already being fought over.
+    /// Deprecated: still parsed for config compatibility; admission no longer
+    /// reads it (owner policy 2026-12-21: space + quiet swap decide). PSI `some`
+    /// is still printed in the verdict as a measurement, never as a gate.
     pub pressure_avg60_gate: f64,
-    /// Refuse at or above this short-term memory pressure (`some`, `avg10`, percent).
-    /// Catches a spike the 60 s average has not shown yet.
+    /// Deprecated: still parsed for config compatibility; admission no longer
+    /// reads it (owner policy 2026-12-21: space + quiet swap decide). PSI `some`
+    /// is still printed in the verdict as a measurement, never as a gate.
     pub pressure_avg10_gate: f64,
-    /// File-page working-set refaults per second at which admission is refused — but
-    /// only together with real memory pressure (`psi_some_avg10` at or above
-    /// `pressure_avg10_gate`); the `refaults` reason is therefore never alone, always
-    /// accompanied by `pressure`. Refaults alone do not refuse: one cargo build on an
-    /// idle machine reads over 1600 per second, so refaults alone would refuse exactly
-    /// when we work. 500 pages is about 2 MiB/s of re-read working set; a start value,
-    /// to be tuned from measurements.
+    /// Deprecated: still parsed for config compatibility; admission no longer
+    /// reads it (owner policy 2026-12-21: space + quiet swap decide). File-page
+    /// refaults are still printed in the verdict as a measurement.
     pub refault_gate_per_s: f64,
-    /// Swap-outs per second at which admission is refused — but only together with
-    /// real memory pressure (`psi_some_avg10` at or above `pressure_avg10_gate`);
-    /// the `swapping` reason is therefore never alone, always accompanied by
-    /// `pressure`. Swap-out alone does not refuse: a machine can swap thousands of
-    /// pages per second harmlessly while it has memory to spare, so swapping alone
-    /// would refuse exactly when it is harmless. Swap usage is never read; only
-    /// the rate counts. 1000 pages per second is a start value, to be tuned from
-    /// measurements.
+    /// Deprecated: still parsed for config compatibility; admission no longer
+    /// reads it (owner policy 2026-12-21: space + quiet swap decide). Swap-outs
+    /// (`pswpout`) are still printed in the verdict as a measurement.
     pub swapout_gate_per_s: f64,
-    /// Swap-ins per second at which active swap is suspected; data only in this
-    /// slice (no decision reads it yet). 2560 pages per second is about 10 MiB/s
-    /// read back from swap; a start value, to be tuned from measurements.
+    /// Swap-ins (`pswpin`) per second at or above which swap may be active: it
+    /// refuses (reason `swapin`) only together with a confirming half —
+    /// anonymous refaults above zero, or PSI `full` avg10 at or above
+    /// `pressure_full_gate`. One noisy counter alone never refuses. 2560 pages
+    /// per second is about 10 MiB/s read back from swap; a start value, to be
+    /// tuned from measurements. Swap usage (fullness) is never read.
     pub swapin_gate_per_s: f64,
+    /// PSI `full` avg10 (percent of time all runnable tasks stalled on memory)
+    /// at or above which, together with swap-ins at or above
+    /// `swapin_gate_per_s`, admission refuses as `swapin`.
+    pub pressure_full_gate: f64,
     /// The time, in milliseconds, between the two reads of the refault counter. One second
     /// makes the rate a per-second reading instead of a guess from a single counter value.
+    /// Deprecated as a gate: still parsed for config compatibility and still
+    /// controls the probe window for rate computation; admission no longer
+    /// reads it as a threshold (owner policy 2026-12-21: space + quiet swap decide).
     pub refault_window_ms: u64,
     /// Peak, in MiB, of a known class when no measurement exists yet: the hand rule's
     /// 3 GiB per builder.
@@ -153,6 +156,7 @@ impl Default for Settings {
             refault_gate_per_s: 500.0,
             swapout_gate_per_s: 1000.0,
             swapin_gate_per_s: 2560.0,
+            pressure_full_gate: 1.0,
             refault_window_ms: 1000,
             default_peak_mib: 3072,
             unmeasured_peak_mib: 8192,
@@ -203,6 +207,9 @@ impl Settings {
         }
         if !self.swapin_gate_per_s.is_finite() || self.swapin_gate_per_s < 0.0 {
             return bad("swapin_gate_per_s");
+        }
+        if !self.pressure_full_gate.is_finite() || self.pressure_full_gate < 0.0 {
+            return bad("pressure_full_gate");
         }
         if self.peak_margin_percent == 0 {
             return bad("peak_margin_percent");
@@ -272,6 +279,7 @@ impl Settings {
         take_f64("CIDA_ADMIT_REFAULT_GATE_PER_S", &mut s.refault_gate_per_s)?;
         take_f64("CIDA_ADMIT_SWAPOUT_GATE_PER_S", &mut s.swapout_gate_per_s)?;
         take_f64("CIDA_ADMIT_SWAPIN_GATE_PER_S", &mut s.swapin_gate_per_s)?;
+        take_f64("CIDA_ADMIT_PRESSURE_FULL_GATE", &mut s.pressure_full_gate)?;
         take_u64("CIDA_ADMIT_REFAULT_WINDOW_MS", &mut s.refault_window_ms)?;
         take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
         take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
@@ -460,6 +468,7 @@ impl Settings {
             "refault_gate_per_s",
             "swapout_gate_per_s",
             "swapin_gate_per_s",
+            "pressure_full_gate",
             "refault_window_ms",
             "default_peak_mib",
             "unmeasured_peak_mib",
@@ -512,6 +521,7 @@ impl Settings {
         f64_key!("refault_gate_per_s", refault_gate_per_s);
         f64_key!("swapout_gate_per_s", swapout_gate_per_s);
         f64_key!("swapin_gate_per_s", swapin_gate_per_s);
+        f64_key!("pressure_full_gate", pressure_full_gate);
         u64_key!("refault_window_ms", refault_window_ms);
         u64_key!("default_peak_mib", default_peak_mib);
         u64_key!("unmeasured_peak_mib", unmeasured_peak_mib);
@@ -630,6 +640,7 @@ impl Settings {
         take_f64("CIDA_ADMIT_REFAULT_GATE_PER_S", &mut s.refault_gate_per_s)?;
         take_f64("CIDA_ADMIT_SWAPOUT_GATE_PER_S", &mut s.swapout_gate_per_s)?;
         take_f64("CIDA_ADMIT_SWAPIN_GATE_PER_S", &mut s.swapin_gate_per_s)?;
+        take_f64("CIDA_ADMIT_PRESSURE_FULL_GATE", &mut s.pressure_full_gate)?;
         take_u64("CIDA_ADMIT_REFAULT_WINDOW_MS", &mut s.refault_window_ms)?;
         take_u64("CIDA_ADMIT_DEFAULT_PEAK_MIB", &mut s.default_peak_mib)?;
         take_u64("CIDA_ADMIT_UNMEASURED_PEAK_MIB", &mut s.unmeasured_peak_mib)?;
@@ -708,10 +719,6 @@ impl Settings {
     fn window(&self) -> Duration {
         Duration::from_millis(self.refault_window_ms)
     }
-
-    fn reserve_kib(&self) -> u64 {
-        self.reserve_mib.saturating_mul(1024)
-    }
 }
 
 /// One admission request: what the lead asks for.
@@ -725,16 +732,16 @@ pub struct Request {
     /// call, so asking with `want = 1` per start never sees "alone"; only the
     /// reservation then limits it).
     pub want: u64,
-    /// Slots of this kind of work a caller may always claim under pressure: when the
-    /// normal grant falls below `min(want, floor_slots - running_slots)`, at least one
-    /// refusal reason is listed, and every listed reason is pressure, memory, refaults
-    /// or swapping, the grant is raised to that minimum (`Decision::floored`). An empty
-    /// reason list is not a refusal, so a partial grant with no reason is never raised.
-    /// cida does not know classes, so the
-    /// caller decides the floor: a caller that must never be starved asks with a
-    /// floor of a few slots, and every other caller passes 0. A refusal for any
-    /// other reason (a caller limit, an unreadable signal, anything else) is never
-    /// floored.
+    /// Slots of this kind of work a caller may always claim when there is no
+    /// space: when the normal grant falls below
+    /// `min(want, floor_slots - running_slots)` and the sole refusal reason is
+    /// `memory`, the grant is raised to that minimum (`Decision::floored`). An
+    /// empty reason list is not a refusal, so a partial grant with no reason is
+    /// never raised. The floor never overrides active swap (`swapin`) or a
+    /// caller limit: a floored grant under active swap would defeat the sensor.
+    /// cida does not know classes, so the caller decides the floor: a caller
+    /// that must never be starved asks with a floor of a few slots, and every
+    /// other caller passes 0.
     pub floor_slots: u64,
     /// How many of the floored kind of work are already running; the floor still
     /// owed is `floor_slots.saturating_sub(running_slots)`.
@@ -807,9 +814,9 @@ impl PeakSource {
 pub struct Decision {
     pub allow: bool,
     pub granted: u64,
-    /// Why admission is refused: `pressure`, `refaults`, `swapping`, `memory`,
-    /// `caller-limit` (several at once are all listed). Empty when allowed without
-    /// using the floor; listed reasons stay listed even when floored.
+    /// Why admission is refused: `swapin` (active swap), `memory` (no space),
+    /// `caller-limit` (several at once are all listed). Empty when allowed
+    /// without using the floor; listed reasons stay listed even when floored.
     pub reasons: Vec<String>,
     /// Whether the floor raised the grant above the normal grant (see
     /// [`Request::floor_slots`]). A floored grant is allowed, with its reasons kept.
@@ -821,8 +828,8 @@ pub struct Decision {
     pub reserved_kib: u64,
     /// The credited part of the reclaimable ARC, in KiB.
     pub arc_credit_kib: u64,
-    /// `mem_available + arc_credit - reserve`, in KiB; negative when the reserve alone
-    /// does not fit.
+    /// `mem_available + arc_credit - reserved`, in KiB; negative when the
+    /// reservations alone do not fit.
     pub budget_kib: i128,
     /// Whole peaks that fit in the budget.
     pub slots: u64,
@@ -832,8 +839,16 @@ pub struct Decision {
     pub caller_room_kib: Option<i128>,
 }
 
-/// The pure decision: no I/O. Every check is collected as a reason (the lead wants every
-/// number), in the order pressure, refaults, memory budget, caller limit.
+/// The pure decision: no I/O. Every applicable check is collected as a reason (the
+/// lead wants every number), in the order active swap, memory budget, caller limit.
+///
+/// Owner policy 2026-12-21: admit while there is space, and while swap is quiet.
+/// Space is `mem_available + arc_credit - reserved` (no reserve is subtracted);
+/// swap is quiet unless swap-ins are at or above `swapin_gate_per_s` together
+/// with a confirming half (anonymous refaults above zero, or PSI `full` avg10 at
+/// or above `pressure_full_gate`). PSI `some`, file refaults, swap-outs and swap
+/// fullness are printed as measurements, never gates; swap fullness is not read
+/// at all, and the kernel's out-of-memory handling stays the final anchor.
 pub fn decide_with_reserved(
     snapshot: &Snapshot,
     settings: &Settings,
@@ -844,39 +859,23 @@ pub fn decide_with_reserved(
     let peak_kib = peak.kib().max(1);
     let mut reasons: Vec<String> = Vec::new();
 
-    let pressure = snapshot.psi_some_avg60 >= settings.pressure_avg60_gate
-        || snapshot.psi_some_avg10 >= settings.pressure_avg10_gate;
-    if pressure {
-        reasons.push("pressure".to_string());
-    }
-    // Refaults refuse only under real memory pressure: one cargo build on an idle
-    // machine reads over 1600/s, so refaults alone would refuse exactly when we work.
-    // The psi_avg10 gate is the real-pressure half; `refaults` is never alone.
-    if let Some(rate) = snapshot.refaults_per_s {
-        if rate >= settings.refault_gate_per_s
-            && snapshot.psi_some_avg10 >= settings.pressure_avg10_gate
-        {
-            reasons.push("refaults".to_string());
-        }
-    }
-    // Swap-outs refuse only under real memory pressure, for the same reason as
-    // refaults: a machine can swap thousands of pages per second harmlessly while
-    // it has memory to spare. Swap usage is never read; only the rate counts.
-    if let Some(rate) = snapshot.swapout_per_s {
-        if rate >= settings.swapout_gate_per_s
-            && snapshot.psi_some_avg10 >= settings.pressure_avg10_gate
-        {
-            reasons.push("swapping".to_string());
+    // Active swap: swap-ins at/above the quiet bound together with anon
+    // refaults or full stalls. One noisy counter alone never refuses.
+    if let Some(rate) = snapshot.swapin_per_s {
+        let anon_confirms = matches!(snapshot.refault_anon_per_s, Some(r) if r > 0.0);
+        let full_confirms = snapshot.psi_full_avg10 >= settings.pressure_full_gate;
+        if rate >= settings.swapin_gate_per_s && (anon_confirms || full_confirms) {
+            reasons.push("swapin".to_string());
         }
     }
 
     let arc_credit_kib =
         ((snapshot.arc_reclaimable() as u128 * settings.arc_credit_percent as u128) / 100)
             .min(u64::MAX as u128) as u64;
-    let reserve_kib = settings.reserve_kib();
-    let budget_kib = snapshot.mem_available as i128 + arc_credit_kib as i128
-        - reserve_kib as i128
-        - reserved_kib as i128;
+    // No reserve is subtracted (owner policy 2026-12-21); `reserve_kib` stays
+    // reported as 0 for JSON compatibility.
+    let reserve_kib = 0u64;
+    let budget_kib = snapshot.mem_available as i128 + arc_credit_kib as i128 - reserved_kib as i128;
     let slots = whole_peaks(budget_kib, peak_kib);
     if slots == 0 {
         reasons.push("memory".to_string());
@@ -911,9 +910,9 @@ pub fn decide_with_reserved(
     if !reasons.is_empty() {
         granted = 0;
     }
-    // The floor: under pressure, memory, refaults or swapping alone, a caller that
-    // must never be starved still claims its floor. Any other reason (a caller
-    // limit, an unreadable signal, anything else) is never floored. The reasons
+    // The floor: when the sole refusal reason is `memory` (no space), a caller
+    // that must never be starved still claims its floor. It never overrides
+    // active swap (`swapin`), a caller limit, or anything else. The reasons
     // stay listed and every number stays printed. The floor applies only to a
     // refusal: an empty reason list means nothing was refused, so a partial
     // grant (for example one slot of budget, or the unmeasured cap of 1) is
@@ -921,11 +920,8 @@ pub fn decide_with_reserved(
     let floor_due = request
         .want
         .min(request.floor_slots.saturating_sub(request.running_slots));
-    let floored = granted < floor_due
-        && !reasons.is_empty()
-        && reasons
-            .iter()
-            .all(|r| matches!(r.as_str(), "pressure" | "memory" | "refaults" | "swapping"));
+    let floored =
+        granted < floor_due && !reasons.is_empty() && reasons.iter().all(|r| r == "memory");
     if floored {
         granted = floor_due;
     }
@@ -993,13 +989,10 @@ pub fn decide_with_reserved_and_cooldown(
 }
 
 /// Whether a refusal reason is transient for a blocking `--wait` loop: admission
-/// may succeed later as memory, pressure or the cooldown clears. An
-/// `unreadable:` signal is never transient (the loop fails at once).
+/// may succeed later as memory, swap activity, a caller limit or the cooldown
+/// clears. An `unreadable:` signal is never transient (the loop fails at once).
 pub fn is_transient_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "memory" | "pressure" | "refaults" | "swapping" | "caller-limit" | "cooldown"
-    )
+    matches!(reason, "memory" | "swapin" | "caller-limit" | "cooldown")
 }
 
 /// [`decide_with_reserved`] with no reservations yet counted (slice 1 behaviour).
@@ -1110,18 +1103,13 @@ fn budget_text(snapshot: &Snapshot, settings: &Settings, d: &Decision) -> String
     };
     if snapshot.arc_available() {
         format!(
-            "{budget} + {} % of {} arc above its floor - reserve {}{}",
+            "{budget} + {} % of {} arc above its floor{}",
             settings.arc_credit_percent,
             format_gib(snapshot.arc_reclaimable()),
-            format_gib(d.reserve_kib),
             reserved_part
         )
     } else {
-        format!(
-            "{budget} - reserve {}{}; arc: not available",
-            format_gib(d.reserve_kib),
-            reserved_part
-        )
+        format!("{budget}{reserved_part}; arc: not available")
     }
 }
 
@@ -1211,6 +1199,7 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "refault_gate_per_s": s.refault_gate_per_s,
         "swapout_gate_per_s": s.swapout_gate_per_s,
         "swapin_gate_per_s": s.swapin_gate_per_s,
+        "pressure_full_gate": s.pressure_full_gate,
         "refault_window_ms": s.refault_window_ms,
         "default_peak_mib": s.default_peak_mib,
         "unmeasured_peak_mib": s.unmeasured_peak_mib,
@@ -1321,7 +1310,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1352,7 +1341,7 @@ fn stop_marked_refusal(
             "mem_available_kib": serde_json::Value::Null, "arc_available": false,
             "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
             "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
-            "reserve_kib": parsed.settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
+            "reserve_kib": 0, "budget_kib": serde_json::Value::Null,
             "slots": 0, "psi_some_avg10": serde_json::Value::Null,
             "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null,
             "swapout_per_s": serde_json::Value::Null,
@@ -1592,6 +1581,12 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                 settings.swapin_gate_per_s = v
                     .parse::<f64>()
                     .map_err(|_| format!("--swapin-gate-per-s value '{v}' is not a number"))?;
+            }
+            "--pressure-full-gate" => {
+                let v = value(&mut i)?;
+                settings.pressure_full_gate = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("--pressure-full-gate value '{v}' is not a number"))?;
             }
             "--refault-window-ms" => {
                 let v = value(&mut i)?;
@@ -2069,7 +2064,7 @@ fn wait_unreadable_admit(
             "mem_available_kib": serde_json::Value::Null, "arc_available": false,
             "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
             "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
-            "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
+            "reserve_kib": 0, "budget_kib": serde_json::Value::Null,
             "slots": 0, "psi_some_avg10": serde_json::Value::Null,
             "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null, "swapin": "not available", "swapin_per_s": serde_json::Value::Null, "refault_anon": "not available", "refault_anon_per_s": serde_json::Value::Null, "pressure_full_avg10": serde_json::Value::Null, "pressure_full_avg60": serde_json::Value::Null,
             "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
@@ -2229,7 +2224,7 @@ pub fn admit_main(args: &[String]) -> i32 {
                     "mem_available_kib": serde_json::Value::Null, "arc_available": false,
                     "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
                     "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
-                    "reserve_kib": settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
+                    "reserve_kib": 0, "budget_kib": serde_json::Value::Null,
                     "slots": 0, "psi_some_avg10": serde_json::Value::Null,
                     "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null, "swapin": "not available", "swapin_per_s": serde_json::Value::Null, "refault_anon": "not available", "refault_anon_per_s": serde_json::Value::Null, "pressure_full_avg10": serde_json::Value::Null, "pressure_full_avg60": serde_json::Value::Null,
                     "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
@@ -2916,6 +2911,7 @@ mod tests {
         assert_eq!(s.refault_gate_per_s, 500.0);
         assert_eq!(s.swapout_gate_per_s, 1000.0);
         assert_eq!(s.swapin_gate_per_s, 2560.0);
+        assert_eq!(s.pressure_full_gate, 1.0);
         assert_eq!(s.refault_window_ms, 1000);
         assert_eq!(s.default_peak_mib, 3072);
         assert_eq!(s.unmeasured_peak_mib, 8192);
@@ -2942,10 +2938,12 @@ mod tests {
     #[test]
     fn hand_rule_example() {
         // avail 54 GiB, arc 3 GiB above its floor, pressure 0.08:
-        // budget 39.5 GiB, 13 slots by the hand rule; granted is min(want, slots).
+        // budget 55.5 GiB (no reserve subtracted), 18 slots of 3 GiB;
+        // granted is min(want, slots).
         let d = decide(&snapshot(), &settings(), &request(3), measured());
-        assert_eq!(d.budget_kib, (39.5 * 1048576.0) as i128);
-        assert_eq!(d.slots, 13);
+        assert_eq!(d.budget_kib, (55.5 * 1048576.0) as i128);
+        assert_eq!(d.reserve_kib, 0, "no reserve is subtracted any more");
+        assert_eq!(d.slots, 18);
         assert_eq!(d.granted, 3);
         assert!(!d.floored);
         assert!(d.allow);
@@ -2961,27 +2959,20 @@ mod tests {
 
     #[test]
     fn each_reason_alone() {
-        // pressure (avg60 at the gate)
+        // PSI `some` at/above the old gates is a measurement only: admitted.
         let mut s = snapshot();
         s.psi_some_avg60 = 1.0;
         let d = decide(&s, &settings(), &request(1), measured());
-        assert_eq!(d.reasons, vec!["pressure"]);
-        assert!(!d.allow);
-        assert_eq!(d.granted, 0);
-        // pressure (avg10 at its gate, avg60 quiet)
+        assert!(d.allow, "{d:?}");
+        assert!(d.reasons.is_empty());
         let mut s = snapshot();
         s.psi_some_avg10 = 5.0;
         let d = decide(&s, &settings(), &request(1), measured());
-        assert_eq!(d.reasons, vec!["pressure"]);
-        // refaults at the gate, but with no pressure: allowed (never alone)
-        let mut s = snapshot();
-        s.refaults_per_s = Some(1650.0);
-        let d = decide(&s, &settings(), &request(1), measured());
         assert!(d.allow, "{d:?}");
         assert!(d.reasons.is_empty());
-        // memory: less than one peak of budget
+        // memory: less than one peak of budget (arc credit 1.5 GiB included)
         let mut s = snapshot();
-        s.mem_available = 16 * 1024 * 1024; // exactly the reserve, arc credit 1.5 GiB < 3 GiB peak
+        s.mem_available = 1024 * 1024; // 1 GiB + 1.5 GiB arc credit < 3 GiB peak
         let d = decide(&s, &settings(), &request(1), measured());
         assert_eq!(d.reasons, vec!["memory"]);
         // caller limit: room for less than one peak
@@ -2997,7 +2988,9 @@ mod tests {
     fn several_reasons_at_once_all_collected() {
         let mut s = snapshot();
         s.psi_some_avg60 = 3.0;
-        s.psi_some_avg10 = 5.0; // real pressure: refaults accompany pressure
+        s.psi_some_avg10 = 5.0; // `some` is printed, never a gate
+        s.swapin_per_s = Some(3000.0);
+        s.refault_anon_per_s = Some(10.0); // active swap confirms `swapin`
         s.refaults_per_s = Some(900.0);
         s.mem_available = 1024;
         s.arc_size = None;
@@ -3005,30 +2998,27 @@ mod tests {
         s.caller_current = Some(8 * 1024 * 1024);
         s.caller_limit = Some(8 * 1024 * 1024);
         let d = decide(&s, &settings(), &request(2), measured());
-        assert_eq!(
-            d.reasons,
-            vec!["pressure", "refaults", "memory", "caller-limit"]
-        );
+        assert_eq!(d.reasons, vec!["swapin", "memory", "caller-limit"]);
         assert!(!d.allow);
         assert_eq!(d.granted, 0);
     }
 
     #[test]
     fn boundaries_exactly_at_gates_and_peaks() {
-        // just under every gate: allowed
+        // just under every measurement that used to gate: admitted
         let mut s = snapshot();
         s.psi_some_avg60 = 0.99;
         s.psi_some_avg10 = 4.99;
         s.refaults_per_s = Some(499.0);
+        s.swapin_per_s = Some(2559.0);
+        s.refault_anon_per_s = Some(10.0);
         let d = decide(&s, &settings(), &request(1), measured());
         assert!(d.allow, "{d:?}");
-        // exactly at the pressure gates: refused (checked above for 1.0/5.0)
-        // exactly one peak of budget: one slot
+        // exactly one peak of budget: one slot (no reserve subtracted)
         let mut s = snapshot();
         s.arc_size = None;
         s.arc_c_min = None;
-        // budget = avail - 16 GiB reserve; want exactly 3 GiB of budget
-        s.mem_available = 19 * 1024 * 1024;
+        s.mem_available = 3 * 1024 * 1024;
         let d = decide(&s, &settings(), &request(1), measured());
         assert_eq!(d.slots, 1);
         assert!(d.allow);
@@ -3037,86 +3027,159 @@ mod tests {
         let d = decide(&s, &settings(), &request(1), measured());
         assert_eq!(d.slots, 0);
         assert_eq!(d.reasons, vec!["memory"]);
-        // exactly at the refault gate without pressure: allowed
+        // file refaults at/above the old gate, even with `some` at its old
+        // gate: still admitted (measurements, never gates)
         let mut s = snapshot();
-        s.refaults_per_s = Some(500.0);
-        assert!(decide(&s, &settings(), &request(1), measured()).allow);
-        // at/above the refault gate WITH psi avg10 at its gate: pressure + refaults
+        s.refaults_per_s = Some(5000.0);
         s.psi_some_avg10 = 5.0;
-        s.refaults_per_s = Some(500.0);
+        assert!(decide(&s, &settings(), &request(1), measured()).allow);
+        // swap-in exactly at the gate with anon refaults confirms: swapin
+        let mut s = snapshot();
+        s.swapin_per_s = Some(2560.0);
+        s.refault_anon_per_s = Some(10.0);
         assert_eq!(
             decide(&s, &settings(), &request(1), measured()).reasons,
-            vec!["pressure", "refaults"]
+            vec!["swapin"]
         );
-        s.refaults_per_s = Some(499.9);
+        // swap-in at the gate, anon rate 0 and full below its gate: admitted
+        s.refault_anon_per_s = Some(0.0);
+        s.psi_full_avg10 = 0.99;
+        assert!(decide(&s, &settings(), &request(1), measured()).allow);
+        // full exactly at its gate with swap-in at its gate: swapin
+        s.psi_full_avg10 = 1.0;
         assert_eq!(
             decide(&s, &settings(), &request(1), measured()).reasons,
-            vec!["pressure"]
+            vec!["swapin"]
         );
-        // refaults absent: never a refault reason (pressure still refuses alone here)
-        s.refaults_per_s = None;
-        assert_eq!(
-            decide(&s, &settings(), &request(1), measured()).reasons,
-            vec!["pressure"]
-        );
-        // and with no pressure either, absent refaults allow
-        s.psi_some_avg10 = 0.0;
+        // anon rate absent and full absent (0.0): admitted
+        s.refault_anon_per_s = None;
+        s.psi_full_avg10 = 0.0;
         assert!(decide(&s, &settings(), &request(1), measured()).allow);
     }
 
     #[test]
-    fn swapout_above_gate_without_pressure_is_no_reason() {
+    fn quiet_but_pressured_machine_is_admitted() {
+        // High pswpout, high file refaults, PSI `some` at/above the old gates,
+        // and swap-in below the gate: none of these refuse while swap is quiet.
+        // There is deliberately no swap-fullness input to construct.
         let mut s = snapshot();
-        s.swapout_per_s = Some(3000.0);
+        s.swapout_per_s = Some(9000.0);
+        s.refaults_per_s = Some(9000.0);
+        s.psi_some_avg10 = 25.0;
+        s.psi_some_avg60 = 10.0;
+        s.swapin_per_s = Some(100.0);
+        s.refault_anon_per_s = Some(50.0);
+        s.psi_full_avg10 = 5.0;
+        let d = decide(&s, &settings(), &request(1), measured());
+        assert!(d.allow, "{d:?}");
+        assert!(d.reasons.is_empty());
+        // every number is still printed as a measurement
+        let text = format_text(&s, &settings(), &request(1), &d);
+        assert!(
+            text.contains("pressure avg10 25.00 % avg60 10.00 %"),
+            "{text}"
+        );
+        assert!(text.contains("refaults 9000/s"), "{text}");
+        assert!(text.contains("swapping 9000/s"), "{text}");
+        let doc = format_json(&s, &settings(), &request(1), &d);
+        assert_eq!(doc["verdict"], serde_json::json!("allow"));
+        assert_eq!(doc["psi_some_avg10"], serde_json::json!(25.0));
+        assert_eq!(doc["swapout_per_s"], serde_json::json!(9000.0));
+        assert_eq!(doc["refaults_per_s"], serde_json::json!(9000.0));
+    }
+
+    #[test]
+    fn active_swap_refuses_swapin() {
+        // swap-in at/above the gate with anon refaults > 0: swapin
+        let mut s = snapshot();
+        s.swapin_per_s = Some(2560.0);
+        s.refault_anon_per_s = Some(0.5);
+        let d = decide(&s, &settings(), &request(1), measured());
+        assert_eq!(d.reasons, vec!["swapin"]);
+        assert!(!d.allow);
+        assert_eq!(d.granted, 0);
+        // same swap-in rate, anon refaults 0 and full below gate: admitted
+        s.refault_anon_per_s = Some(0.0);
+        s.psi_full_avg10 = 0.5;
+        let d = decide(&s, &settings(), &request(1), measured());
+        assert!(d.allow, "{d:?}");
+        // swap-in below gate with max pressure everywhere: admitted
+        let mut s = snapshot();
+        s.swapin_per_s = Some(2559.0);
+        s.refault_anon_per_s = Some(999.0);
+        s.psi_full_avg10 = 99.0;
+        s.psi_some_avg10 = 99.0;
+        s.psi_some_avg60 = 99.0;
+        let d = decide(&s, &settings(), &request(1), measured());
+        assert!(d.allow, "{d:?}");
+        // swap-in rate absent: no swapin reason however loud the rest is
+        let mut s = snapshot();
+        s.refault_anon_per_s = Some(999.0);
+        s.psi_full_avg10 = 99.0;
         let d = decide(&s, &settings(), &request(1), measured());
         assert!(d.allow, "{d:?}");
         assert!(d.reasons.is_empty());
     }
 
     #[test]
-    fn swapout_with_pressure_lists_swapping() {
+    fn pressure_full_gate_boundary() {
+        // Equal to the gate refuses (with swap-in at its gate); just below admits.
         let mut s = snapshot();
-        s.swapout_per_s = Some(3000.0);
-        s.psi_some_avg10 = 5.0;
-        let d = decide(&s, &settings(), &request(1), measured());
-        assert_eq!(d.reasons, vec!["pressure", "swapping"]);
-        assert!(!d.allow);
+        s.swapin_per_s = Some(2560.0);
+        s.refault_anon_per_s = Some(0.0);
+        s.psi_full_avg10 = 1.0;
+        assert_eq!(
+            decide(&s, &settings(), &request(1), measured()).reasons,
+            vec!["swapin"]
+        );
+        s.psi_full_avg10 = 0.999;
+        assert!(decide(&s, &settings(), &request(1), measured()).allow);
     }
 
     #[test]
-    fn swapout_absent_is_no_reason() {
+    fn swapout_rates_never_refuse() {
+        // pswpout high, absent, or paired with anything: a measurement only.
+        let mut s = snapshot();
+        s.swapout_per_s = Some(3000.0);
+        assert!(decide(&s, &settings(), &request(1), measured()).allow);
+        let mut s = snapshot();
+        s.swapout_per_s = Some(3000.0);
+        s.psi_some_avg10 = 5.0;
+        assert!(decide(&s, &settings(), &request(1), measured()).allow);
         let mut s = snapshot();
         s.swapout_per_s = None;
         s.psi_some_avg10 = 5.0;
-        let d = decide(&s, &settings(), &request(1), measured());
-        assert_eq!(d.reasons, vec!["pressure"]);
+        assert!(decide(&s, &settings(), &request(1), measured()).allow);
     }
 
     #[test]
-    fn swapping_is_floored_like_pressure() {
+    fn swapin_is_never_floored() {
         let mut s = snapshot();
-        s.swapout_per_s = Some(3000.0);
-        s.psi_some_avg10 = 5.0;
+        s.swapin_per_s = Some(5120.0);
+        s.refault_anon_per_s = Some(10.0);
+        let mut r = request(4);
+        r.floor_slots = 2;
+        let d = decide(&s, &settings(), &r, measured());
+        assert_eq!(d.granted, 0);
+        assert!(!d.floored);
+        assert!(!d.allow);
+        assert_eq!(d.reasons, vec!["swapin"]);
+    }
+
+    #[test]
+    fn floor_grants_two_when_no_space() {
+        // No space for one peak: the floor grants past `memory` only.
+        let mut s = snapshot();
+        s.mem_available = 1024;
+        s.arc_size = None;
+        s.arc_c_min = None;
         let mut r = request(4);
         r.floor_slots = 2;
         let d = decide(&s, &settings(), &r, measured());
         assert_eq!(d.granted, 2);
         assert!(d.floored);
         assert!(d.allow);
-        assert!(d.reasons.contains(&"swapping".to_string()));
-    }
-
-    #[test]
-    fn floor_grants_two_under_pressure() {
-        let mut s = snapshot();
-        s.psi_some_avg60 = 2.0;
-        let mut r = request(4);
-        r.floor_slots = 2;
-        let d = decide(&s, &settings(), &r, measured());
-        assert_eq!(d.granted, 2);
-        assert!(d.floored);
-        assert!(d.allow);
-        assert_eq!(d.reasons, vec!["pressure"]);
+        assert_eq!(d.reasons, vec!["memory"]);
         let text = format_text(&s, &settings(), &r, &d);
         assert!(text.contains("floored"), "{text}");
         let doc = format_json(&s, &settings(), &r, &d);
@@ -3126,7 +3189,9 @@ mod tests {
     #[test]
     fn floor_minus_running_grants_the_rest() {
         let mut s = snapshot();
-        s.psi_some_avg60 = 2.0;
+        s.mem_available = 1024;
+        s.arc_size = None;
+        s.arc_c_min = None;
         let mut r = request(4);
         r.floor_slots = 2;
         r.running_slots = 1;
@@ -3139,7 +3204,9 @@ mod tests {
     #[test]
     fn floor_already_met_grants_zero_not_floored() {
         let mut s = snapshot();
-        s.psi_some_avg60 = 2.0;
+        s.mem_available = 1024;
+        s.arc_size = None;
+        s.arc_c_min = None;
         let mut r = request(4);
         r.floor_slots = 2;
         r.running_slots = 2;
@@ -3166,7 +3233,9 @@ mod tests {
     #[test]
     fn floor_zero_changes_nothing() {
         let mut s = snapshot();
-        s.psi_some_avg60 = 2.0;
+        s.mem_available = 1024;
+        s.arc_size = None;
+        s.arc_c_min = None;
         let r = request(4);
         let d = decide(&s, &settings(), &r, measured());
         assert_eq!(d.granted, 0);
@@ -3177,7 +3246,9 @@ mod tests {
     #[test]
     fn floor_capped_by_want() {
         let mut s = snapshot();
-        s.psi_some_avg60 = 2.0;
+        s.mem_available = 1024;
+        s.arc_size = None;
+        s.arc_c_min = None;
         let mut r = request(1);
         r.floor_slots = 2;
         let d = decide(&s, &settings(), &r, measured());
@@ -3194,7 +3265,7 @@ mod tests {
         let st = settings();
         let peak = measured();
         let one = peak.kib();
-        s.mem_available = st.reserve_kib() + one + one / 2; // budget: 1.5 peaks => 1 slot
+        s.mem_available = one + one / 2; // budget: 1.5 peaks => 1 slot
         s.arc_size = None;
         s.arc_c_min = None;
         let mut r = request(4);
@@ -3231,7 +3302,8 @@ mod tests {
         s.mem_available = 1024;
         s.arc_size = None;
         s.arc_c_min = None;
-        let d = decide(&s, &settings(), &request(1), measured());
+        // reservations alone overrun the machine: budget goes negative
+        let d = decide_with_reserved(&s, &settings(), &request(1), measured(), 8 * 1024 * 1024);
         assert!(d.budget_kib < 0);
         assert_eq!(d.slots, 0);
         assert_eq!(d.reasons, vec!["memory"]);
@@ -3245,7 +3317,7 @@ mod tests {
         s.arc_c_min = None;
         let d = decide(&s, &settings(), &request(1), measured());
         assert_eq!(d.arc_credit_kib, 0);
-        assert_eq!(d.budget_kib, (54 - 16) as i128 * 1024 * 1024);
+        assert_eq!(d.budget_kib, 54_i128 * 1024 * 1024);
         let text = format_text(&s, &settings(), &request(1), &d);
         assert!(text.contains("arc: not available"), "{text}");
         let doc = format_json(&s, &settings(), &request(1), &d);
@@ -3290,7 +3362,9 @@ mod tests {
         assert_eq!(d.peak_source.kind(), "unmeasured");
         // but only when a whole unmeasured peak fits
         let mut s = snapshot();
-        s.mem_available = 20 * 1024 * 1024; // budget 5.5 GiB < 8 GiB
+        s.arc_size = None;
+        s.arc_c_min = None;
+        s.mem_available = 7 * 1024 * 1024; // budget 7 GiB < 8 GiB peak, no reserve
         let d = decide(&s, &settings(), &request(1), peak);
         assert_eq!(d.granted, 0);
         assert_eq!(d.reasons, vec!["memory"]);
@@ -3302,7 +3376,7 @@ mod tests {
         let mut s = snapshot();
         s.arc_size = None;
         s.arc_c_min = None;
-        s.mem_available = 25 * 1024 * 1024; // budget 9 GiB after the 16 GiB reserve
+        s.mem_available = 9 * 1024 * 1024; // budget 9 GiB, no reserve subtracted
         let d = decide(&s, &settings(), &request(5), measured());
         assert_eq!(d.slots, 3);
         assert_eq!(d.granted, 3);
@@ -3360,16 +3434,18 @@ mod tests {
         let text = format_text(&snapshot(), &settings(), &request(3), &d);
         assert_eq!(
             text,
-            "allow 3 of 3 (class builder, peak 3.0 GiB measured over 4 runs): budget 39.5 GiB = available 54.0 GiB + 50 % of 3.0 GiB arc above its floor - reserve 16.0 GiB; pressure avg10 0.00 % avg60 0.08 %; refaults 12/s; swapping: not available; caller cgroup 1.2 GiB used, no limit"
+            "allow 3 of 3 (class builder, peak 3.0 GiB measured over 4 runs): budget 55.5 GiB = available 54.0 GiB + 50 % of 3.0 GiB arc above its floor; pressure avg10 0.00 % avg60 0.08 %; refaults 12/s; swapping: not available; caller cgroup 1.2 GiB used, no limit"
         );
+        assert!(!text.contains("reserve"), "{text}");
         // refusal carries the same numbers
         let mut s = snapshot();
-        s.psi_some_avg60 = 2.0;
+        s.swapin_per_s = Some(5120.0);
+        s.refault_anon_per_s = Some(10.0);
         let d = decide(&s, &settings(), &request(3), measured());
         let text = format_text(&s, &settings(), &request(3), &d);
-        assert!(text.starts_with("refuse (pressure) (class builder, peak 3.0 GiB measured over 4 runs): budget 39.5 GiB"), "{text}");
+        assert!(text.starts_with("refuse (swapin) (class builder, peak 3.0 GiB measured over 4 runs): budget 55.5 GiB"), "{text}");
         assert!(
-            text.contains("pressure avg10 0.00 % avg60 2.00 %"),
+            text.contains("pressure avg10 0.00 % avg60 0.08 %"),
             "{text}"
         );
     }
@@ -3393,12 +3469,12 @@ mod tests {
             serde_json::json!(3 * 1024 * 1024)
         );
         assert_eq!(doc["arc_credit_kib"], serde_json::json!(1536 * 1024));
-        assert_eq!(doc["reserve_kib"], serde_json::json!(16384 * 1024));
+        assert_eq!(doc["reserve_kib"], serde_json::json!(0));
         assert_eq!(
             doc["budget_kib"],
-            serde_json::json!((39.5 * 1048576.0) as i128)
+            serde_json::json!((55.5 * 1048576.0) as i128)
         );
-        assert_eq!(doc["slots"], serde_json::json!(13));
+        assert_eq!(doc["slots"], serde_json::json!(18));
         assert_eq!(doc["psi_some_avg60"], serde_json::json!(0.08));
         assert_eq!(doc["refaults_per_s"], serde_json::json!(12.0));
         assert_eq!(doc["swapout_per_s"], serde_json::Value::Null);
@@ -3498,13 +3574,13 @@ mod tests {
 
     #[test]
     fn reserved_kib_changes_the_budget_decision() {
-        // budget 39.5 GiB would give 13 slots; a 3 GiB reservation over a smaller budget
-        // turns "allow 2" into "allow 1": avail such that budget is 7 GiB (2 peaks of 3 GiB),
-        // minus a 3 GiB reservation leaves 4 GiB, one peak.
+        // a 3 GiB reservation over a 7 GiB budget turns "allow 2" into
+        // "allow 1": 7 GiB budget (2 peaks of 3 GiB) minus a 3 GiB
+        // reservation leaves 4 GiB, one peak. No reserve is subtracted.
         let mut s = snapshot();
-        s.mem_available = 23 * 1024 * 1024; // budget 7 GiB (arc credit 1.5 GiB included in snapshot? arc 3 GiB -> credit 1.5; 23-16+1.5 = 8.5)
         s.arc_size = None;
-        s.arc_c_min = None; // budget = 23 - 16 = 7 GiB
+        s.arc_c_min = None;
+        s.mem_available = 7 * 1024 * 1024; // budget = 7 GiB
         let d0 = decide(&s, &settings(), &request(2), measured());
         assert_eq!(d0.granted, 2);
         let d = decide_with_reserved(&s, &settings(), &request(2), measured(), 3 * 1024 * 1024);
@@ -3596,8 +3672,8 @@ mod tests {
                 let mut snap = snapshot();
                 snap.arc_size = None;
                 snap.arc_c_min = None;
-                // budget = exactly 3 peaks of 1 MiB after the reserve
-                snap.mem_available = settings.reserve_kib() + 3 * 1024;
+                // budget = exactly 3 peaks of 1 MiB, no reserve subtracted
+                snap.mem_available = 3 * 1024;
                 snap.psi_some_avg60 = 0.0;
                 snap.psi_some_avg10 = 0.0;
                 snap.refaults_per_s = None;
@@ -3854,9 +3930,10 @@ mod tests {
         assert_eq!(left.items[0].state, reservations::ResState::Pending);
         assert_eq!(left.items[0].peak_kib, d.peak_kib);
 
-        // A refusal pushes nothing: pressure refuses even with budget to spare.
+        // A refusal pushes nothing: active swap refuses even with budget to spare.
         let mut s2 = s.clone();
-        s2.psi_some_avg60 = 2.0;
+        s2.swapin_per_s = Some(5120.0);
+        s2.refault_anon_per_s = Some(10.0);
         let (d2, id2) = decide_and_reserve(
             &state,
             &s2,
@@ -3936,6 +4013,103 @@ mod tests {
         assert_eq!(s.admit_cooldown_s, 0);
         assert_eq!(s.stops_events_file, None);
         assert_eq!(s.swapin_gate_per_s, 2560.0);
+        assert_eq!(s.pressure_full_gate, 1.0);
+    }
+
+    #[test]
+    fn pressure_full_gate_config_env_flag_and_validation() {
+        let s = Settings::from_config_str(r#"{"pressure_full_gate": 2.5}"#).expect("config");
+        assert_eq!(s.pressure_full_gate, 2.5);
+        assert!(Settings::from_config_str(r#"{"pressure_full_gate": -1.0}"#).is_err());
+        let bad_nan = Settings {
+            pressure_full_gate: f64::NAN,
+            ..Settings::default()
+        };
+        assert!(bad_nan.validate().is_err());
+        let bad_inf = Settings {
+            pressure_full_gate: f64::INFINITY,
+            ..Settings::default()
+        };
+        assert!(bad_inf.validate().is_err());
+        let doc = settings_value(&Settings::default());
+        assert_eq!(doc["pressure_full_gate"], serde_json::json!(1.0));
+        let args: Vec<String> = ["--class", "builder", "--pressure-full-gate", "3.5"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = parse_args(&args, "admit").expect("flag");
+        assert_eq!(p.settings.pressure_full_gate, 3.5);
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let saved = std::env::var("CIDA_ADMIT_PRESSURE_FULL_GATE").ok();
+        std::env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", "4.25");
+        let s = Settings::from_env().expect("env");
+        assert_eq!(s.pressure_full_gate, 4.25);
+        match saved {
+            Some(v) => std::env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", v),
+            None => std::env::remove_var("CIDA_ADMIT_PRESSURE_FULL_GATE"),
+        }
+    }
+
+    #[test]
+    fn deprecated_gate_keys_still_parse_and_never_gate() {
+        // A legacy config carrying only the deprecated keys still loads, with
+        // today's defaults for everything else, and the keys still show in
+        // settings_value() — but none of them refuses admission any more.
+        let s = Settings::from_config_str(
+            r#"{"reserve_mib": 32768, "pressure_avg60_gate": 0.1, "pressure_avg10_gate": 0.1, "refault_gate_per_s": 1.0, "swapout_gate_per_s": 1.0, "refault_window_ms": 250}"#,
+        )
+        .expect("legacy config");
+        assert_eq!(s.reserve_mib, 32768);
+        assert_eq!(s.pressure_avg60_gate, 0.1);
+        assert_eq!(s.pressure_avg10_gate, 0.1);
+        assert_eq!(s.refault_gate_per_s, 1.0);
+        assert_eq!(s.swapout_gate_per_s, 1.0);
+        assert_eq!(s.refault_window_ms, 250);
+        let doc = settings_value(&s);
+        assert_eq!(doc["reserve_mib"], serde_json::json!(32768));
+        assert_eq!(doc["pressure_avg60_gate"], serde_json::json!(0.1));
+        assert_eq!(doc["pressure_avg10_gate"], serde_json::json!(0.1));
+        assert_eq!(doc["refault_gate_per_s"], serde_json::json!(1.0));
+        assert_eq!(doc["swapout_gate_per_s"], serde_json::json!(1.0));
+        assert_eq!(doc["refault_window_ms"], serde_json::json!(250));
+        // Even with every deprecated gate wound to its tightest, a quiet-swap
+        // machine with space is admitted: the reserve is not subtracted and
+        // PSI `some` / file refaults / pswpout never refuse.
+        let mut snap = snapshot();
+        snap.mem_available = 4 * 1024 * 1024; // 4 GiB: one 3 GiB peak, reserve ignored
+        snap.arc_size = None;
+        snap.arc_c_min = None;
+        snap.psi_some_avg60 = 99.0;
+        snap.psi_some_avg10 = 99.0;
+        snap.refaults_per_s = Some(99999.0);
+        snap.swapout_per_s = Some(99999.0);
+        let d = decide(&snap, &s, &request(1), measured());
+        assert!(d.allow, "{d:?}");
+        assert_eq!(d.reserve_kib, 0);
+        assert_eq!(d.budget_kib, 4 * 1024 * 1024);
+        // And the flags still parse.
+        let args: Vec<String> = [
+            "--class",
+            "builder",
+            "--reserve-mib",
+            "1024",
+            "--pressure-avg60-gate",
+            "0.5",
+            "--pressure-avg10-gate",
+            "0.5",
+            "--refault-gate-per-s",
+            "2",
+            "--swapout-gate-per-s",
+            "2",
+            "--refault-window-ms",
+            "10",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p = parse_args(&args, "admit").expect("deprecated flags parse");
+        assert_eq!(p.settings.reserve_mib, 1024);
+        assert_eq!(p.settings.refault_window_ms, 10);
     }
 
     #[test]
@@ -3986,6 +4160,8 @@ mod tests {
         s.psi_full_avg60 = 0.25;
         let d = decide(&s, &settings(), &request(1), measured());
         let doc = format_json(&s, &settings(), &request(1), &d);
+        assert_eq!(doc["verdict"], serde_json::json!("refuse"), "{doc}");
+        assert_eq!(doc["reasons"], serde_json::json!(["swapin"]));
         assert_eq!(doc["swapin"], serde_json::json!("2560/s"));
         assert_eq!(doc["swapin_per_s"], serde_json::json!(2560.0));
         assert_eq!(doc["refault_anon"], serde_json::json!("42/s"));
@@ -4561,6 +4737,7 @@ mod tests {
         assert_eq!(doc["guard_floor_mib"], serde_json::json!(10240));
         assert_eq!(doc["psi_trigger_stall_us"], serde_json::json!(150_000));
         assert_eq!(doc["psi_trigger_window_us"], serde_json::json!(2_000_000));
+        assert_eq!(doc["pressure_full_gate"], serde_json::json!(1.0));
         assert_eq!(doc["wait_retry_ms"], serde_json::json!(5000));
         assert_eq!(doc["admit_cooldown_s"], serde_json::json!(0));
         assert_eq!(doc["stops_events_file"], serde_json::Value::Null);

@@ -143,10 +143,10 @@ fn status_json_reports_memory_workers_stops_today_and_requeue() {
     assert_eq!(memory["arc_available"], serde_json::json!(true));
     assert_eq!(memory["arc_reclaimable_kib"], serde_json::json!(3145728));
     assert_eq!(memory["arc_credit_kib"], serde_json::json!(1572864));
-    assert_eq!(memory["reserve_kib"], serde_json::json!(16777216));
+    assert_eq!(memory["reserve_kib"], serde_json::json!(0));
     // armed: peak 3145728 - (anon+shmem 1835008) = 1310720; pending fresh: full 2097152.
     assert_eq!(memory["reserved_kib"], serde_json::json!(3407872));
-    assert_eq!(memory["budget_kib"], serde_json::json!(38010880));
+    assert_eq!(memory["budget_kib"], serde_json::json!(54788096));
     assert_eq!(memory["guard_floor_kib"], serde_json::json!(10485760));
     assert_eq!(memory["unreadable"], serde_json::Value::Null);
 
@@ -200,7 +200,7 @@ fn status_text_reports_the_same_facts_for_humans_and_the_bar() {
         "memory line:\n{text}"
     );
     assert!(text.contains("reserved 3.2 GiB"), "reserved:\n{text}");
-    assert!(text.contains("budget 36.2 GiB"), "budget:\n{text}");
+    assert!(text.contains("budget 52.2 GiB"), "budget:\n{text}");
     assert!(text.contains("workers: 2"), "workers:\n{text}");
     assert!(text.contains("step-1"), "armed worker:\n{text}");
     assert!(text.contains("example/repo"), "repo:\n{text}");

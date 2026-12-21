@@ -45,11 +45,14 @@ fleet-wait [--timeout SEC] ci-green [--after <sha>] # a FLEET_CI_WORKFLOW run su
 
 The memory gate before starting a worker. Fan-out is gated by memory only, never by CPU. A lead
 calls `cida admit` before starting a worker; it answers allow or refuse, with the reason and every
-number it read (available memory, the credited ARC, the reserve, the budget, the pressure, the
-refault rate and the caller's cgroup usage and limit).
+number it read (available memory, the credited ARC, the budget, the pressure, the
+refault rate and the caller's cgroup usage and limit). Admission follows the owner policy
+(2026-12-21): keep adding while there is space, and while swap is quiet. Swap fullness is never
+read; active swap (`pswpin` at or above its gate together with anonymous refaults or PSI `full`)
+is the signal, and the kernel's out-of-memory handling stays the final anchor.
 
-Exit codes (the gate): 0 allow, 1 refuse (unreadable `MemAvailable` or memory pressure also
-refuse, fail closed), 2 usage error. `admit run` refuses with exit 3 (nothing started), exits 2
+Exit codes (the gate): 0 allow, 1 refuse (unreadable `MemAvailable` also refuses, fail closed),
+2 usage error. `admit run` refuses with exit 3 (nothing started), exits 2
 for usage errors and 1 for other errors, and otherwise exits with the started command's status
 (128+signal when signalled). One more: exit **5** when the scope could not be started at all —
 `systemd-run` exited without `enter` ever arming the reservation (`cida admit: the scope could
@@ -74,8 +77,8 @@ reservation the watcher may ever act on.
 
 `--class` is required (e.g. `builder`, `reviewer`, `agent`). `--peak-mib` declares the peak of one
 worker of the class and wins over the state file. `--want` is how many starts are wanted (default
-1). `--floor-slots` and `--running-slots` name a floor of slots a caller may claim under
-pressure (see below; both default to 0). `--cgroup` names the caller's cgroup (a cgroup directory or a cgroupfs path); without it the
+1). `--floor-slots` and `--running-slots` name a floor of slots a caller may claim when there is
+no space (`memory` only; see below; both default to 0). `--cgroup` names the caller's cgroup (a cgroup directory or a cgroupfs path); without it the
 caller's own cgroup from `/proc/self/cgroup` is read. `--json` prints one JSON object with
 `verdict`, `granted`, `reasons`, `peak_source`, `peak_kib` and every input and derived number —
 the same numbers as the text output.
@@ -85,24 +88,22 @@ per (class, repo) pair (falling back to the class-wide peak), and the work id is
 requeue-once mark (`requeue.json`, below) keys on. `--from-requeue` consumes the single requeue
 of a stop-marked `--work-id` (see `guard` below); without it a blind admission of a marked work
 is refused with the `stop-marked` reason, never floored and never waited on. `--wait` blocks
-until admission succeeds on a transient refusal (memory, pressure, refaults, swapping,
-caller-limit, cooldown), re-checking at most every `wait_retry_ms` and waking at once on a
+until admission succeeds on a transient refusal (memory, swapin, caller-limit, cooldown),
+re-checking at most every `wait_retry_ms` and waking at once on a
 reservation change; `--wait-timeout-s <sec>` bounds the wait (`--wait-timeout-s` implies
 `--wait`). `--tasks-max <n>` is the process ceiling set on the scope `admit run` creates
 (0 = none; see the settings table).
 
-The decision, in order (all reasons are collected, never just the first): memory pressure
-(`some`, `avg60` at or above its gate, or `avg10` at or above its gate) refuses as `pressure`;
-file-page refaults at or above their gate are added as `refaults` only together with real
-memory pressure (`avg10` at or above its gate), never alone — one cargo build on an idle
-machine reads over 1600 refaults per second, so refaults alone would refuse exactly when we
-work; swap-outs at or above their gate are added as `swapping` in the same shape — only
-together with real memory pressure (`avg10` at or above its gate), never alone: a machine can
-swap thousands of pages per second harmlessly while it has memory to spare, and swap usage
-itself is never read (only the rate counts); the budget
-(`MemAvailable` + credited ARC above its floor − reserve) holding less than one peak refuses as
-`memory`; the caller's cgroup limit leaving room for less than one peak refuses as
-`caller-limit`. The caller's room is bounded by every cgroup on the way to the root, not only
+The decision, in order (all applicable reasons are collected, never just the first): active
+swap refuses as `swapin` — swap-ins (`pswpin`) at or above `swapin_gate_per_s` together with a
+confirming half, anonymous working-set refaults above zero or PSI `full` `avg10` at or above
+`pressure_full_gate` (one noisy counter alone never refuses; swap fullness is never read); the
+budget (`MemAvailable` + credited ARC above its floor − reservations; no reserve is subtracted)
+holding less than one peak refuses as `memory`; the caller's cgroup limit leaving room for less
+than one peak refuses as `caller-limit`. PSI `some`, file-page refaults and swap-outs are still
+printed in the verdict as measurements, never as gates: a machine can swap pages out, re-read
+file pages and sit under `some` pressure harmlessly while it has room, and admission keeps
+adding while there is space. The caller's room is bounded by every cgroup on the way to the root, not only
 its own: the level with the smallest room wins. Granted is the smallest of `want`, the budget
 slots, the caller slots (when limited), and 1 for an unmeasured class. The peak used is, in order:
 declared (`--peak-mib`), measured from the state file (largest of the last `peak_window` runs,
@@ -111,11 +112,11 @@ for a class nobody has seen — such a class is only ever admitted alone.
 
 A caller that must never be starved asks with a floor of a few slots (`--floor-slots`, with
 `--running-slots` for how many of that kind of work already run): when the grant would fall
-below `min(want, floor_slots − running_slots)` and every refusal reason is `pressure`,
-`memory`, `refaults` or `swapping`, the grant becomes that minimum and the decision is
-`floored` (text: `(floored)`; JSON: `"floored": true`). The reasons stay listed and every
-number stays printed. A refusal for any other reason — a caller limit, an unreadable
-signal, anything else — is never floored. cida does not know classes: the caller decides
+below `min(want, floor_slots − running_slots)` and the sole refusal reason is `memory` (no
+space), the grant becomes that minimum and the decision is `floored` (text: `(floored)`; JSON:
+`"floored": true`). The reasons stay listed and every number stays printed. The floor never
+overrides active swap (`swapin`) or a caller limit: a floored grant under active swap would
+defeat the sensor. cida does not know classes: the caller decides
 the floor, passing a few slots for work that must never be starved and 0 for all other work.
 
 A worker that is not started through `cida admit run` has no reservation and nothing
@@ -130,7 +131,7 @@ Example:
 
 ```text
 $ cida admit --class builder --want 3
-allow 3 of 3 (class builder, peak 3.0 GiB measured over 4 runs): budget 39.5 GiB = available 54.0 GiB + 50 % of 3.0 GiB arc above its floor - reserve 16.0 GiB; pressure avg10 0.00 % avg60 0.08 %; refaults 12/s; caller cgroup 1.2 GiB used, no limit
+allow 3 of 3 (class builder, peak 3.0 GiB measured over 4 runs): budget 55.5 GiB = available 54.0 GiB + 50 % of 3.0 GiB arc above its floor; pressure avg10 0.00 % avg60 0.08 %; refaults 12/s; caller cgroup 1.2 GiB used, no limit
 ```
 
 A missing ARC (`/proc/spl/kstat/zfs/arcstats` absent) counts as 0 reclaimable and is printed as
@@ -142,7 +143,7 @@ gate spawns nothing.
 Each limit is settable by flag or by the environment variable `CIDA_ADMIT_<NAME>`; the flag wins.
 Units are in the name. Thresholds are data, not code: `--config <path>` (or
 `CIDA_ADMIT_CONFIG=<path>`) loads one JSON object whose keys are the setting names
-(`reserve_mib`, `pressure_avg10_gate`, `class_defaults_mib`, …); an unknown key or an
+(`pressure_full_gate`, `reserve_mib` — deprecated but still accepted —, `class_defaults_mib`, …); an unknown key or an
 out-of-range value is refused. Precedence is flag > environment > config file > defaults.
 [`admit-config.example.json`](admit-config.example.json) is a complete example, including the
 per-kind starting peaks in `class_defaults_mib` (`agent` 4096 MiB, `builder` 3072 MiB,
@@ -151,14 +152,15 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 
 | Setting | Flag | Env | Default | Reasoning |
 |---|---|---|---|---|
-| `reserve_mib` | `--reserve-mib` | `CIDA_ADMIT_RESERVE_MIB` | 16384 | Memory kept for the services of the machine (16 GiB), from today's hand rule; admission must never starve the machine itself into swapping. |
+| `reserve_mib` | `--reserve-mib` | `CIDA_ADMIT_RESERVE_MIB` | 16384 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). No reserve is subtracted from the budget any more. |
 | `arc_credit_percent` | `--arc-credit-percent` | `CIDA_ADMIT_ARC_CREDIT_PERCENT` | 50 | How much of the ARC above its floor counts as available; the ARC is given back more slowly than a link step grabs memory, so only half is credited (from the hand rule). |
-| `pressure_avg60_gate` | `--pressure-avg60-gate` | `CIDA_ADMIT_PRESSURE_AVG60_GATE` | 1.0 | Refuse at or above this memory pressure (`some`, `avg60`, percent), from the hand rule: at 1 % the page cache is already being fought over. |
-| `pressure_avg10_gate` | `--pressure-avg10-gate` | `CIDA_ADMIT_PRESSURE_AVG10_GATE` | 5.0 | Refuse at or above this short-term pressure (`some`, `avg10`, percent); catches a spike the 60 s average has not shown yet. |
-| `refault_gate_per_s` | `--refault-gate-per-s` | `CIDA_ADMIT_REFAULT_GATE_PER_S` | 500 | At or above this rate of file-page working-set refaults per second, `refaults` is added only together with real memory pressure (`avg10` at its gate), never alone: one cargo build on an idle machine reads over 1600/s, so refaults alone would refuse exactly when we work. 500 pages is about 2 MiB/s of re-read working set. Start value, to be tuned. |
-| `swapout_gate_per_s` | `--swapout-gate-per-s` | `CIDA_ADMIT_SWAPOUT_GATE_PER_S` | 1000 | At or above this rate of swap-outs (`pswpout`) per second, `swapping` is added only together with real memory pressure (`avg10` at its gate), never alone: a machine can swap thousands of pages per second harmlessly while it has memory to spare. Swap usage is never read; only the rate counts. Start value, to be tuned. |
-| `swapin_gate_per_s` | `--swapin-gate-per-s` | `CIDA_ADMIT_SWAPIN_GATE_PER_S` | 2560 | Data only in this slice: pages read back from swap (`pswpin`) per second at which active swap is suspected (later slices decide on it). Swap usage is never read; only the rate counts. 2560 pages is about 10 MiB/s read back. Start value, to be tuned. |
-| `refault_window_ms` | `--refault-window-ms` | `CIDA_ADMIT_REFAULT_WINDOW_MS` | 1000 | The time between the two reads of the refault counter; one second makes the rate a per-second reading. |
+| `pressure_avg60_gate` | `--pressure-avg60-gate` | `CIDA_ADMIT_PRESSURE_AVG60_GATE` | 1.0 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). PSI `some` is printed as a measurement, never a gate. |
+| `pressure_avg10_gate` | `--pressure-avg10-gate` | `CIDA_ADMIT_PRESSURE_AVG10_GATE` | 5.0 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). PSI `some` is printed as a measurement, never a gate. |
+| `refault_gate_per_s` | `--refault-gate-per-s` | `CIDA_ADMIT_REFAULT_GATE_PER_S` | 500 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). File refaults are printed as a measurement, never a gate. |
+| `swapout_gate_per_s` | `--swapout-gate-per-s` | `CIDA_ADMIT_SWAPOUT_GATE_PER_S` | 1000 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). Swap-outs (`pswpout`) are printed as a measurement, never a gate. |
+| `swapin_gate_per_s` | `--swapin-gate-per-s` | `CIDA_ADMIT_SWAPIN_GATE_PER_S` | 2560 | Pages read back from swap (`pswpin`) per second at or above which active swap is suspected: admission refuses as `swapin` only together with a confirming half (anonymous refaults above zero, or PSI `full` `avg10` at or above `pressure_full_gate`); one noisy counter alone never refuses. Swap usage (fullness) is never read; only the rate counts. 2560 pages is about 10 MiB/s read back. Start value, to be tuned. |
+| `pressure_full_gate` | `--pressure-full-gate` | `CIDA_ADMIT_PRESSURE_FULL_GATE` | 1.0 | PSI `full` `avg10` (percent of time all runnable tasks stalled on memory) at or above which, together with swap-ins at or above `swapin_gate_per_s`, admission refuses as `swapin`. Start value, to be tuned. |
+| `refault_window_ms` | `--refault-window-ms` | `CIDA_ADMIT_REFAULT_WINDOW_MS` | 1000 | The time between the two reads of the refault counter; one second makes the rate a per-second reading. **Deprecated as a gate** (still parsed, and still controls the probe window for rate computation); admission no longer reads it as a threshold. |
 | `default_peak_mib` | `--default-peak-mib` | `CIDA_ADMIT_DEFAULT_PEAK_MIB` | 3072 | Peak of a known class when no measurement exists yet: the hand rule's 3 GiB per builder. |
 | `unmeasured_peak_mib` | `--unmeasured-peak-mib` | `CIDA_ADMIT_UNMEASURED_PEAK_MIB` | 8192 | Peak assumed for a class with neither a measurement nor `--peak-mib`; such a class is only ever admitted alone (one start). |
 | `peak_margin_percent` | `--peak-margin-percent` | `CIDA_ADMIT_PEAK_MARGIN_PERCENT` | 120 | A measured peak is multiplied by this before it is used; a later run can be larger than the earlier ones. |
@@ -463,15 +465,15 @@ reservation directly. It reports:
   `armed-gone`), whether stoppable, the reservation and stop threshold, current / committed
   (`anon + shmem + swap`) / peak memory, and pids current against its ceiling (`pids.max`,
   falling back to the reservation's `tasks_max`);
-- system memory: `MemAvailable`, ARC available/reclaimable/credit, the reserve, total reserved
-  now, the budget, the guard floor, and PSI `some` avg10/avg60;
+- system memory: `MemAvailable`, ARC available/reclaimable/credit, total reserved
+  now, the budget (available + credited ARC − reserved, no reserve subtracted), the guard floor, and PSI `some` avg10/avg60;
 - stops today: the count and the structured events from `stops.jsonl` whose timestamp starts
   with today's UTC date;
 - the requeued/blocked work waiting in `requeue.json` (sorted by work-id).
 
 ```text
 $ cida status
-memory: free 54.0 GiB, reserved 3.2 GiB, budget 36.2 GiB (reserve 16.0 GiB, guard floor 10.0 GiB), pressure avg10 0.00 % avg60 0.08 %
+memory: free 54.0 GiB, reserved 3.2 GiB, budget 52.2 GiB (guard floor 10.0 GiB), pressure avg10 0.00 % avg60 0.08 %
 workers: 1
   step-1 builder [example/repo] armed reserved 3.0 GiB current 2.0 GiB committed 2.2 GiB peak 2.5 GiB pids 42/2500
 stops today: 1
@@ -483,7 +485,7 @@ requeued: 1, blocked: 0
 `--json` prints one object (`timestamp`, `memory`, `workers`, `stops_today` as
 `{count, events}`, `requeue`) with the same numbers. Exit 0 when the memory reading is
 readable, 1 when it is unreadable (the report is still printed, `memory.unreadable` set, so
-the bar sees the error), 2 on usage error. The usual settings flags apply (reserve, ARC
+the bar sees the error), 2 on usage error. The usual settings flags apply (ARC
 credit, guard floor, …); `--proc-root`/`--cgroup-root` are the hidden test roots, and
 `--now-epoch <secs>` pins “today” for deterministic tests.
 
