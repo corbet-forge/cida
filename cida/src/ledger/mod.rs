@@ -14,11 +14,11 @@ pub mod rules;
 pub mod store;
 
 use crate::admit::reservations::{current_boot_id, now_epoch};
-pub use bounds::{BoundReached, DEFAULT_REPAIR_BOUND};
+pub use bounds::{BoundReached, Notice, DEFAULT_REPAIR_BOUND};
 use model::{
     AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
-    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport, SliceClass,
-    SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
+    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
+    RefusalReason, SliceClass, SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
 };
 use rules::{
     build_single_successor, classify_outcome, lookup_rule, unproven_maker, SuccessorAction,
@@ -41,6 +41,8 @@ pub struct OutcomeResult {
     pub landed_slice: Option<String>,
     /// Set when this outcome used up a slice's repair rounds; the slice is held now.
     pub bound_reached: Option<BoundReached>,
+    /// What else this outcome gives a person to know.
+    pub notices: Vec<Notice>,
 }
 
 /// Handle to a file-backed work-item ledger directory.
@@ -132,7 +134,7 @@ impl Ledger {
                     .map(Outcome::label)
                     .unwrap_or("terminal")
                     .to_string();
-                let summary = if item.successor_ids.is_empty() {
+                let mut summary = if item.successor_ids.is_empty() {
                     format!("terminal ({label}); no successor")
                 } else {
                     format!(
@@ -140,6 +142,13 @@ impl Ledger {
                         item.successor_ids.join(", ")
                     )
                 };
+                if let ItemDetails::Slice(SliceDetails {
+                    landed_commit: Some(c),
+                    ..
+                }) = &item.details
+                {
+                    summary.push_str(&format!("; {c} landed all the same and is on main"));
+                }
                 (
                     WhyReason::Terminal {
                         outcome: label,
@@ -479,6 +488,7 @@ impl Ledger {
                     latest_commit: None,
                     latest_ref: None,
                     superseded_by: Vec::new(),
+                    landed_commit: None,
                     repair_rounds: 0,
                     zone: Some(class.zone),
                     work_kind: Some(class.work_kind),
@@ -1066,6 +1076,7 @@ impl Ledger {
                         latest_commit: None,
                         latest_ref: None,
                         superseded_by: Vec::new(),
+                        landed_commit: None,
                         repair_rounds: 0,
                         zone: match &slice.details {
                             ItemDetails::Slice(sd) => sd.zone,
@@ -1164,6 +1175,7 @@ impl Ledger {
                     released: Vec::new(),
                     landed_slice: None,
                     bound_reached: None,
+                    notices: Vec::new(),
                 },
             ))
         })
@@ -1304,6 +1316,9 @@ impl Ledger {
                         sd.latest_commit = Some(commit_id);
                     }
                     report.landed_slices.push(slice.id.clone());
+                    state.items.insert(slice.id.clone(), slice.clone());
+                    upserts.insert(slice.id.clone(), slice);
+                } else if record_late_landing(&mut slice, &commit_id, now) {
                     state.items.insert(slice.id.clone(), slice.clone());
                     upserts.insert(slice.id.clone(), slice);
                 }
@@ -1593,6 +1608,7 @@ fn apply_outcome_atomic(
                     released: Vec::new(),
                     landed_slice: None,
                     bound_reached: None,
+                    notices: Vec::new(),
                 },
             ));
         }
@@ -1670,6 +1686,7 @@ fn apply_outcome_atomic(
     let mut released = Vec::new();
     let mut landed_slice = None;
     let mut bound_reached = None;
+    let mut notices = Vec::new();
 
     match rule.action {
         SuccessorAction::TerminalNoSuccessor => {}
@@ -1697,6 +1714,18 @@ fn apply_outcome_atomic(
                             sd.active_work_id = None;
                             sd.latest_commit = Some(commit_id);
                         }
+                        simulated.items.insert(slice.id.clone(), slice.clone());
+                        upserts.insert(slice.id.clone(), slice);
+                    } else if record_late_landing(&mut slice, &commit_id, now) {
+                        notices.push(Notice {
+                            event: "landed_after_supersede",
+                            slice_id: slice.id.clone(),
+                            repo: slice.repo.clone(),
+                            reason: format!(
+                                "slice {} was superseded, but {commit_id} landed and is on main",
+                                slice.id
+                            ),
+                        });
                         simulated.items.insert(slice.id.clone(), slice.clone());
                         upserts.insert(slice.id.clone(), slice);
                     }
@@ -1756,6 +1785,9 @@ fn apply_outcome_atomic(
                             now,
                         );
                     }
+                }
+                if rule.action == SuccessorAction::RetryLanding {
+                    notices.extend(landing_unreachable(&simulated, &item));
                 }
                 // The slice may be held or dropped by now; its successor goes with it.
                 if chain::owning_slice(&simulated, &succ)
@@ -1850,8 +1882,52 @@ fn apply_outcome_atomic(
             released,
             landed_slice,
             bound_reached,
+            notices,
         },
     ))
+}
+
+/// The notice that a slice's landing cannot reach its target, raised when that begins: the
+/// landing before this one did not fail the same way.
+fn landing_unreachable(state: &LedgerState, landing: &WorkItem) -> Option<Notice> {
+    let before = landing.parent_id.as_ref().and_then(|p| state.items.get(p));
+    if before.is_some_and(|b| {
+        matches!(
+            b.outcome,
+            Some(Outcome::Refused {
+                reason: RefusalReason::Transport,
+                ..
+            })
+        )
+    }) {
+        return None;
+    }
+    let slice = chain::owning_slice(state, landing).filter(|s| chain::dropped(s).is_none())?;
+    Some(Notice {
+        event: "landing_unreachable",
+        slice_id: slice.id.clone(),
+        repo: slice.repo.clone(),
+        reason: format!(
+            "landing {} cannot reach its target; it is retried with growing waits until it does",
+            landing.id
+        ),
+    })
+}
+
+/// Keep on a superseded slice the commit its landing still got onto main. Whether it was news.
+fn record_late_landing(slice: &mut WorkItem, commit_id: &str, now: i64) -> bool {
+    if !matches!(slice.outcome, Some(Outcome::Superseded { .. })) {
+        return false;
+    }
+    let ItemDetails::Slice(sd) = &mut slice.details else {
+        return false;
+    };
+    if sd.landed_commit.as_deref() == Some(commit_id) {
+        return false;
+    }
+    sd.landed_commit = Some(commit_id.to_string());
+    slice.updated_at = now;
+    true
 }
 
 /// A landing that succeeded is a fact: it also lands a slice abandoned while it ran.

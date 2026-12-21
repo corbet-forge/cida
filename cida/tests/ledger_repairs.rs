@@ -1279,3 +1279,53 @@ fn a_clock_jump_does_not_take_a_lease_from_its_living_process() {
     l.acquire_lease(&a.id, "w", 0, 60, 1000).unwrap();
     assert_eq!(l.reconcile(1061).unwrap().reclaimed_expired, vec![a.id]);
 }
+
+#[test]
+fn a_landing_that_cannot_reach_its_target_is_retried_without_end_and_told_once() {
+    let l = Ledger::open(dir("landing-transport"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let mut landing = to_landing(&l, &s.id, "b", "c");
+    let mut told = Vec::new();
+    for _ in 0..40 {
+        let result = l
+            .record_outcome(&landing.id, refused(RefusalReason::Transport), 3)
+            .unwrap();
+        assert!(result.bound_reached.is_none());
+        told.extend(result.notices);
+        landing = result.created[0].clone();
+        assert_eq!(landing.state, ItemState::Ready);
+    }
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].event, "landing_unreachable");
+    assert_eq!(told[0].slice_id, s.id);
+    let ItemDetails::Slice(details) = now_at(&l, &s.id).details else {
+        panic!("slice");
+    };
+    assert_eq!(details.repair_rounds, 0, "it costs no model");
+}
+
+#[test]
+fn a_landing_that_arrives_for_a_superseded_slice_stays_on_its_record() {
+    let l = Ledger::open(dir("landed-after-supersede"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let landing = to_landing(&l, &s.id, "b", "reached-main");
+    l.acquire_lease(&landing.id, "h", 0, 60, 3).unwrap();
+    l.supersede_slice(&s.id, &[replacement("half", vec![])], 4)
+        .unwrap();
+    let arrived = Outcome::Landed {
+        commit_id: "reached-main".into(),
+    };
+    let result = l.record_outcome(&landing.id, arrived, 5).unwrap();
+    assert_eq!(result.notices.len(), 1, "{:?}", result.notices);
+    assert_eq!(result.notices[0].event, "landed_after_supersede");
+
+    let old = now_at(&l, &s.id);
+    assert!(matches!(old.outcome, Some(Outcome::Superseded { .. })));
+    let ItemDetails::Slice(details) = old.details else {
+        panic!("slice");
+    };
+    assert_eq!(details.landed_commit.as_deref(), Some("reached-main"));
+    let why = l.why(&s.id, 6).unwrap().summary;
+    assert!(why.contains("reached-main"), "{why}");
+    assert!(l.reconcile(7).unwrap().is_empty());
+}

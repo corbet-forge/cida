@@ -459,6 +459,9 @@ pub struct SliceDetails {
     pub latest_ref: Option<String>,
     #[serde(default)]
     pub superseded_by: Vec<String>,
+    /// The commit a landing of this slice still got onto main after it was superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_commit: Option<String>,
     /// Retries and repairs so far, over all paths; bounded.
     #[serde(default)]
     pub repair_rounds: u32,
