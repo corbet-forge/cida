@@ -3,10 +3,10 @@
 # Environment (all optional unless marked):
 #   CIDA_FORGE_URL   (required) base URL or path of the forge; a repository is $CIDA_FORGE_URL/<org/repo>.git
 #   CIDA_WORK_ROOT   clones, logs and the kept commits (default: ~/.local/state/cida/work)
-#   CIDA_TRANSPORT_BACKOFF_SECS  pause before reporting a failure that the engine retries at once (default: 60)
+#
+# No script waits before reporting a failure: the engine spaces the retries.
 
 WORK_ROOT=${CIDA_WORK_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/cida/work}
-BACKOFF=${CIDA_TRANSPORT_BACKOFF_SECS:-60}
 REPO=${CIDA_ITEM_REPO:?}
 ID=${CIDA_ITEM_ID:?}
 KEEP=$WORK_ROOT/keep/$REPO.git
@@ -30,8 +30,6 @@ result() {
   mv "$CIDA_RESULT_FILE.tmp" "$CIDA_RESULT_FILE"
   exit 0
 }
-
-backoff() { sleep "$BACKOFF"; }
 
 # claude_session <dir> <prompt-file> <out.json> <err> <args...>: one new headless session in <dir>.
 # A session started from inside another Claude Code session must not inherit its identity.
@@ -58,6 +56,26 @@ fresh_checkout() {
     git -C "$1" fetch -q "$KEEP" '+refs/cida/*:refs/cida/*' &&
     git -C "$1" -c advice.detachedHead=false checkout -q --detach "$2" &&
     [ "$(git -C "$1" rev-parse HEAD)" = "$2" ]
+}
+
+# contained <commit> <url>: is the commit part of the forge's main now? 0 yes, 1 no, 2 unknown.
+contained() {
+  local commit=$1 url=$2 ref=refs/cida-probe/$$ main rc=0
+  main=$(git ls-remote "$url" refs/heads/main) || return 2
+  main=${main%%[[:space:]]*}
+  [ -n "$main" ] || return 1
+  [ "$main" != "$commit" ] || return 0
+  keep_repo
+  git -C "$KEEP" fetch -q "$url" "+refs/heads/main:$ref" || return 2
+  git -C "$KEEP" merge-base --is-ancestor "$commit" "$ref" 2>/dev/null || rc=$?
+  git -C "$KEEP" update-ref -d "$ref"
+  case $rc in
+    0) return 0 ;;
+    1) return 1 ;;
+  esac
+  # Not an ancestor question: without the commit here, a fetched main cannot contain it.
+  git -C "$KEEP" cat-file -e "$commit^{commit}" 2>/dev/null && return 2
+  return 1
 }
 
 remove_tree() {

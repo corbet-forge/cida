@@ -25,10 +25,7 @@ done
 model=$model_standard
 [ "${CIDA_ITEM_TIER:-}" = stronger ] && model=$model_stronger
 
-transport() {
-  backoff
-  result outcome failed class transport reason "$1"
-}
+transport() { result outcome failed class transport reason "$1"; }
 build_failure() { result outcome failed class build reason "$1"; }
 
 url=$(forge_url)
@@ -97,11 +94,13 @@ prompt=$dir/prompt.txt
   echo
   echo "Rules: commit your work with git (small commits, with the configured identity and signing; no AI attribution)."
   echo "Leave the working tree clean. Do not push; publishing is not your step. Stay inside this directory."
+  echo "If the repository has a CLAUDE.md, AGENTS.md or .agent/AGENT.md, read it first and follow it."
   echo "When you are done, say in a few lines what you did, or why you could not."
 } > "$prompt"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target/$REPO}
-args=(--model "$model" --effort "$effort" --permission-mode acceptEdits)
+# The account's own settings, hooks, plugins, memory and instruction files stay out of the session.
+args=(--safe-mode --setting-sources '' --model "$model" --effort "$effort" --permission-mode acceptEdits)
 [ -n "$allowed_tools" ] && args+=(--allowedTools "$allowed_tools")
 args+=(--disallowedTools "Bash(git push:*)")
 

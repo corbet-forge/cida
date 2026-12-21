@@ -144,7 +144,6 @@ impl Rig {
             ("CIDA_REVIEW_MAKER", "stand-in".to_string()),
             ("CIDA_CHECK_CMD", "true".to_string()),
             ("CIDA_LAND_CMD", String::new()),
-            ("CIDA_TRANSPORT_BACKOFF_SECS", "0".to_string()),
             ("STANDIN_DIR", s(root.join("standin"))),
             ("STANDIN_MODE", String::new()),
         ];
@@ -238,7 +237,17 @@ impl Rig {
     }
 
     fn spawn(&self) -> Child {
-        let toml = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/claude.toml");
+        // The shipped file, with the engine's retry waits switched off.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors");
+        let shipped = fs::read_to_string(dir.join("claude.toml")).expect("claude.toml");
+        let toml = self.root.join("claude.toml");
+        fs::write(
+            &toml,
+            shipped
+                .replace("{config_dir}", dir.to_str().expect("utf-8 path"))
+                .replace("[defaults]", "[defaults]\nretry_wait_secs = 0"),
+        )
+        .expect("write executors");
         let log = fs::File::options()
             .create(true)
             .append(true)
@@ -506,16 +515,10 @@ fn killed_dispatcher_is_restarted_and_the_work_lands_exactly_once() {
     first.wait().expect("reap");
     rig.run();
 
-    // The orphaned first session finishes on its own; nothing of it may be published.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !rig.root.join("standin/first-committed").exists() {
-        assert!(Instant::now() < deadline, "orphan never finished");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-
+    // The restarted dispatcher adopts the running session: no second builder, its work lands.
     rig.assert_landed(&slice);
-    assert_eq!(rig.main_log(), ["work 2", "initial commit"]);
+    assert!(rig.root.join("standin/first-committed").exists());
+    assert_eq!(rig.main_log(), ["work 1", "initial commit"]);
     assert_eq!(rig.items(ItemKind::Attempt).len(), 1);
     assert_eq!(rig.items(ItemKind::Landing).len(), 1);
 }

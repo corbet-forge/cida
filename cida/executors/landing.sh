@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One landing: the only step that changes a remote. "Landed" means the remote's main was read
-# back and is the commit; anything else is a refusal with its reason.
+# back and contains the commit; anything else is a refusal with its reason.
 #   CIDA_LAND_CMD  shell command that publishes; runs in a fresh checkout of the commit with
 #                  CIDA_LAND_URL and CIDA_ITEM_COMMIT_ID set (default: a fast-forward git push)
 set -euo pipefail
@@ -11,7 +11,6 @@ here=$(dirname "${BASH_SOURCE[0]}")
 commit=${CIDA_ITEM_COMMIT_ID:?}
 url=$(forge_url)
 refused() {
-  [ "$1" != transport ] || backoff
   result outcome refused refusal "$1" reason "$2"
 }
 main_now() {
@@ -21,7 +20,7 @@ main_now() {
 }
 
 before=$(main_now) || refused transport "cannot read main of $REPO"
-[ "$before" != "$commit" ] || result outcome landed commit_id "$commit"
+! contained "$commit" "$url" || result outcome landed commit_id "$commit"
 
 mkdir -p "$WORK_ROOT/landing"
 dir=$(mktemp -d "$WORK_ROOT/landing/$ID.XXXXXX")
@@ -44,7 +43,7 @@ rc=0
 ) >> "$log" 2>&1 < /dev/null || rc=$?
 
 after=$(main_now) || refused transport "cannot read main of $REPO back after publishing (exit $rc), see $log"
-[ "$after" != "$commit" ] || result outcome landed commit_id "$commit"
+! contained "$commit" "$url" || result outcome landed commit_id "$commit"
 [ "$after" = "$before" ] || refused conflict "main is $after after publishing $commit (exit $rc), see $log"
 if grep -qiE 'could not (read from|resolve)|unable to access|connection (refused|reset|timed out)|early EOF' "$log"; then
   refused transport "publishing failed (exit $rc), see $log"

@@ -19,6 +19,8 @@ command = [
 ]
 timeout_secs = 7200
 allowance_mib = 3072
+# Asked before an attempt counts as passed: exit 0 when a ref keeps the built commit.
+kept = ["bash", "{config_dir}/kept.sh"]
 
 [executors.review]
 command = ["bash", "{config_dir}/review.sh", "--model", "claude-opus-5-6", "--effort", "medium"]
@@ -32,5 +34,7 @@ allowance_mib = 2048
 
 [executors.landing]
 command = ["bash", "{config_dir}/landing.sh"]
+# Asked before every landing and after one that did not report success: exit 0 contained, 1 not.
+landed = ["bash", "{config_dir}/landed.sh"]
 timeout_secs = 3600
 allowance_mib = 1024

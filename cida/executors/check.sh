@@ -11,7 +11,9 @@ mkdir -p "$WORK_ROOT/check"
 dir=$(mktemp -d "$WORK_ROOT/check/$ID.XXXXXX")
 log=$LOGS/$(basename "$dir").check.log
 trap 'remove_tree "$dir"' EXIT
-fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 || result outcome red log "$log"
+# A checkout that fails says nothing about the commit: not red, run the check again.
+fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 ||
+  result outcome failed class transport reason "cannot check out $commit, see $log"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target-check/$REPO}
 rc=0

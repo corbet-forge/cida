@@ -29,10 +29,7 @@ while [ $# -gt 0 ]; do
   shift 2
 done
 
-invalid() {
-  backoff
-  result outcome invalid reason "$1"
-}
+invalid() { result outcome invalid reason "$1"; }
 if [ -n "${CIDA_REVIEW_CMD:-}" ]; then
   [ -n "${CIDA_REVIEW_NAME:-}" ] && [ -n "${CIDA_REVIEW_MAKER:-}" ] ||
     invalid "CIDA_REVIEW_CMD needs CIDA_REVIEW_NAME and CIDA_REVIEW_MAKER"
@@ -79,7 +76,7 @@ if [ -n "${CIDA_REVIEW_CMD:-}" ]; then
   session=$(head -n 1 "$dir/session" 2>/dev/null || true)
 else
   claude_session "$co" "$prompt" "$out.json" "$out.err" --model "$model" --effort "$effort" \
-    --restricted --tools "Read,Glob,Grep" --permission-mode dontAsk --allowedTools "Read,Glob,Grep" || rc=$?
+    --safe-mode --restricted --tools "Read,Glob,Grep" --permission-mode dontAsk --allowedTools "Read,Glob,Grep" || rc=$?
   [ "$rc" -eq 0 ] && [ "$(jq -r '.is_error // false' "$out.json" 2>/dev/null)" = false ] ||
     invalid "reviewer session failed (exit $rc), see $out.json and $out.err"
   jq -r '.result // empty' "$out.json" > "$out"

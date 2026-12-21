@@ -19,11 +19,23 @@ cida run --executors claude.toml --until-idle
 | `CIDA_LAND_CMD` | publishing command (`CIDA_LAND_URL`, `CIDA_ITEM_COMMIT_ID`) | fast-forward `git push` |
 | `CIDA_CLAUDE_CMD` | builder program | `claude` |
 | `CIDA_WORK_ROOT` | clones, logs, kept commits | `~/.local/state/cida/work` |
-| `CIDA_TRANSPORT_BACKOFF_SECS` | pause before a failure the engine retries at once | `60` |
 
 Models, effort and the builder's allowed tools are arguments in `claude.toml`. Built commits are
 kept in `$CIDA_WORK_ROOT/keep/<org>/<repo>.git` under `refs/cida/attempts/`; logs are in
 `$CIDA_WORK_ROOT/logs`. The builder is not sandboxed: its tool list limits it, nothing else.
+
+Both sessions start with `--safe-mode`; the builder also with `--setting-sources ''`, the
+reviewer also with `--restricted`. So the account's hooks, installed plugins, memory, personal
+instructions and permission rules stay out, and the login still works (tried with Claude Code
+2.1.354; an organisation's managed settings still apply). The repository's own instruction files
+are not loaded by itself either; the builder's request tells it to read them.
+
+## Landed and kept
+
+`landed.sh` answers "is this commit part of main?" (exit 0 yes, 1 no, else unknown); the
+dispatcher asks it before every landing and whenever a landing did not report success.
+`kept.sh` answers whether the attempt's ref holds the built commit; without it an attempt is
+not recorded as passed. No script waits before reporting a failure: the engine spaces retries.
 
 ## Who may review
 
