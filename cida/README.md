@@ -161,7 +161,7 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `refault_gate_per_s` | `--refault-gate-per-s` | `CIDA_ADMIT_REFAULT_GATE_PER_S` | 500 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). File refaults are printed as a measurement, never a gate. |
 | `swapout_gate_per_s` | `--swapout-gate-per-s` | `CIDA_ADMIT_SWAPOUT_GATE_PER_S` | 1000 | **Deprecated**: still parsed for config compatibility; admission no longer reads it (owner policy 2026-12-21: space + quiet swap decide). Swap-outs (`pswpout`) are printed as a measurement, never a gate. |
 | `swapin_gate_per_s` | `--swapin-gate-per-s` | `CIDA_ADMIT_SWAPIN_GATE_PER_S` | 2560 | Pages read back from swap (`pswpin`) per second at or above which active swap is suspected: admission refuses as `swapin` only together with a confirming half (anonymous refaults above zero, or PSI `full` `avg10` at or above `pressure_full_gate`); one noisy counter alone never refuses. Swap usage (fullness) is never read; only the rate counts. 2560 pages is about 10 MiB/s read back. Start value, to be tuned. |
-| `pressure_full_gate` | `--pressure-full-gate` | `CIDA_ADMIT_PRESSURE_FULL_GATE` | 1.0 | PSI `full` `avg10` (percent of time all runnable tasks stalled on memory) at or above which, together with swap-ins at or above `swapin_gate_per_s`, admission refuses as `swapin`. Start value, to be tuned. |
+| `pressure_full_gate` | `--pressure-full-gate` | `CIDA_ADMIT_PRESSURE_FULL_GATE` | 1.0 | PSI `full` `avg10` (percent of time all runnable tasks stalled on memory): the one PSI-full gate, read by all three: admission refuses as `swapin` at or above it together with swap-ins at or above `swapin_gate_per_s`; the guard pauses on sustained swap at or above it and resumes a paused scope below it; `cida status` reports `swap_active` at or above it. Start value, to be tuned. |
 | `refault_window_ms` | `--refault-window-ms` | `CIDA_ADMIT_REFAULT_WINDOW_MS` | 1000 | The time between the two reads of the refault counter; one second makes the rate a per-second reading. **Deprecated as a gate** (still parsed, and still controls the probe window for rate computation); admission no longer reads it as a threshold. |
 | `default_peak_mib` | `--default-peak-mib` | `CIDA_ADMIT_DEFAULT_PEAK_MIB` | 3072 | Peak of a known class when no measurement exists yet: the hand rule's 3 GiB per builder. |
 | `unmeasured_peak_mib` | `--unmeasured-peak-mib` | `CIDA_ADMIT_UNMEASURED_PEAK_MIB` | 8192 | Peak assumed for a class with neither a measurement nor `--peak-mib`; such a class is only ever admitted alone (one start). |
@@ -182,7 +182,7 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `guard_floor_mib` | `--guard-floor-mib` | `CIDA_ADMIT_GUARD_FLOOR_MIB` | 10240 | **Deprecated**: still parsed for config compatibility and still reported by `cida status`; the guard's pressure leg no longer reads it (owner policy 2026-12-21: the guard steps in only when swap stays active, then pauses the youngest factory worker). |
 | `guard_swapin_gate_per_s` | `--guard-swapin-gate-per-s` | `CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S` | 12800 | Swap-ins (`pswpin`) per second at or above which swap counts as active for the guard's pause (50 MiB/s read back; the stopgap's start value). Admission's own quiet-swap gate is `swapin_gate_per_s`; this one is only for pausing, so it is set much higher. |
 | `guard_swapin_window_s` | `--guard-swapin-window-s` | `CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S` | 60 | Lookback the guard's pause needs: swap must stay active across a window of at least this many seconds (samples 10 s to this many seconds old) before the youngest worker is paused. |
-| `guard_resume_swapin_per_s` | `--guard-resume-swapin-per-s` | `CIDA_ADMIT_GUARD_RESUME_SWAPIN_PER_S` | 1280 | Swap-ins per second below which swap counts as quiet again (one tenth of the pause gate), together with PSI `full` `avg10` below 1.0: a paused worker is resumed then. |
+| `guard_resume_swapin_per_s` | `--guard-resume-swapin-per-s` | `CIDA_ADMIT_GUARD_RESUME_SWAPIN_PER_S` | 1280 | Swap-ins per second below which swap counts as quiet again (one tenth of the pause gate), together with PSI `full` `avg10` below `pressure_full_gate`: a paused worker is resumed then. |
 | `guard_pause_cooldown_s` | `--guard-pause-cooldown-s` | `CIDA_ADMIT_GUARD_PAUSE_COOLDOWN_S` | 90 | Minimum seconds between two pauses by the guard, so a pause that does not calm swap is not retried in a storm. |
 | `psi_trigger_stall_us` / `psi_trigger_window_us` | `--psi-trigger-stall-us` / `--psi-trigger-window-us` | `CIDA_ADMIT_PSI_TRIGGER_STALL_US` / `CIDA_ADMIT_PSI_TRIGGER_WINDOW_US` | 150000 / 2000000 | The kernel PSI trigger the guard registers on `/proc/pressure/memory`: stall bound and window in microseconds (window 0.5 s–10 s, stall at most the window). |
 | `wait_retry_ms` | `--wait-retry-ms` | `CIDA_ADMIT_WAIT_RETRY_MS` | 5000 | Bounded recheck interval for a blocking `--wait` admission: the waiter wakes at most this often even when no reservation changes (external memory recovery has no file event). |
@@ -471,17 +471,23 @@ no polling interval and no cron: it registers the kernel **PSI trigger** on
 watches the state directory and, per armed scope, both `<cgroup>/memory.events`
 (`memory.high` crossings) and `<cgroup>/pids.events` (process-ceiling hits), and blocks in
 `poll` until the next real deadline (grace, confirm re-check, pending expiry).
+If the pressure trigger is lost while running (the kernel reports `POLLERR`/`POLLNVAL`
+on the pressure file), the guard logs one `cida-guard: pressure trigger lost (...)` line and
+exits 1 so the unit restarts it with a fresh trigger; it never guards deaf on stale
+snapshots. Paused scopes are not signalled on that exit: the restarted guard recovers and
+resumes them.
 
 On a **PSI pressure event** it first sweeps process ceilings (below), then looks at swap:
 the guard does nothing in the normal case, and steps in only when swap stays active —
 `pswpin` at or above `guard_swapin_gate_per_s` over a lookback of at least
-`guard_swapin_window_s` seconds, confirmed by PSI `full` `avg10` at or above 1.0 or by
+`guard_swapin_window_s` seconds, confirmed by PSI `full` `avg10` at or above
+`pressure_full_gate` or by
 anonymous refaults over the same window. Then it **pauses the youngest** verified armed factory
 scope regardless of class or `stop_kib` (`SIGSTOP` through `systemctl`, never a kill): older workers are left alone to finish,
 the paused worker keeps its reservation, and no requeue mark is written. A pause and the
 matching resume each append one `stops.jsonl` record (`paused_active_swap` /
 `resumed_swap_quiet`). When swap-in falls below `guard_resume_swapin_per_s` and PSI `full`
-`avg10` below 1.0, the scope is resumed (`SIGCONT`); a paused scope that vanishes is
+`avg10` below `pressure_full_gate`, the scope is resumed (`SIGCONT`); a paused scope that vanishes is
 dropped without a signal. At most one pause per `guard_pause_cooldown_s`. `--once` runs one
 evaluation pass (ceilings, predicate, pause, resume) and exits; `--dry-run` logs/plans
 without signalling and writes no events; `--confirm-now` keeps its meaning for the

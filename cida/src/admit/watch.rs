@@ -117,7 +117,8 @@ fn swap_lookback_rates(history: &[SwapSample], now: Instant, window_s: u64) -> O
 /// Whether swap is sustained-active at `snapshot_now` given the engine history:
 /// the `pswpin` rate from the `[now-window, now-10s]` lookback baseline to now
 /// at or above `guard_swapin_gate_per_s`, confirmed by PSI `full` avg10 at or
-/// above 1.0 at this wake or by anon refaults advancing over the same span. A
+/// above `pressure_full_gate` at this wake or by anon refaults advancing over
+/// the same span. A
 /// too-young history (no baseline at least 10 s old within the window) is
 /// false: the guard does nothing on a cold start.
 pub fn swap_actively_sustained(
@@ -142,7 +143,7 @@ pub fn swap_sustained_rate(
     if rate < settings.guard_swapin_gate_per_s {
         return None;
     }
-    if snapshot_now.psi_full_avg10 >= 1.0 || anon_advanced {
+    if snapshot_now.psi_full_avg10 >= settings.pressure_full_gate || anon_advanced {
         Some(rate)
     } else {
         None
@@ -1010,9 +1011,10 @@ impl<'a> Engine<'a> {
     /// Whether swap goes quiet at this snapshot for resume purposes: swap-in
     /// below the resume bound (or first becoming `None` after a counter reset,
     /// treated as quiet only together with the full check) and PSI `full` avg10
-    /// below 1.0.
+    /// below `pressure_full_gate` (the one PSI-full gate admission, the pause
+    /// leg and `cida status` all read).
     fn swap_is_quiet(&self, snap: &Snapshot) -> bool {
-        if snap.psi_full_avg10 >= 1.0 {
+        if snap.psi_full_avg10 >= self.watcher.settings.pressure_full_gate {
             return false;
         }
         match snap.swapin_per_s {
@@ -1570,7 +1572,23 @@ impl<'a> Engine<'a> {
             let deadline = self.next_deadline(&table);
             let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
             // A wait failure is an error the loop exits on, never "no events".
-            let events: Vec<Event> = waiter.wait(timeout)?;
+            // A pressure-fd POLLERR/POLLNVAL arrives here as an Err: the guard
+            // is deaf, so say why once and exit 1 (the unit restarts it with a
+            // fresh trigger). Paused scopes are left as they are: the
+            // restarted guard recovers and resumes them, and a guard dying
+            // because pressure vanished must not guess a SIGCONT.
+            let events: Vec<Event> = match waiter.wait(timeout) {
+                Ok(events) => events,
+                Err(e) if e.contains("pressure") => {
+                    self.log_line(&format!(
+                        "cida-guard: pressure trigger lost ({e}); exiting so the unit restarts it"
+                    ));
+                    return Err(format!(
+                        "pressure trigger lost ({e}); exiting so the unit restarts it"
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
             if events.is_empty() {
                 if deadline.is_none() {
                     // Nothing armed and nothing pending: a real waiter blocks forever
@@ -1743,6 +1761,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Settings with the swap gate/window the sustained tests use (gate 1000/s,
+    /// window 60 s) so a fixture's lookback rate is the only variable.
+    fn gate_settings(pressure_full_gate: f64) -> Settings {
+        Settings {
+            guard_swapin_gate_per_s: 1000.0,
+            guard_swapin_window_s: 60,
+            pressure_full_gate,
+            ..Settings::default()
+        }
+    }
 
     struct World {
         root: PathBuf,
@@ -2585,6 +2614,57 @@ mod tests {
     }
 
     #[test]
+    fn sustained_predicate_reads_pressure_full_gate_setting() {
+        // One fixture per case; the settings' pressure_full_gate is the only
+        // variable. Rate 1000/s (at the pause gate), anon refaults flat.
+        let start = Instant::now();
+        let hist = samples(start, &[(0, 0, 0), (50, 50_000, 0), (60, 60_000, 0)]);
+        // PSI full 1.5: below a 2.0 gate -> no pause; at the default 1.0 -> pause.
+        assert!(!swap_actively_sustained(
+            &snap_now(1.5),
+            &hist,
+            &gate_settings(2.0)
+        ));
+        assert!(swap_actively_sustained(
+            &snap_now(1.5),
+            &hist,
+            &gate_settings(1.0)
+        ));
+        // PSI full 2.5: at or above a 2.0 gate -> pause.
+        assert!(swap_actively_sustained(
+            &snap_now(2.5),
+            &hist,
+            &gate_settings(2.0)
+        ));
+        // The anon-refault confirm arm is unchanged by the gate: with anon
+        // advancing over the span, a 1.5 reading under a 2.0 gate still pauses.
+        let anon = samples(start, &[(0, 0, 0), (50, 50_000, 0), (60, 70_000, 25)]);
+        assert!(swap_actively_sustained(
+            &snap_now(1.5),
+            &anon,
+            &gate_settings(2.0)
+        ));
+    }
+
+    #[test]
+    fn sustained_rate_gate_takes_precedence_over_psi() {
+        // Swap-in below the pause gate is never sustained, however high PSI
+        // full is: only the PSI-full half became data, the rate gate did not.
+        let start = Instant::now();
+        let slow = samples(start, &[(0, 0, 0), (60, 59_400, 0)]); // 990/s < 1000/s
+        assert!(!swap_actively_sustained(
+            &snap_now(9.0),
+            &slow,
+            &gate_settings(1.0)
+        ));
+        assert!(!swap_actively_sustained(
+            &snap_now(9.0),
+            &slow,
+            &gate_settings(2.0)
+        ));
+    }
+
+    #[test]
     fn sustained_predicate_measures_baseline_to_now() {
         let w = World::new("sustained-baseline-now");
         let watcher = pause_watcher(&w, false); // gate 1000/s, window 60 s
@@ -3070,6 +3150,51 @@ mod tests {
         // Reservation still armed: a pause/resume cycle never removed it.
         let left = reservations::peek_reservations(&w.state, "boot-test");
         assert_eq!(left.items.len(), 2);
+    }
+
+    #[test]
+    fn resume_follows_pressure_full_gate_setting() {
+        // One paused scope, one fixture (PSI full 1.5, swap-in below the resume
+        // bound in both runs), two settings: gate 1.0 blocks resume, gate 2.0
+        // allows it. Only the gate differs.
+        for (gate, expect_cont) in [(1.0, false), (2.0, true)] {
+            let (w, ra, rb) = two_builder_world("resume-gate");
+            meminfo(&w, 512 * 1024);
+            let mut units = FakeUnits::new();
+            units.set(&ra.unit, w.facts_for(&ra));
+            units.set(&rb.unit, w.facts_for(&rb));
+            let mut watcher = pause_watcher(&w, false);
+            watcher.settings.pressure_full_gate = gate;
+            let mut log: Vec<u8> = Vec::new();
+            let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+            let table = eng.load();
+            // Pause rb on sustained active swap (PSI 5.0, well above any gate).
+            write_swap_reading(&w, 0, 0, 5.0);
+            eng.guard_pass(&table);
+            clock.advance(50);
+            write_swap_reading(&w, 60_000, 0, 5.0);
+            eng.guard_pass(&table);
+            clock.advance(10);
+            write_swap_reading(&w, 72_000, 0, 5.0);
+            eng.guard_pass(&table);
+            assert_eq!(units.kill_calls(), vec![(rb.unit.clone(), Signal::Stop)]);
+            // PSI full 1.5 and swap-in flat (0/s, below the 100/s resume bound):
+            // only the gate decides.
+            clock.advance(50);
+            write_swap_reading(&w, 72_000, 0, 1.5);
+            eng.guard_pass(&table);
+            let cont = units
+                .kill_calls()
+                .iter()
+                .any(|(u, s)| u == &rb.unit && *s == Signal::Cont);
+            assert_eq!(
+                cont,
+                expect_cont,
+                "gate {gate}: resume expected {expect_cont}, calls {:?}",
+                units.kill_calls()
+            );
+            assert_eq!(eng.paused.contains_key(&rb.id), !expect_cont, "gate {gate}");
+        }
     }
 
     #[test]
@@ -4242,6 +4367,54 @@ mod tests {
         assert!(!eng.paused.contains_key(&r.id));
         let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
         assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
+    }
+
+    #[test]
+    fn lost_pressure_trigger_exits_loudly_without_signals() {
+        // A quiet first step (the recovered pause resumes, as p3 guarantees),
+        // then the pressure fd fails under the waiter (POLLERR/POLLNVAL). The
+        // guard must exit with an error naming the lost trigger, signal nothing
+        // further, and write no new stop records.
+        let (w, r) = one_builder_world("deaf-guard");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 333_000);
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(Vec::new()); // one quiet wake
+        waiter.fail_with = Some("memory pressure file gone".to_string());
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        let err = eng
+            .run_loop_inner(&mut waiter, Some(3))
+            .expect_err("a lost pressure trigger must be an error");
+        assert!(err.contains("pressure trigger lost"), "{err}");
+        assert!(err.contains("memory pressure file gone"), "{err}");
+        assert!(err.contains("unit restarts it"), "{err}");
+        let text = String::from_utf8_lossy(&log);
+        assert_eq!(
+            text.matches("pressure trigger lost").count(),
+            1,
+            "exactly one log line: {text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("cida-guard: pressure trigger lost")),
+            "{text}"
+        );
+        // The only signal is the p3 resume of the recovered pause on the quiet
+        // first step; the fatal exit adds none.
+        assert_eq!(
+            units.kill_calls(),
+            vec![(r.unit.clone(), Signal::Cont)],
+            "no signal on the fatal exit: {:?}",
+            units.kill_calls()
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2, "seed + resume only: {events:?}");
         assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
     }
 

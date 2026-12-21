@@ -6155,4 +6155,56 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn guard_once_with_a_missing_pressure_file_is_one_clean_pass() {
+        // `--once` never opens the pressure file (enable_psi is off for once),
+        // so an absent/broken PSI file cannot make it fail: one pass, exit 0.
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let (root, state, proc, cgroup) = watch_test_world("guard-once-nopsi");
+        let _ = std::fs::remove_file(proc.join("pressure/memory"));
+        let units = units::FakeUnits::new();
+        let mut waiter = events::FakeWaiter::new();
+        // A waiter that would fail if anything polled pressure: the once path
+        // must not reach it.
+        waiter.fail_with = Some("memory pressure file gone".to_string());
+        let args = vec![
+            "--once".into(),
+            "--state-dir".into(),
+            state.to_string_lossy().into_owned(),
+            "--proc-root".into(),
+            proc.to_string_lossy().into_owned(),
+            "--cgroup-root".into(),
+            cgroup.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(watch_with_waiter(&args, &mut waiter, &units, None), 0);
+        assert!(
+            waiter.pressure_watches.is_empty(),
+            "--once must not arm PSI: {:?}",
+            waiter.pressure_watches
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lost_pressure_trigger_makes_the_entry_exit_1() {
+        // The daemon entry maps the loop's lost-trigger error to exit 1 (the
+        // unit restarts it); it is never a silent 0.
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let (root, state, proc, cgroup) = watch_test_world("entry-lost-trigger");
+        let units = units::FakeUnits::new();
+        let mut waiter = events::FakeWaiter::new();
+        waiter.fail_with = Some("memory pressure file gone".to_string());
+        let args = vec![
+            "--psi".into(),
+            "--state-dir".into(),
+            state.to_string_lossy().into_owned(),
+            "--proc-root".into(),
+            proc.to_string_lossy().into_owned(),
+            "--cgroup-root".into(),
+            cgroup.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(watch_with_waiter(&args, &mut waiter, &units, Some(1)), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

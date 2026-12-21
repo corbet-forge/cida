@@ -649,6 +649,7 @@ pub fn status_main(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::admit::reservations::{ResState, Reservation};
+    use crate::admit::{Request, Snapshot};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -994,6 +995,95 @@ mod tests {
         assert!(text.contains("refaults-anon 50/s"), "{text}");
         assert!(text.contains("pressure-full avg10 0.00 %"), "{text}");
         assert!(!text.contains("guard floor"), "{text}");
+    }
+
+    #[test]
+    fn admission_pause_and_status_read_one_pressure_full_gate() {
+        // One PSI-full reading (1.5) and one swap-in rate (5000/s, above every
+        // gate below), three readers: admission, the guard's pause predicate and
+        // `status` swap_active. At gate 1.0 all three say active; at gate 2.0 all
+        // three say quiet. A reader with its own literal would disagree at 2.0.
+        let start = std::time::Instant::now();
+        let hist: Vec<super::super::watch::SwapSample> = [(0u64, 0u64, 0u64), (60, 300_000, 0)]
+            .iter()
+            .map(|(off, pswpin, anon)| super::super::watch::SwapSample {
+                at: start + std::time::Duration::from_secs(*off),
+                pswpin: Some(*pswpin),
+                refault_anon: Some(*anon),
+            })
+            .collect();
+        for (gate, active) in [(1.0, true), (2.0, false)] {
+            let settings = Settings {
+                swapin_gate_per_s: 1000.0,
+                guard_swapin_gate_per_s: 1000.0,
+                guard_swapin_window_s: 60,
+                pressure_full_gate: gate,
+                ..Settings::default()
+            };
+            // Guard pause predicate on the same history and PSI-full reading.
+            let snap = Snapshot {
+                mem_available: 64 * 1024 * 1024,
+                arc_size: None,
+                arc_c_min: None,
+                psi_some_avg10: 0.0,
+                psi_some_avg60: 0.0,
+                psi_full_avg10: 1.5,
+                psi_full_avg60: 0.0,
+                refaults_per_s: None,
+                refault_anon_per_s: Some(0.0),
+                swapout_per_s: None,
+                swapin_per_s: Some(5000.0),
+                caller_current: None,
+                caller_limit: None,
+                caller_cgroup_path: None,
+            };
+            assert_eq!(
+                super::super::watch::swap_actively_sustained(&snap, &hist, &settings),
+                active,
+                "guard pause at gate {gate}"
+            );
+            // Admission on the same snapshot.
+            let request = Request {
+                class: "builder".to_string(),
+                peak_mib: Some(1024),
+                want: 1024 * 1024,
+                floor_slots: 0,
+                running_slots: 0,
+                cgroup: None,
+                state_dir: std::env::temp_dir(),
+                json: false,
+                repo: None,
+                work_id: None,
+                reserved_kib: 0,
+            };
+            let decision = crate::admit::decide_with_reserved(
+                &snap,
+                &settings,
+                &request,
+                crate::admit::PeakSource::Declared(1024 * 1024),
+                0,
+            );
+            assert_eq!(
+                !decision.allow, active,
+                "admission at gate {gate}: {decision:?}"
+            );
+            // Status `swap_active` on the same reading: seed the swap cache with
+            // one earlier reading so a rate is measured.
+            let (state, proc, cg) = setup_armed("three-reader");
+            std::fs::write(
+                proc.path().join("pressure/memory"),
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=1.50 avg60=0.00 avg300=0.00 total=0\n",
+            )
+            .expect("w");
+            write_vmstat(proc.path(), 300_000, 0);
+            write_swap_cache(state.path(), NOW - 60, 0, 0); // 5000/s over 60 s
+            let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
+            assert_eq!(report.memory.swapin_per_s, Some(5000.0));
+            assert_eq!(
+                report.memory.swap_active, active,
+                "status swap_active at gate {gate}"
+            );
+        }
     }
 
     #[test]

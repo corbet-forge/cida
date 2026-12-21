@@ -239,6 +239,9 @@ pub struct FakeWaiter {
     pub wait_calls: Vec<Option<Duration>>,
     /// Every PSI trigger registered through `watch_pressure`, in order.
     pub pressure_watches: Vec<(std::path::PathBuf, u64, u64)>,
+    /// When set, `wait` returns this error once (the pressure-fd-error path a
+    /// real waiter reports as `Err`), then behaves normally again.
+    pub fail_with: Option<String>,
 }
 
 impl FakeWaiter {
@@ -278,6 +281,9 @@ impl Waiter for FakeWaiter {
 
     fn wait(&mut self, deadline: Option<Duration>) -> Result<Vec<Event>, String> {
         self.wait_calls.push(deadline);
+        if let Some(e) = self.fail_with.take() {
+            return Err(e);
+        }
         Ok(self.batches.pop_front().unwrap_or_default())
     }
 }
