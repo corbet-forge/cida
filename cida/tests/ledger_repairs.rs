@@ -1233,3 +1233,30 @@ fn abandoning_an_order_drops_its_slices() {
     );
     assert!(added.is_err(), "the planner may not add to it: {added:?}");
 }
+
+#[test]
+fn a_damaged_complete_last_line_is_not_dropped() {
+    for counted in [true, false] {
+        let d = dir("damaged-last-line");
+        let l = Ledger::open(&d);
+        l.add_order("o/r", "t", None, 1).unwrap();
+        let kept = fs::metadata(log_path(&d)).unwrap().len() as usize;
+        let s = slice(&l, "o/r", &[], None);
+        let mut raw = fs::read(log_path(&d)).unwrap();
+        let at = raw.len() - 10;
+        raw[at] ^= 1;
+        fs::write(log_path(&d), &raw).unwrap();
+        if !counted {
+            // A crash between the record and its counter, or a ledger without one.
+            fs::remove_file(seq_path(&d)).unwrap();
+        }
+
+        let read = l.get(&s.id).map_err(|e| e.to_string());
+        let message = read.expect_err("the event must not vanish");
+        assert!(message.contains("line 2"), "{counted}: {message}");
+        assert!(l.add_order("o/r", "t", None, 2).is_err(), "{counted}");
+        assert_eq!(fs::read(log_path(&d)).unwrap(), raw, "{counted}: untouched");
+        let aside = d.join(format!("ledger.damaged.{kept}"));
+        assert_eq!(fs::read(aside).unwrap(), &raw[kept..], "{counted}");
+    }
+}
