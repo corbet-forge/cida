@@ -41,6 +41,12 @@ pub struct Reservation {
     pub cgroup: Option<String>,
     pub cgroup_inode: Option<u64>,
     pub armed_at: Option<i64>,
+    /// Optional repository name (e.g. `org/repo`); `None` in older files.
+    pub repo: Option<String>,
+    /// Optional logical work/step identifier; `None` in older files.
+    pub work_id: Option<String>,
+    /// Process-count ceiling applied to this scope (`0` = none).
+    pub tasks_max: u64,
 }
 
 impl Reservation {
@@ -71,6 +77,9 @@ impl Reservation {
             "cgroup": opt_str(&self.cgroup),
             "cgroup_inode": opt_u64(&self.cgroup_inode),
             "armed_at": opt_i64(&self.armed_at),
+            "repo": opt_str(&self.repo),
+            "work_id": opt_str(&self.work_id),
+            "tasks_max": self.tasks_max,
         })
     }
 }
@@ -124,6 +133,9 @@ impl Reservations {
                 cgroup: get_str("cgroup"),
                 cgroup_inode: get_u64("cgroup_inode"),
                 armed_at: e.get("armed_at").and_then(Value::as_i64),
+                repo: get_str("repo"),
+                work_id: get_str("work_id"),
+                tasks_max: get_u64("tasks_max").unwrap_or(0),
             });
         }
         Some(out)
@@ -353,6 +365,25 @@ pub fn push_pending(
     boot_id: &str,
     now: i64,
 ) -> String {
+    push_pending_with_meta(
+        res, class, peak_kib, stop_kib, owner_uid, boot_id, now, None, None, 0,
+    )
+}
+
+/// [`push_pending`] with scope metadata: repository, work id and process ceiling.
+#[allow(clippy::too_many_arguments)]
+pub fn push_pending_with_meta(
+    res: &mut Reservations,
+    class: &str,
+    peak_kib: u64,
+    stop_kib: u64,
+    owner_uid: u32,
+    boot_id: &str,
+    now: i64,
+    repo: Option<String>,
+    work_id: Option<String>,
+    tasks_max: u64,
+) -> String {
     let id = new_id();
     res.last_admitted_at = Some(now);
     res.items.push(Reservation {
@@ -369,6 +400,9 @@ pub fn push_pending(
         cgroup: None,
         cgroup_inode: None,
         armed_at: None,
+        repo,
+        work_id,
+        tasks_max,
     });
     id
 }
@@ -431,6 +465,53 @@ pub fn swap_peak_kib(dir: &Path) -> u64 {
         .ok()
         .and_then(|c| c.trim().parse::<u64>().ok())
         .map_or(0, |b| b.div_ceil(1024))
+}
+
+/// `pids.current` of a cgroup directory.
+pub fn pids_current(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join("pids.current"))
+        .ok()
+        .and_then(|c| c.trim().parse::<u64>().ok())
+}
+
+/// `pids.max` of a cgroup directory; `None` when absent, `"max"`, or unparseable.
+pub fn pids_max(dir: &Path) -> Option<u64> {
+    let c = std::fs::read_to_string(dir.join("pids.max")).ok()?;
+    let t = c.trim();
+    if t == "max" {
+        return None;
+    }
+    t.parse::<u64>().ok()
+}
+
+/// `pids.peak` of a cgroup directory.
+pub fn pids_peak(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join("pids.peak"))
+        .ok()
+        .and_then(|c| c.trim().parse::<u64>().ok())
+}
+
+/// The `max <N>` counter from `pids.events`; `None` when absent or no such line.
+pub fn pids_events_max(dir: &Path) -> Option<u64> {
+    let content = std::fs::read_to_string(dir.join("pids.events")).ok()?;
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("max") {
+            if let Some(v) = fields.next() {
+                let n = v.parse::<u64>().ok()?;
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// `memory.peak` of a cgroup directory in KiB (rounded up from bytes).
+pub fn memory_peak_kib(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join("memory.peak"))
+        .ok()
+        .and_then(|c| c.trim().parse::<u64>().ok())
+        .map(|bytes| bytes.div_ceil(1024))
 }
 
 /// `memory.current` of a cgroup directory in KiB.
@@ -561,6 +642,9 @@ mod tests {
             cgroup: None,
             cgroup_inode: None,
             armed_at: None,
+            repo: None,
+            work_id: None,
+            tasks_max: 0,
         }
     }
 
@@ -718,6 +802,66 @@ mod tests {
             "peek took {elapsed:?} while the lock was held"
         );
         handle.join().expect("writer");
+    }
+
+    #[test]
+    fn old_v2_without_scope_meta_defaults_cleanly() {
+        let text = r#"{"version":2,"boot_id":"b","reservations":[{"id":"x","class":"compile","peak_kib":1024,"stop_kib":0,"owner_uid":1000,"boot_id":"b","unit":"cida-admit-x.scope","granted_at":10,"state":"pending"}],"last_admitted_at":null}"#;
+        let got = Reservations::parse(text).expect("old v2 parses");
+        assert_eq!(got.items[0].repo, None);
+        assert_eq!(got.items[0].work_id, None);
+        assert_eq!(got.items[0].tasks_max, 0);
+    }
+
+    #[test]
+    fn scope_meta_round_trips() {
+        let mut r = pending("id1", 100, "boot-a");
+        r.repo = Some("example/repo".to_string());
+        r.work_id = Some("step-7".to_string());
+        r.tasks_max = 42;
+        let res = Reservations {
+            boot_id: "boot-a".to_string(),
+            last_admitted_at: None,
+            items: vec![r],
+        };
+        let again = Reservations::parse(&res.to_value().to_string()).expect("parse");
+        assert_eq!(again, res);
+        assert_eq!(again.items[0].repo.as_deref(), Some("example/repo"));
+        assert_eq!(again.items[0].work_id.as_deref(), Some("step-7"));
+        assert_eq!(again.items[0].tasks_max, 42);
+    }
+
+    #[test]
+    fn cgroup_pids_and_memory_peak_readers() {
+        let t = TempDir::new("pids");
+        let dir = t.path().to_path_buf();
+        assert_eq!(pids_current(&dir), None);
+        assert_eq!(pids_max(&dir), None);
+        assert_eq!(pids_peak(&dir), None);
+        assert_eq!(pids_events_max(&dir), None);
+        assert_eq!(memory_peak_kib(&dir), None);
+        std::fs::write(dir.join("pids.current"), "17\n").expect("w");
+        std::fs::write(dir.join("pids.peak"), "99\n").expect("w");
+        std::fs::write(dir.join("pids.events"), "oom_kill 0\n").expect("w");
+        assert_eq!(pids_current(&dir), Some(17));
+        assert_eq!(pids_peak(&dir), Some(99));
+        assert_eq!(pids_events_max(&dir), None);
+        std::fs::write(dir.join("pids.events"), "max 0\n").expect("w");
+        assert_eq!(pids_events_max(&dir), Some(0));
+        std::fs::write(dir.join("pids.events"), "max 17\n").expect("w");
+        assert_eq!(pids_events_max(&dir), Some(17));
+        std::fs::write(dir.join("pids.max"), "2500\n").expect("w");
+        assert_eq!(pids_max(&dir), Some(2500));
+        std::fs::write(dir.join("pids.max"), "max\n").expect("w");
+        assert_eq!(pids_max(&dir), None);
+        std::fs::write(dir.join("pids.current"), "bogus\n").expect("w");
+        assert_eq!(pids_current(&dir), None);
+        std::fs::write(dir.join("memory.peak"), "3145728\n").expect("w");
+        assert_eq!(memory_peak_kib(&dir), Some(3072));
+        std::fs::write(dir.join("memory.peak"), "1025\n").expect("w");
+        assert_eq!(memory_peak_kib(&dir), Some(2));
+        std::fs::write(dir.join("memory.peak"), "max\n").expect("w");
+        assert_eq!(memory_peak_kib(&dir), None);
     }
 
     #[test]

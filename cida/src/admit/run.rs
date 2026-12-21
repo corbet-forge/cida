@@ -223,7 +223,7 @@ fn run_scope_attempt(
         };
         let mut new_id: Option<String> = None;
         if decision.allow && decision.granted >= 1 {
-            new_id = Some(reservations::push_pending(
+            new_id = Some(reservations::push_pending_with_meta(
                 res,
                 &request.class,
                 decision.peak_kib,
@@ -231,6 +231,9 @@ fn run_scope_attempt(
                 owner_uid,
                 &boot_id,
                 now,
+                request.repo.clone(),
+                request.work_id.clone(),
+                settings.tasks_max,
             ));
         }
         let text = format_text(&snapshot, settings, request, &decision);
@@ -288,6 +291,9 @@ fn run_scope_attempt(
             "--property=MemoryHigh={}",
             stop_kib.saturating_mul(1024)
         ));
+    }
+    if settings.tasks_max > 0 {
+        cmd.arg(format!("--property=TasksMax={}", settings.tasks_max));
     }
     cmd.arg(&exe)
         .args(["admit", "enter", "--id", &id, "--state-dir"])
@@ -501,6 +507,18 @@ pub fn enter_scope(
             }
         });
     }
+    // (3c) Check `TasksMax` was applied. Unlike `stop_kib`, keep `tasks_max` on
+    // the reservation either way: the guard can still compare `pids.current`
+    // against it as a fallback.
+    let armed_tasks_max = reservations::with_reservations(state_dir, &boot_id, |res| {
+        res.find(id).map(|r| r.tasks_max).unwrap_or(0)
+    })
+    .unwrap_or(0);
+    if armed_tasks_max > 0 && !pids_max_applied(&dir, armed_tasks_max) {
+        eprintln!(
+            "cida admit enter: warning: pids.max is not applied to {unit} (pids controller not delegated?)"
+        );
+    }
     // (4) Spawn the command as a child with inherited stdio and wait.
     let code = match spawn_and_wait(command) {
         Ok(c) => c,
@@ -523,13 +541,14 @@ pub fn enter_scope(
         .saturating_add(swap_peak_kib)
         .max(committed_kib);
     if peak_kib > 0 {
-        let class = reservations::with_reservations(state_dir, &boot_id, |res| {
-            res.find(id).map(|r| r.class.clone())
+        let class_repo = reservations::with_reservations(state_dir, &boot_id, |res| {
+            res.find(id).map(|r| (r.class.clone(), r.repo.clone()))
         })
         .ok()
         .flatten();
-        if let Some(class) = class {
-            let _ = peaks::record_and_save(state_dir, &class, peak_kib, settings);
+        if let Some((class, repo)) = class_repo {
+            let _ =
+                peaks::record_and_save_for(state_dir, &class, repo.as_deref(), peak_kib, settings);
         }
     }
     let _ = reservations::remove_id(state_dir, &boot_id, id);
@@ -539,6 +558,11 @@ pub fn enter_scope(
 /// Whether `<dir>/memory.high` holds the stop threshold: a number equal to
 /// `stop_kib * 1024` rounded to the page size (any value within 4096 bytes of it).
 /// Absent, `max`, or a different number: not applied.
+/// Whether `<dir>/pids.max` parses as exactly `tasks_max`.
+fn pids_max_applied(dir: &Path, tasks_max: u64) -> bool {
+    reservations::pids_max(dir) == Some(tasks_max)
+}
+
 fn memory_high_applied(dir: &Path, stop_kib: u64) -> bool {
     let expected = stop_kib.saturating_mul(1024);
     let expected_page = expected.div_ceil(4096).saturating_mul(4096);
@@ -875,6 +899,9 @@ mod tests {
                     cgroup: None,
                     cgroup_inode: None,
                     armed_at: None,
+                    repo: None,
+                    work_id: None,
+                    tasks_max: 0,
                 }],
             },
         )
@@ -986,6 +1013,9 @@ mod tests {
                     cgroup: None,
                     cgroup_inode: None,
                     armed_at: None,
+                    repo: None,
+                    work_id: None,
+                    tasks_max: 0,
                 }],
             },
         )
@@ -1074,6 +1104,9 @@ mod tests {
                     cgroup: None,
                     cgroup_inode: None,
                     armed_at: None,
+                    repo: None,
+                    work_id: None,
+                    tasks_max: 0,
                 }],
             },
         )
@@ -1156,5 +1189,127 @@ mod tests {
         std::fs::write(t.join("memory.high"), "104857600\n").expect("w");
         assert!(!memory_high_applied(&t, 1024));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn pids_max_applied_cases() {
+        let t = std::env::temp_dir().join(format!("cida-admit-pids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).expect("mkdir");
+        assert!(!pids_max_applied(&t, 2500));
+        std::fs::write(t.join("pids.max"), "max\n").expect("w");
+        assert!(!pids_max_applied(&t, 2500));
+        std::fs::write(t.join("pids.max"), "2500\n").expect("w");
+        assert!(pids_max_applied(&t, 2500));
+        std::fs::write(t.join("pids.max"), "42\n").expect("w");
+        assert!(!pids_max_applied(&t, 2500));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn enter_keeps_tasks_max_when_pids_max_not_applied() {
+        // pids.max is "max" (not delegated): enter warns (stderr, not asserted here)
+        // and must keep tasks_max on the reservation while the command runs.
+        let w = World::new("pidsnotapplied");
+        let id = "d".repeat(32);
+        let unit = reservations::unit_for(&id);
+        let cg = format!("/user.slice/user-1000.slice/{unit}");
+        let dir = w.cg_root.join("user.slice/user-1000.slice").join(&unit);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        reservations::save(
+            &w.state,
+            &reservations::Reservations {
+                boot_id: w.boot(),
+                last_admitted_at: None,
+                items: vec![reservations::Reservation {
+                    id: id.clone(),
+                    class: "compile".to_string(),
+                    peak_kib: 2048 * 1024,
+                    stop_kib: 0,
+                    owner_uid: w.uid(),
+                    boot_id: w.boot(),
+                    unit: unit.clone(),
+                    granted_at: 1000,
+                    state: ResState::Pending,
+                    invocation_id: None,
+                    cgroup: None,
+                    cgroup_inode: None,
+                    armed_at: None,
+                    repo: Some("example/repo".to_string()),
+                    work_id: Some("step-7".to_string()),
+                    tasks_max: 2500,
+                }],
+            },
+        )
+        .expect("save");
+        std::fs::write(w.proc_root.join("self/cgroup"), format!("0::{cg}\n")).expect("w");
+        let systemctl = w.root.join("systemctl-fake.sh");
+        std::fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nprop=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; prev=\"$a\"; done\ncase \"$prop\" in\nInvocationID) echo inv-1;;\nControlGroup) echo \"{cg}\";;\nActiveState) echo active;;\nesac\n"
+            ),
+        )
+        .expect("w");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        std::fs::write(dir.join("memory.stat"), "anon 1048576\nshmem 0\n").expect("w");
+        std::fs::write(dir.join("memory.peak"), "2097152\n").expect("w");
+        std::fs::write(dir.join("pids.max"), "max\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "3\n").expect("w");
+        let snapshot_out = w.root.join("mid-run.json");
+        let cmd_script = w.root.join("cmd.sh");
+        std::fs::write(
+            &cmd_script,
+            format!(
+                "#!/bin/sh\ncat \"{}\" > \"{}\"\n",
+                reservations::state_path(&w.state).display(),
+                snapshot_out.display()
+            ),
+        )
+        .expect("w");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cmd_script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let settings = Settings::default();
+        let code = enter_scope(
+            &id,
+            &w.state,
+            &w.proc_root,
+            &w.cg_root,
+            &systemctl.to_string_lossy(),
+            &settings,
+            &[cmd_script.to_string_lossy().into_owned()],
+        );
+        assert_eq!(code, 0);
+        let mid = std::fs::read_to_string(&snapshot_out).expect("mid-run snapshot");
+        let doc: serde_json::Value = serde_json::from_str(&mid).expect("json");
+        assert_eq!(
+            doc["reservations"][0]["tasks_max"],
+            serde_json::json!(2500),
+            "tasks_max must be kept when pids.max is not applied: {mid}"
+        );
+        assert_eq!(
+            doc["reservations"][0]["repo"],
+            serde_json::json!("example/repo")
+        );
+        assert_eq!(
+            doc["reservations"][0]["work_id"],
+            serde_json::json!("step-7")
+        );
+        // finished scope peak recorded under class and repo
+        let p = peaks::load(&w.state);
+        assert_eq!(p.classes["compile"].peaks_kib, vec![2048]);
+        assert_eq!(
+            p.repo_classes["example/repo"]["compile"].peaks_kib,
+            vec![2048]
+        );
     }
 }

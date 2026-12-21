@@ -895,6 +895,9 @@ mod tests {
                 cgroup: Some(cg.to_string()),
                 cgroup_inode: Some(inode),
                 armed_at: Some(1000),
+                repo: None,
+                work_id: None,
+                tasks_max: 0,
             }
         }
         fn facts_for(&self, res: &Reservation) -> UnitFacts {

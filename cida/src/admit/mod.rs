@@ -1885,7 +1885,7 @@ pub fn decide_and_reserve(
             now,
         );
         let id = if decision.allow && decision.granted >= 1 {
-            Some(reservations::push_pending(
+            Some(reservations::push_pending_with_meta(
                 res,
                 &request.class,
                 decision.peak_kib,
@@ -1893,6 +1893,9 @@ pub fn decide_and_reserve(
                 owner_uid,
                 boot_id,
                 now,
+                request.repo.clone(),
+                request.work_id.clone(),
+                settings.tasks_max,
             ))
         } else {
             None
@@ -2375,11 +2378,26 @@ fn list_main(args: &[String]) -> i32 {
                 }
             }
         };
+        let cg_dir = r
+            .cgroup
+            .as_deref()
+            .map(|cg| reservations::cgroup_dir(&cg_root, cg));
+        let optv = |v: Option<u64>| match v {
+            Some(n) => serde_json::json!(n),
+            None => serde_json::Value::Null,
+        };
+        let pids_current = cg_dir.as_deref().and_then(reservations::pids_current);
+        let pids_max = cg_dir.as_deref().and_then(reservations::pids_max);
         rows.push(serde_json::json!({
             "id": r.id, "class": r.class, "peak_kib": r.peak_kib, "stop_kib": r.stop_kib, "stoppable": r.stop_kib > 0,
             "granted_at": r.granted_at, "owner_uid": r.owner_uid, "boot_id": r.boot_id,
             "unit": r.unit, "invocation_id": r.invocation_id, "cgroup": r.cgroup,
             "cgroup_inode": r.cgroup_inode, "armed_at": r.armed_at,
+            "repo": r.repo, "work_id": r.work_id, "tasks_max": r.tasks_max,
+            "memory_current_kib": optv(cg_dir.as_deref().and_then(reservations::memory_current_kib)),
+            "memory_peak_kib": optv(cg_dir.as_deref().and_then(reservations::memory_peak_kib)),
+            "pids_current": optv(pids_current),
+            "pids_max": optv(pids_max),
             "state": state,
             "usage_kib": match usage { Some(u) => serde_json::json!(u), None => serde_json::Value::Null },
         }));
@@ -2393,14 +2411,27 @@ fn list_main(args: &[String]) -> i32 {
             } else {
                 ", not stoppable"
             };
+            let pids_text = match pids_current {
+                Some(cur) => match pids_max {
+                    Some(max) => format!(", pids {cur}/{max}"),
+                    None => format!(", pids {cur}"),
+                },
+                None => String::new(),
+            };
+            let repo_text = match &r.repo {
+                Some(repo) => format!(", repo {repo}"),
+                None => String::new(),
+            };
             print_line(&format!(
-                "{} {} {} {}{}{}",
+                "{} {} {} {}{}{}{}{}",
                 r.id,
                 r.class,
                 state,
                 format_gib(r.peak_kib),
                 usage_text,
-                stop_text
+                stop_text,
+                pids_text,
+                repo_text
             ));
         }
     }
@@ -3153,6 +3184,9 @@ mod tests {
                 cgroup: Some(cg),
                 cgroup_inode: None,
                 armed_at: Some(1000),
+                repo: None,
+                work_id: None,
+                tasks_max: 0,
             }],
         };
         // inside the growth window: peak - used = 0.5 GiB
@@ -3225,6 +3259,9 @@ mod tests {
                             cgroup: None,
                             cgroup_inode: None,
                             armed_at: None,
+                            repo: None,
+                            work_id: None,
+                            tasks_max: 0,
                         });
                         *admitted2.lock().expect("lock") += 1;
                     }
