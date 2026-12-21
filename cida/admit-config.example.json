@@ -25,7 +25,11 @@
     "compile": 4096,
     "review": 2048,
     "builder": 3072,
-    "reviewer": 2048
+    "reviewer": 2048,
+    "vm-windows": 16384,
+    "vm-macos": 8192,
+    "vm-bsd": 4096,
+    "vm-linux": 4096
   },
   "tasks_max": 2500,
   "guard_floor_mib": 10240,

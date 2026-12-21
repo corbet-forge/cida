@@ -23,7 +23,7 @@ use crate::admit::units::{SystemctlUnits, Units as _};
 use crate::admit::Request;
 use crate::admit::{
     cooldown_remaining, decide_with_reserved_and_cooldown, format_json, format_text,
-    is_transient_reason, resolve_peak, Settings,
+    is_transient_reason, resolve_peak, stop_kib_for, Settings,
 };
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -226,16 +226,7 @@ fn run_scope_attempt(
             res.last_admitted_at,
             now,
         );
-        let stop_kib = if settings
-            .stoppable_classes
-            .iter()
-            .any(|c| c == &request.class)
-        {
-            (decision.peak_kib as u128 * settings.stop_factor_percent as u128 / 100)
-                .min(u64::MAX as u128) as u64
-        } else {
-            0
-        };
+        let stop_kib = stop_kib_for(settings, &request.class, decision.peak_kib);
         let mut new_id: Option<String> = None;
         if decision.allow && decision.granted >= 1 {
             new_id = Some(reservations::push_pending_with_meta(

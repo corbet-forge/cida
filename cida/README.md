@@ -64,6 +64,8 @@ cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--r
 cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]
 cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--tasks-max <n>] -- <command> [args...]
 cida admit list [--json] [--state-dir <dir>] [--config <path>]
+cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]
+cida admit release --id <id> [--state-dir <dir>] [--config <path>]
 cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]
 cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]
 cida guard requeued [--json] [--state-dir <dir>]
@@ -269,6 +271,33 @@ matter: a caller passing `Request.cgroup = Some(<a slice path>)` gets the room o
 not of its own process cgroup; and an unmeasured class asked with `want = 1` per call is
 limited only by its reservation (the “alone” cap is per call) — a caller wanting “alone” for
 an unmeasured class asks once with `want = n`.
+
+### VM slots
+
+A caller that owns no cgroup of its own (a VM slot script starting guests on
+the host) asks the same gate with two commands instead of reading
+`/proc/meminfo` itself. A `vm-<os>` class peak is the guest's declared RAM:
+`--peak-mib` on the command line, or the host's `class_defaults_mib` entry
+(see [`admit-config.example.json`](admit-config.example.json): `vm-windows`
+16384, `vm-macos` 8192, `vm-bsd`/`vm-linux` 4096 MiB) when no measurement
+exists yet. Reserve before start and release when the slot is freed:
+
+```text
+$ cida admit reserve --class vm-windows --peak-mib 16384
+reserved <id> vm-windows 16777216
+$ cida admit release --id <id>
+released <id>
+```
+
+`reserve` decides and reserves under one lock (one decision path) and prints
+exactly one `reserved <id> <class> <peak_kib>` line on success (exit 0); a
+refusal prints the gate's reason line unchanged and exits 3 (the same code
+`admit run` uses for a refused attempt); usage errors exit 2. `release` is
+idempotent: an unknown id prints `released <id> (absent)` and still exits 0,
+which is the contract a slot script needs when a guest dies on its own. The
+reservation itself is the budget — the old 60 s backoff goes away, because
+the next reserve already sees the live reservations counted in. `--json`
+prints the gate's JSON verdict on refusal.
 
 ### run and enter: only what admit itself started
 

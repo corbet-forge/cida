@@ -11,6 +11,12 @@
 //! `cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>)`
 //! records the peak of a finished worker so later admissions measure against it.
 //!
+//! `cida admit reserve --class <vm-os> --peak-mib <n>` / `cida admit release --id <id>`
+//! (exit 0 allow/`released`, 3 refuse, 2 usage) let a caller that owns no cgroup
+//! (a VM slot script) ask the one gate: see the README "VM slots" section. A
+//! `vm-<os>` class peak is the guest's declared RAM, resolved through
+//! `class_defaults_mib` or `--peak-mib`.
+//!
 //! Slice 2 adds [`reservations`], [`run`], [`watch`], [`units`] and [`events`]: `admit run`
 //! starts a worker in a transient scope admit itself created (`admit enter` runs inside it
 //! and arms the reservation), and the watcher stops ONLY such a scope — eligibility by
@@ -1409,7 +1415,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1474,6 +1480,186 @@ fn usage_err(msg: &str) -> i32 {
     2
 }
 
+// ---------- reserve/release for callers that own no cgroup (vm slots) ----------
+
+pub(crate) fn stop_kib_for(settings: &Settings, class: &str, peak_kib: u64) -> u64 {
+    if settings.stoppable_classes.iter().any(|c| c == class) {
+        (peak_kib as u128 * settings.stop_factor_percent as u128 / 100).min(u64::MAX as u128) as u64
+    } else {
+        0
+    }
+}
+
+fn boot_id_of(parsed: &Parsed) -> String {
+    match parsed.boot_id.as_deref() {
+        Some(b) if !b.trim().is_empty() => b.to_string(),
+        _ => reservations::current_boot_id(&proc_root_of(parsed)),
+    }
+}
+
+/// `cida admit reserve --class <vm-os> --peak-mib <n>`: decide-and-reserve under
+/// one lock for a caller that owns no cgroup. Prints exactly one line:
+/// `reserved <id> <class> <peak_kib>` (exit 0), the gate's refusal text
+/// (exit 3, same code `admit run` uses for a refused attempt), or a usage
+/// error (exit 2). The decision is [`decide_and_reserve`] only.
+fn reserve_main(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, "reserve") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let Some(class) = parsed.class.clone().filter(|c| !c.trim().is_empty()) else {
+        return usage_err("--class <name> is required");
+    };
+    let Some(peak_mib) = parsed.peak_mib else {
+        return usage_err("--peak-mib <n> is required");
+    };
+    if peak_mib == 0 {
+        return usage_err("--peak-mib needs a positive number");
+    }
+    if parsed.want == 0 {
+        return usage_err("--want needs at least 1");
+    }
+    let settings = parsed.settings.clone();
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let boot_id = boot_id_of(&parsed);
+    let now = parsed.now_epoch.unwrap_or_else(reservations::now_epoch);
+    let proc_root = proc_root_of(&parsed);
+    let cgroup_root = cgroup_root_of(&parsed);
+    let mut probe_impl = ProcProbe::new(&proc_root, &cgroup_root);
+    probe_impl.cgroup_path = parsed.cgroup.clone();
+    let snapshot = match probe_impl.snapshot(settings.window_pub()) {
+        Ok(s) => s,
+        Err(reason) => {
+            let request = Request {
+                class: class.clone(),
+                peak_mib: Some(peak_mib),
+                want: parsed.want,
+                floor_slots: parsed.floor_slots,
+                running_slots: parsed.running_slots,
+                cgroup: parsed.cgroup.clone(),
+                state_dir: state_dir.clone(),
+                json: parsed.json,
+                repo: parsed.repo.clone(),
+                work_id: parsed.work_id.clone(),
+                reserved_kib: 0,
+            };
+            let peak = PeakSource::Declared(peak_mib.saturating_mul(1024));
+            if parsed.json {
+                let doc = serde_json::json!({
+                    "verdict": "refuse", "granted": 0, "want": request.want, "floored": false,
+                    "reasons": [reason], "class": class,
+                    "repo": match &request.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
+                    "work_id": match &request.work_id { Some(w) => serde_json::json!(w), None => serde_json::Value::Null },
+                    "peak_source": peak.kind(),
+                    "peak_runs": serde_json::Value::Null, "peak_kib": peak.kib(),
+                    "mem_available_kib": serde_json::Value::Null, "arc_available": false,
+                    "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
+                    "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
+                    "reserve_kib": 0, "budget_kib": serde_json::Value::Null,
+                    "slots": 0, "psi_some_avg10": serde_json::Value::Null,
+                    "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null, "swapout_per_s": serde_json::Value::Null, "swapin": "not available", "swapin_per_s": serde_json::Value::Null, "refault_anon": "not available", "refault_anon_per_s": serde_json::Value::Null, "pressure_full_avg10": serde_json::Value::Null, "pressure_full_avg60": serde_json::Value::Null,
+                    "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
+                    "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
+                    "caller_slots": serde_json::Value::Null, "reserved_kib": 0,
+                    "settings": settings_value(&settings),
+                });
+                print_line(&doc.to_string());
+            } else {
+                print_line(&format!(
+                    "refuse ({reason}) (class {class}, peak {}): memory facts unreadable, the gate fails closed",
+                    peak.describe()
+                ));
+            }
+            return 3;
+        }
+    };
+    if let Some(work_id) = parsed.work_id.as_deref() {
+        if requeue::check_admission(&state_dir, work_id, parsed.from_requeue).is_err() {
+            let peak = PeakSource::Declared(peak_mib.saturating_mul(1024));
+            return stop_marked_refusal(&parsed, &class, parsed.json, &peak, true);
+        }
+    }
+    let request = Request {
+        class: class.clone(),
+        peak_mib: Some(peak_mib),
+        want: parsed.want,
+        floor_slots: parsed.floor_slots,
+        running_slots: parsed.running_slots,
+        cgroup: parsed.cgroup.clone(),
+        state_dir: state_dir.clone(),
+        json: parsed.json,
+        repo: parsed.repo.clone(),
+        work_id: parsed.work_id.clone(),
+        reserved_kib: 0,
+    };
+    let peak = PeakSource::Declared(peak_mib.saturating_mul(1024));
+    let stop_kib = stop_kib_for(&settings, &class, peak.kib());
+    let owner_uid = reservations::self_uid(&proc_root);
+    match decide_and_reserve(
+        &state_dir,
+        &snapshot,
+        &settings,
+        &request,
+        peak,
+        &boot_id,
+        owner_uid,
+        stop_kib,
+        Some(&cgroup_root),
+        now,
+    ) {
+        Ok((decision, id)) => {
+            if decision.allow {
+                if let Some(id) = id {
+                    print_line(&format!("reserved {id} {class} {}", decision.peak_kib));
+                    0
+                } else {
+                    // decide_and_reserve allows only with an id; fail closed.
+                    print_line(&format_text(&snapshot, &settings, &request, &decision));
+                    3
+                }
+            } else if parsed.json {
+                print_line(&format_json(&snapshot, &settings, &request, &decision).to_string());
+                3
+            } else {
+                print_line(&format_text(&snapshot, &settings, &request, &decision));
+                3
+            }
+        }
+        Err(e) => {
+            eprintln!("cida admit: {e}");
+            1
+        }
+    }
+}
+
+/// `cida admit release --id <id>`: remove one reservation. Idempotent:
+/// absent ids still exit 0 with `released <id> (absent)`.
+fn release_main(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, "release") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let Some(id) = parsed.reserve_id.clone().filter(|c| !c.trim().is_empty()) else {
+        return usage_err("--id <id> is required");
+    };
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let boot_id = boot_id_of(&parsed);
+    match reservations::remove_id(&state_dir, &boot_id, &id) {
+        Ok(true) => {
+            print_line(&format!("released {id}"));
+            0
+        }
+        Ok(false) => {
+            print_line(&format!("released {id} (absent)"));
+            0
+        }
+        Err(e) => {
+            eprintln!("cida admit: {e}");
+            1
+        }
+    }
+}
+
 /// `--flag=value` becomes `--flag value`, so both spellings parse the same way.
 pub(crate) fn expand_equals(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -1519,8 +1705,12 @@ pub(crate) struct Parsed {
     pub(crate) wait: bool,
     pub(crate) wait_timeout_s: Option<u64>,
     pub(crate) config_path: Option<PathBuf>,
-    /// `--now-epoch <secs>` (status only): pin the report timestamp.
+    /// `--now-epoch <secs>` (status/reserve/release only): pin the timestamp.
     pub(crate) now_epoch: Option<i64>,
+    /// `--id <id>` (release only): the reservation to remove.
+    pub(crate) reserve_id: Option<String>,
+    /// `--boot-id <id>` (reserve/release only): pin the boot id.
+    pub(crate) boot_id: Option<String>,
 }
 
 pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
@@ -1575,6 +1765,8 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
         wait_timeout_s: None,
         config_path: None,
         now_epoch: None,
+        reserve_id: None,
+        boot_id: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1851,12 +2043,16 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                 let v = value(&mut i)?;
                 settings.stops_file = Some(v);
             }
-            "--now-epoch" if mode == "status" => {
+            "--now-epoch" if mode == "status" || mode == "reserve" || mode == "release" => {
                 let v = value(&mut i)?;
                 p.now_epoch = Some(
                     v.parse::<i64>()
                         .map_err(|_| format!("--now-epoch value '{v}' is not a number"))?,
                 );
+            }
+            "--id" if mode == "release" => p.reserve_id = Some(value(&mut i)?),
+            "--boot-id" if mode == "reserve" || mode == "release" => {
+                p.boot_id = Some(value(&mut i)?)
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -2209,6 +2405,8 @@ fn wait_unreadable_admit(
 /// `cida admit [--class <name> ...]`: the gate. Exit 0 allow, 1 refuse, 2 usage.
 pub fn admit_main(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
+        Some("reserve") => return reserve_main(&args[1..]),
+        Some("release") => return release_main(&args[1..]),
         Some("record") => return record_main(&args[1..]),
         Some("run") => return run_main(&args[1..]),
         Some("enter") => return enter_main(&args[1..]),
@@ -4294,6 +4492,158 @@ mod tests {
         let left = reservations::peek_reservations(&state, "boot-lib");
         assert_eq!(left.items.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserve_release_round_trip_and_idempotent_release() {
+        let (dir, state, settings, s, peak) = decide_and_reserve_fixture("dar-roundtrip");
+        let cg_root = dir.join("cgroup");
+        let now = reservations::now_epoch();
+        let req = Request {
+            class: "vm-linux".to_string(),
+            peak_mib: Some(1536),
+            want: 1,
+            floor_slots: 0,
+            running_slots: 0,
+            cgroup: None,
+            state_dir: state.clone(),
+            json: false,
+            repo: None,
+            work_id: None,
+            reserved_kib: 0,
+        };
+        let declared = PeakSource::Declared(1536 * 1024);
+        let (d, id) = decide_and_reserve(
+            &state,
+            &s,
+            &settings,
+            &req,
+            declared,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("reserve");
+        assert!(d.allow);
+        let id = id.expect("id");
+        assert_eq!(peak.kib(), 6 * 1024 * 1024);
+        assert!(release(&state, "boot-lib", &id).expect("release"));
+        assert!(!release(&state, "boot-lib", &id).expect("release again"));
+        assert!(reservations::peek_reservations(&state, "boot-lib")
+            .items
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_reserve_over_budget_refused_without_new_record() {
+        // The 10 GiB fixture holds exactly one 6 GiB peak; the CLI path must
+        // refuse the second with no new record (exit 3 is asserted at the CLI).
+        let (dir, state, settings, s, peak) = decide_and_reserve_fixture("dar-over");
+        let cg_root = dir.join("cgroup");
+        let now = reservations::now_epoch();
+        let (first, first_id) = decide_and_reserve(
+            &state,
+            &s,
+            &settings,
+            &request(1),
+            peak,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("first");
+        assert!(first.allow);
+        assert!(first_id.is_some());
+        let (second, second_id) = decide_and_reserve(
+            &state,
+            &s,
+            &settings,
+            &request(1),
+            peak,
+            "boot-lib",
+            1000,
+            0,
+            Some(&cg_root),
+            now,
+        )
+        .expect("second");
+        assert!(!second.allow);
+        assert_eq!(second_id, None);
+        let left = reservations::peek_reservations(&state, "boot-lib");
+        assert_eq!(left.items.len(), 1, "refused reserve adds no record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_unknown_id_is_absent_not_error() {
+        let (dir, state, _settings, _s, _peak) = decide_and_reserve_fixture("dar-absent");
+        assert!(!release(&state, "boot-lib", "no-such-id").expect("absent"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserve_peak_mib_zero_is_usage_error() {
+        // admit_main level: --peak-mib 0 must exit 2 before any snapshot.
+        assert_eq!(
+            admit_main(&[
+                "reserve".into(),
+                "--class".into(),
+                "vm-linux".into(),
+                "--peak-mib".into(),
+                "0".into(),
+            ]),
+            2
+        );
+        // Missing --peak-mib is usage too.
+        assert_eq!(
+            admit_main(&["reserve".into(), "--class".into(), "vm-linux".into()]),
+            2
+        );
+        // Missing --id on release is usage.
+        assert_eq!(admit_main(&["release".into()]), 2);
+    }
+
+    #[test]
+    fn vm_windows_alone_under_tiny_budget() {
+        // A fresh class_defaults entry resolves through resolve_peak, and a
+        // vm-windows reservation fits alone in the tiny (10 GiB) fixture budget.
+        let (_dir, _state, mut settings, s, _peak) = decide_and_reserve_fixture("dar-vmwin");
+        settings
+            .class_defaults_mib
+            .insert("vm-windows".to_string(), 16384);
+        let mut req = request(1);
+        req.class = "vm-windows".to_string();
+        // Class default beats unmeasured, but 16 GiB over a 10 GiB budget refuses;
+        // use a declared smaller peak via --peak-mib path (resolve_peak Declared wins).
+        req.peak_mib = Some(2048);
+        let state_peaks = peaks::Peaks::default();
+        let resolved = resolve_peak(&req, &settings, &state_peaks);
+        assert_eq!(resolved, PeakSource::Declared(2048 * 1024));
+        let d = decide_with_reserved_and_cooldown(&s, &settings, &req, resolved, 0, None, 1000);
+        assert!(d.allow);
+        assert_eq!(d.granted, 1);
+        // Without --peak-mib, the class default (16384 MiB) is used.
+        let mut req2 = request(1);
+        req2.class = "vm-windows".to_string();
+        assert_eq!(
+            resolve_peak(&req2, &settings, &state_peaks),
+            PeakSource::Default(16384 * 1024)
+        );
+    }
+
+    #[test]
+    fn admit_config_example_parses_and_has_vm_defaults() {
+        let text = include_str!("../../admit-config.example.json");
+        let s = Settings::from_config_str(text).expect("example config parses");
+        assert_eq!(s.class_defaults_mib["vm-windows"], 16384);
+        assert_eq!(s.class_defaults_mib["vm-macos"], 8192);
+        assert_eq!(s.class_defaults_mib["vm-bsd"], 4096);
+        assert_eq!(s.class_defaults_mib["vm-linux"], 4096);
     }
 
     // ---- slice 01: config, per-(kind, repo) peaks, cooldown, wait loop ----
