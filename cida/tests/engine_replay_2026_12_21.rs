@@ -587,6 +587,7 @@ default_allowance_mib = 1024
 [executors.order]
 zones = ["private", "unzoned"]
 command = ["{}"]
+max_slices = 8
 allowance_mib = 512
 
 [executors.attempt]

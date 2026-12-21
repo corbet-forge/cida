@@ -788,6 +788,7 @@ pub fn build_single_successor(
                     title: format!("replan smaller: {target_slice}"),
                     plan_empty: false,
                     commissioned_slices: Vec::new(),
+                    slice_bound: None,
                     replan_of: Some(target_slice),
                     // Inherited through the parent order (see `order_requires_other_maker`).
                     require_other_maker: false,

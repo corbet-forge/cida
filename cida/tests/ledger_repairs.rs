@@ -1329,3 +1329,64 @@ fn a_landing_that_arrives_for_a_superseded_slice_stays_on_its_record() {
     assert!(why.contains("reached-main"), "{why}");
     assert!(l.reconcile(7).unwrap().is_empty());
 }
+
+#[test]
+fn only_a_slice_can_be_waited_for() {
+    let l = Ledger::open(dir("after-order"));
+    let order = l.add_order("o/r", "t", None, 1).unwrap();
+    let first = slice(&l, "o/r", &[], Some("b0"));
+    let attempt = l.commission_attempt(&first.id, 2).unwrap();
+    for wrong in [&order.id, &attempt.id] {
+        let added = l.add_slice(
+            "o/r",
+            "t",
+            None,
+            None,
+            std::slice::from_ref(wrong),
+            None,
+            None,
+            CLASS,
+            3,
+        );
+        assert!(
+            matches!(added, Err(LedgerError::InvalidInput(_))),
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_lease_is_handed_over_only_from_a_holder_that_is_gone_and_never_for_a_dropped_slice() {
+    let l = Ledger::open(dir("hand-over"));
+    let s = slice(&l, "o/r", &[], Some("b0"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let now = cida::ledger::current_epoch();
+    let me = std::process::id();
+    l.acquire_lease(&attempt.id, "old:1", me, 600, now).unwrap();
+    // Another holder whose process lives keeps its job.
+    let taken = l.adopt_lease(&attempt.id, "other:1", "new:1", me, 600, now);
+    assert!(
+        matches!(taken, Err(LedgerError::LeaseMismatch { .. })),
+        "{taken:?}"
+    );
+    l.hold(&s.id, "wait", None, None, now).unwrap();
+    let adopted = l
+        .adopt_lease(&attempt.id, "old:1", "new:1", me, 600, now)
+        .unwrap();
+    assert_eq!(adopted.state, ItemState::Running);
+    assert_eq!(adopted.lease.unwrap().holder, "new:1");
+    l.record_outcome(
+        &s.id,
+        Outcome::Abandoned {
+            reason: "no".into(),
+            by: "owner".into(),
+        },
+        now,
+    )
+    .unwrap();
+    let dropped = l.adopt_lease(&attempt.id, "new:1", "new:2", me, 600, now);
+    assert!(
+        matches!(dropped, Err(LedgerError::InvalidTransition(_))),
+        "{dropped:?}"
+    );
+}

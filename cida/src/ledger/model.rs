@@ -365,6 +365,9 @@ pub struct OrderDetails {
     pub title: String,
     pub plan_empty: bool,
     pub commissioned_slices: Vec<String>,
+    /// The most slices that may be added to this order; set before its planner is started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_bound: Option<u32>,
     /// When set, this order was created to replan a slice into smaller slices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replan_of: Option<String>,

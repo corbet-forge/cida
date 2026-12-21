@@ -133,6 +133,9 @@ pub struct KindExecutor {
     /// Initial startup memory allowance in MiB before measured peaks exist.
     #[serde(default)]
     pub allowance_mib: Option<u64>,
+    /// For `order` only, and required there: the most slices its planner may add to one order.
+    #[serde(default)]
+    pub max_slices: Option<u32>,
     /// Optional per-kind `TasksMax` override for systemd scopes.
     #[serde(default)]
     pub tasks_max: Option<u64>,
@@ -341,6 +344,29 @@ impl ExecutorConfig {
                 return Err(format!(
                     "executors.{kind_name}.command must have a non-empty program"
                 ));
+            }
+            match (kind_name.as_str(), exec.max_slices) {
+                ("order", None | Some(0)) => {
+                    return Err(
+                        "executors.order needs max_slices: a planner without a bound on the \
+                         slices it adds can run without end"
+                            .to_string(),
+                    );
+                }
+                ("order", Some(_)) | (_, None) => {}
+                (_, Some(_)) => {
+                    return Err(format!(
+                        "executors.{kind_name}.max_slices is for executors.order only"
+                    ));
+                }
+            }
+            if kind_name == "slice" {
+                return Err(
+                    "executors.slice: no result of a slice run can be recorded, so it would be \
+                     started again for ever; a slice is worked by its attempt, review, check and \
+                     landing"
+                        .to_string(),
+                );
             }
             if exec.allowance_mib == Some(0) {
                 return Err(format!(

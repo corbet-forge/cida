@@ -80,7 +80,11 @@ impl H {
             let f = self.p(&format!("bin/{k}.sh"));
             fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
             test_exe::make_executable(&f);
-            t += &format!("[executors.{k}]\nzones = [\"private\"]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
+            let zones = if *k == "order" { "\"private\", \"unzoned\"" } else { "\"private\"" };
+            t += &format!("[executors.{k}]\nzones = [{zones}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
+            if *k == "order" {
+                t += "max_slices = 3\n";
+            }
         }
         let c = self.p("ex.toml");
         fs::write(&c, t).unwrap();
@@ -755,4 +759,184 @@ fn a_reviewer_that_always_says_fix_ends_in_a_hold_and_an_event() {
     assert_eq!(h.n("runs-attempt"), 7);
     assert_eq!(h.l().get(&s.id).unwrap().unwrap().state, ItemState::Held);
     assert!(st.faults > 0, "held in silence");
+}
+
+impl H {
+    fn wait_lines(&self, f: &str, lines: usize) {
+        let t = Instant::now();
+        while self.n(f) < lines {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "no {lines} lines in {f}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// Kill every process of the journalled jobs, as a crash of the machine would.
+    fn kill_jobs(&self) {
+        for entry in fs::read_dir(self.p("ledger/jobs")).unwrap().flatten() {
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            let pid = fs::read_to_string(record["pid_file"].as_str().unwrap()).unwrap();
+            let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap();
+            let group = stat
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .to_string();
+            assert!(Command::new("kill")
+                .args(["-KILL", "--", &format!("-{group}")])
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+    fn rounds(&self, slice: &str) -> u32 {
+        match self.l().get(slice).unwrap().unwrap().details {
+            ItemDetails::Slice(details) => details.repair_rounds,
+            _ => panic!("{slice} is not a slice"),
+        }
+    }
+}
+
+/// A hold lets a run finish. A restart of the dispatcher must not turn it into a kill, or drop a
+/// result that is already there.
+#[test]
+fn a_hold_then_a_restart_keeps_the_build_and_holds_only_what_follows() {
+    for case in ["still running", "ended meanwhile", "lease taken back"] {
+        let h = H::new("hold-restart");
+        let s = h.slice("o/r");
+        let build = format!("{FULL}{PASS}");
+        let c = h.cfg("", &[("attempt", &build, 30), ("review", LAND, 30)]);
+        let mut d = h.bin(&c, 4000);
+        h.wait("built");
+        let now = cida::ledger::current_epoch;
+        h.l().hold(&s.id, "wait", None, None, now()).unwrap();
+        kill(&mut d, "-KILL");
+        match case {
+            "ended meanwhile" => {
+                h.wait_lines("built", 2);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            "lease taken back" => {
+                let report = h.l().reconcile(now()).unwrap();
+                assert_eq!(report.reclaimed_dead_pid.len(), 1, "{report:?}");
+            }
+            _ => {}
+        }
+        h.run(&c, 100);
+        let state = h.l().snapshot().unwrap();
+        let of = |kind: ItemKind| state.items.values().find(|i| i.kind == kind);
+        assert_eq!(
+            (h.n("runs-attempt"), h.n("built"), h.n("runs-review")),
+            (1, 2, 0),
+            "{case}"
+        );
+        assert!(
+            matches!(
+                of(ItemKind::Attempt).unwrap().outcome,
+                Some(Outcome::Passed { .. })
+            ),
+            "{case}: {:?}",
+            of(ItemKind::Attempt)
+        );
+        assert_eq!(
+            of(ItemKind::Review).unwrap().state,
+            ItemState::Held,
+            "{case}"
+        );
+        h.l().unhold(&s.id, now()).unwrap();
+        h.run(&c, 60);
+        assert_eq!(h.n("runs-review"), 1, "{case}");
+    }
+}
+
+/// A run that leaves no result is a run all the same, also across restarts.
+#[test]
+fn runs_that_die_without_a_result_count_and_end_held() {
+    let h = H::new("lost");
+    let s = h.slice("o/r");
+    let c = h.cfg("repair_rounds_max = 2", &[("attempt", "sleep 30", 60)]);
+    for run in 1..=3 {
+        let mut d = h.bin(&c, 4000);
+        h.wait_lines("runs-attempt", run);
+        kill(&mut d, "-KILL");
+        h.kill_jobs();
+    }
+    h.run(&c, 60);
+    assert_eq!((h.n("runs-attempt"), h.rounds(&s.id)), (3, 2));
+    let slice = h.l().get(&s.id).unwrap().unwrap();
+    assert!(
+        slice
+            .hold
+            .as_ref()
+            .is_some_and(|x| x.cause == HoldCause::RepairBound),
+        "{slice:?}"
+    );
+}
+
+/// The record is written before the job is started: one without a started job counts nothing.
+#[test]
+fn a_job_that_was_never_started_counts_nothing() {
+    let h = H::new("unstarted");
+    let s = h.slice("o/r");
+    let attempt = h.l().commission_attempt(&s.id, 1).unwrap();
+    h.l()
+        .acquire_lease(&attempt.id, "t:9", 0, 600, cida::ledger::current_epoch())
+        .unwrap();
+    fs::create_dir_all(h.p("ledger/jobs")).unwrap();
+    let never = h.p("never");
+    let record = serde_json::json!({
+        "item_id": attempt.id, "holder": "t:9", "reservation_id": "none", "unit": "none",
+        "scoped": false, "result_file": never, "peak_file": never, "exit_file": never,
+        "pid_file": never, "started_epoch": 1,
+    });
+    fs::write(
+        h.p(&format!("ledger/jobs/{}.json", attempt.id)),
+        record.to_string(),
+    )
+    .unwrap();
+    let c = h.cfg("", &[("attempt", PASS, 30)]);
+    h.run(&c, 40);
+    assert_eq!((h.n("runs-attempt"), h.rounds(&s.id)), (1, 0));
+}
+
+/// Each added slice is a change that starts the planner again: the bound ends that.
+#[test]
+fn a_planner_that_adds_a_slice_at_every_run_comes_to_an_end() {
+    let h = H::new("planner-bound");
+    let o = h.l().add_order("o/r", "t", None, 1).unwrap();
+    let add = format!(
+        r#"{} ledger add-slice --repo o/r --title s --order "$CIDA_ITEM_ID" --zone private --work-kind agentic-coding --state-dir "$CIDA_LEDGER_DIR" >/dev/null 2>&1 || echo refused >> $R/refused"#,
+        env!("CARGO_BIN_EXE_cida")
+    );
+    let c = h.cfg("", &[("order", &add, 30)]);
+    h.run(&c, 200);
+    assert_eq!((h.n("runs-order"), h.n("refused")), (4, 1));
+    let state = h.l().snapshot().unwrap();
+    let slices = state.items.values().filter(|i| i.kind == ItemKind::Slice);
+    assert_eq!(slices.count(), 3);
+    assert!(state.items[&o.id].state != ItemState::Terminal);
+}
+
+#[test]
+fn an_executor_that_cannot_be_bounded_is_refused() {
+    let h = H::new("config");
+    for (kind, extra, wanted) in [
+        ("slice", "", "executors.slice"),
+        ("order", "", "max_slices"),
+        ("attempt", "max_slices = 3\n", "max_slices"),
+    ] {
+        let c = h.p("refused.toml");
+        fs::write(
+            &c,
+            format!("[executors.{kind}]\ncommand = [\"true\"]\n{extra}"),
+        )
+        .unwrap();
+        let refused = ExecutorConfig::load(&c).unwrap_err().to_string();
+        assert!(refused.contains(wanted), "{kind}: {refused}");
+    }
 }

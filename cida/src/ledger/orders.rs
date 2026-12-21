@@ -35,7 +35,13 @@ fn is_below(state: &LedgerState, item: &WorkItem, id: &str) -> bool {
     for _ in 0..state.items.len() {
         match next {
             Some(o) if o == id => return true,
-            Some(o) => next = state.items.get(o).and_then(|i| i.order_id.as_deref()),
+            // An order that came from nowhere names itself.
+            Some(o) => {
+                next = state.items.get(o).and_then(|i| i.order_id.as_deref());
+                if next == Some(o) {
+                    break;
+                }
+            }
             None => break,
         }
     }
