@@ -1592,6 +1592,9 @@ fn apply_outcome_atomic(
     let mut upserts: BTreeMap<String, WorkItem> = BTreeMap::new();
     // A hold on the item applies to whatever follows it.
     let pending_hold = existing.hold.clone();
+    let stopped_run = pending_hold
+        .clone()
+        .filter(|_| existing.state == ItemState::Running);
     let mut item = existing;
     apply_outcome_fields_to_item(&mut item, &outcome, now);
     if let Some(pk) = peak_kib.filter(|&k| k > 0) {
@@ -1747,6 +1750,14 @@ fn apply_outcome_atomic(
             simulated.items.insert(item.id.clone(), item.clone());
             // Starting over is a round too: an executor that keeps giving up must not loop.
             if chain::release_ended_work(&mut simulated, &mut upserts, sid, now) {
+                // A stop order on the run that gave up stays with its slice.
+                let slice = simulated.items.get(sid).filter(|s| s.hold.is_none());
+                if let (Some(hold), Some(mut slice)) = (stopped_run, slice.cloned()) {
+                    slice.state = ItemState::Held;
+                    slice.hold = Some(hold);
+                    slice.updated_at = now;
+                    chain::store(&mut simulated, &mut upserts, slice);
+                }
                 let last = format!("abandoned on {}", item.id);
                 bound_reached = bounds::count_round(
                     &mut simulated,

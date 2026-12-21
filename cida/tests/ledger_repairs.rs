@@ -847,3 +847,15 @@ fn a_replan_nobody_works_on_shows_as_waiting_for_a_person() {
     );
     assert_eq!(status.engine.oldest_hold.unwrap().item, replan.id);
 }
+
+#[test]
+fn a_hold_on_a_run_that_gives_up_stays_with_the_slice() {
+    let l = Ledger::open(dir("held-gives-up"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    l.acquire_lease(&attempt.id, "w", 0, 60, 3).unwrap();
+    l.hold(&attempt.id, "stop", None, None, 3).unwrap();
+    l.record_outcome(&attempt.id, abandoned(), 4).unwrap();
+    assert_eq!(l.get(&s.id).unwrap().unwrap().state, ItemState::Held);
+    assert!(l.commission_attempt(&s.id, 5).is_err(), "started again");
+}
