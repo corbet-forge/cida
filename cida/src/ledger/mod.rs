@@ -1259,7 +1259,7 @@ impl Ledger {
             append_patch_locked(&self.dir, next_seq, &patch, loaded.repair_truncate_to)?;
             state.seq = next_seq;
             if loaded.log_entries_applied + 1 >= self.compact_threshold {
-                compact_locked(&self.dir, &state)?;
+                self.compact_after_append(&state);
             }
         }
 
@@ -1288,10 +1288,19 @@ impl Ledger {
             apply_patch(&mut state, &patch);
             state.seq = next_seq;
             if loaded.log_entries_applied + 1 >= self.compact_threshold {
-                compact_locked(&self.dir, &state)?;
+                self.compact_after_append(&state);
             }
         }
         Ok(result)
+    }
+
+    /// Compaction that follows a durable append. Its failure must not fail the write: a caller told
+    /// "error" would repeat it and create a duplicate. The log keeps every record until a later
+    /// compaction succeeds.
+    fn compact_after_append(&self, state: &LedgerState) {
+        if let Err(e) = compact_locked(&self.dir, state) {
+            eprintln!("cida ledger: compaction failed, the write is kept: {e}");
+        }
     }
 }
 
