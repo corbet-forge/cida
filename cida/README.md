@@ -614,7 +614,7 @@ to `ready` and repairs any missing successor idempotently.
 
 ```text
 cida ledger add-order --repo <org/repo> [--title <text>] [--id <id>] [--state-dir <dir>] [--json]
-cida ledger add-slice --repo <org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--state-dir <dir>] [--json]
+cida ledger add-slice --repo <org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--path <dir-or-file>]... [--state-dir <dir>] [--json]
 cida ledger show <item-id> [--state-dir <dir>] [--json]
 cida ledger list [--state <waiting|ready|running|held|terminal>] [--kind <kind>] [--repo <org/repo>] [--json]
 cida ledger why <item-id> [--state-dir <dir>] [--json]
@@ -642,6 +642,13 @@ and starts every ready item that fits until none fits:
   `[executors.slice]` is refused: a slice is worked by its attempt, review, check and landing.
 - **Publication**: only `landing` is serialized per repository; attempts, reviews, and checks of
   the same repository run side by side.
+- **Several slices of one repository**: a slice names what it changes (`add-slice --path`); while
+  one is being worked, another with an overlapping path is not started. A slice without a path
+  waits for nobody. When main moved under a reviewed change of our own builder, the landing
+  replays its commits on it without a session: the unchanged change keeps its verdict and is
+  checked again, a changed one is reviewed again, a conflict goes to a builder and counts as a
+  repair round. From the replay until that slice has landed, or is held, no other landing of the
+  repository runs. Commits that are not our builder's are never rewritten.
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
   dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
   `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).

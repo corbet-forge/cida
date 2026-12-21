@@ -203,6 +203,17 @@ impl Dispatcher {
             return Ok(());
         };
         let outcome = self.verified(&item, &exec, outcome);
+        // What our builder made from the target's main is ours to replay when main moves. A
+        // repair keeps what its slice already says: it starts from commits that were there.
+        if let (ItemDetails::Attempt(attempt), Outcome::Passed { .. }, Some(slice_id)) =
+            (&item.details, &outcome, &item.slice_id)
+        {
+            if attempt.start_commit.is_none() {
+                if let Err(e) = self.ledger.allow_rewrite(slice_id, now_epoch()) {
+                    eprintln!("cida run: cannot mark {slice_id} as ours: {e}");
+                }
+            }
+        }
         if let (ItemKind::Check, Some(suite)) = (job.kind, payload.and_then(|p| p.suite.as_ref())) {
             if let Err(e) = self.ledger.set_check_suite(&id, suite, now_epoch()) {
                 eprintln!("cida run: cannot record the suite of {id}: {e}");
@@ -291,7 +302,21 @@ impl Dispatcher {
 
     /// What a job claims, checked against the world before it is believed.
     fn verified(&self, item: &WorkItem, exec: &KindExecutor, outcome: Outcome) -> Outcome {
+        let slice = item
+            .slice_id
+            .as_deref()
+            .and_then(|id| self.ledger.get(id).ok().flatten());
+        let may_rewrite = matches!(
+            slice.map(|s| s.details),
+            Some(ItemDetails::Slice(sd)) if sd.may_rewrite
+        );
         match (&item.details, outcome) {
+            (ItemDetails::Landing(_), Outcome::Replayed { .. }) if !may_rewrite => {
+                Outcome::Refused {
+                    reason: RefusalReason::Conflict,
+                    log: "main moved, and these commits are not ours to rewrite".to_string(),
+                }
+            }
             (ItemDetails::Landing(landing), outcome) => {
                 let Some(landed) = &exec.landed else {
                     return outcome;

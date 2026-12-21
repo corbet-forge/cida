@@ -200,6 +200,7 @@ pub enum MappedOutcome {
     Landed,
     Queued,
     Refused(RefusalReason),
+    Replayed,
     Abandoned,
 }
 
@@ -223,7 +224,10 @@ impl MappedOutcome {
             ItemKind::Review => matches!(self, M::Land | M::Fix | M::Invalid | M::Abandoned),
             ItemKind::Check => matches!(self, M::Green | M::Red | M::Abandoned),
             ItemKind::Landing => {
-                matches!(self, M::Landed | M::Queued | M::Refused(_) | M::Abandoned)
+                matches!(
+                    self,
+                    M::Landed | M::Queued | M::Refused(_) | M::Replayed | M::Abandoned
+                )
             }
         }
     }
@@ -252,6 +256,7 @@ impl MappedOutcome {
             "refused:empty_repo" | "refused:empty-repo" => {
                 Ok(MappedOutcome::Refused(RefusalReason::EmptyRepo))
             }
+            "replayed" => Ok(MappedOutcome::Replayed),
             "abandoned" => Ok(MappedOutcome::Abandoned),
             other => Err(format!("unknown outcome mapping '{other}'")),
         }
@@ -429,6 +434,8 @@ pub struct ResultPayload {
     pub reviewer_session: Option<String>,
     pub reason: Option<String>,
     pub log: Option<String>,
+    /// Landing only, with `replayed`: "yes" when every commit's change stayed what it was.
+    pub identical: Option<String>,
     pub queue_ref: Option<String>,
     pub by: Option<String>,
     pub peak_kib: Option<u64>,
@@ -459,6 +466,11 @@ pub fn template_vars(
     let mut required_commits = String::new();
     let mut seed_empty_repo = String::from("false");
     let mut first_push = String::from("false");
+    // Whether the commits are our own builders', which a moved main may have rewritten.
+    let may_rewrite = match owning_slice.map(|s| &s.details) {
+        Some(ItemDetails::Slice(sd)) if sd.may_rewrite => "1",
+        _ => "0",
+    };
 
     if let Some(s) = owning_slice {
         if let ItemDetails::Slice(sd) = &s.details {
@@ -572,6 +584,7 @@ pub fn template_vars(
         ("brief", brief),
         ("seed_empty_repo", seed_empty_repo),
         ("first_push", first_push),
+        ("may_rewrite", may_rewrite.to_string()),
     ]
 }
 
@@ -906,6 +919,23 @@ pub fn resolve_execution_outcome(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("queue/{}", item.id));
             Ok(Outcome::Queued { queue_ref })
+        }
+        (ItemKind::Landing, MappedOutcome::Replayed) => {
+            let given = |v: Option<&String>| v.filter(|s| !s.trim().is_empty()).cloned();
+            match (
+                given(payload.and_then(|p| p.base_commit.as_ref())),
+                given(payload.and_then(|p| p.commit_id.as_ref())),
+            ) {
+                (Some(base_commit), Some(commit_id)) => Ok(Outcome::Replayed {
+                    base_commit,
+                    commit_id,
+                    identical: payload.and_then(|p| p.identical.as_deref()) == Some("yes"),
+                }),
+                _ => Ok(Outcome::Refused {
+                    reason: RefusalReason::Conflict,
+                    log: "replayed without base_commit or commit_id".to_string(),
+                }),
+            }
         }
         (ItemKind::Landing, MappedOutcome::Refused(reason)) => Ok(Outcome::Refused {
             reason,

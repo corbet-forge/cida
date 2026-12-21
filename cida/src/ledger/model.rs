@@ -278,6 +278,14 @@ pub enum Outcome {
     Red { log: String },
     /// Landing was refused for a specific reason.
     Refused { reason: RefusalReason, log: String },
+    /// The target moved under a reviewed change, which was replayed on it without a session.
+    Replayed {
+        /// The target's main it now stands on, and the new tip.
+        base_commit: String,
+        commit_id: String,
+        /// Every commit's change is the one that was reviewed.
+        identical: bool,
+    },
     /// Landing entered a merge/push queue and requires settlement follow-up.
     Queued { queue_ref: String },
     /// Explicitly abandoned with a mandatory reason and actor.
@@ -299,6 +307,7 @@ impl Outcome {
             Outcome::Green => "green",
             Outcome::Red { .. } => "red",
             Outcome::Refused { .. } => "refused",
+            Outcome::Replayed { .. } => "replayed",
             Outcome::Queued { .. } => "queued",
             Outcome::Abandoned { .. } => "abandoned",
         }
@@ -462,6 +471,13 @@ pub struct SliceDetails {
     pub latest_ref: Option<String>,
     #[serde(default)]
     pub superseded_by: Vec<String>,
+    /// The paths of the repository this slice works on; none when it was not said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Its commits were all made by our own builders, so they may be rewritten onto a moved
+    /// main. Anybody else's commits are never rewritten.
+    #[serde(default)]
+    pub may_rewrite: bool,
     /// The commit a landing of this slice still got onto main after it was superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_commit: Option<String>,
@@ -551,6 +567,9 @@ pub struct CheckDetails {
     pub suite: String,
     #[serde(default)]
     pub first_push: bool,
+    /// The reviewed range this one is an unchanged replay of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from: Option<CommitRange>,
 }
 
 /// Details specific to a `Landing` item.
@@ -570,6 +589,16 @@ pub struct LandingDetails {
     pub queue_ref: Option<String>,
     #[serde(default)]
     pub first_push: bool,
+    /// The reviewed range this one is an unchanged replay of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from: Option<CommitRange>,
+}
+
+/// A range of commits, `base..tip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRange {
+    pub base_commit: String,
+    pub tip_commit: String,
 }
 
 /// Kind-specific payload of a [`WorkItem`].

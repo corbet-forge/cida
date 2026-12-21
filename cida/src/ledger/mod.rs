@@ -6,6 +6,7 @@
 
 mod bounds;
 mod chain;
+pub(crate) use chain::path_holder;
 pub mod cli;
 mod graph;
 pub mod model;
@@ -384,12 +385,50 @@ impl Ledger {
         class: SliceClass,
         now: i64,
     ) -> Result<WorkItem, LedgerError> {
+        self.add_slice_on(
+            repo,
+            title,
+            order_id,
+            brief,
+            prerequisites,
+            base_commit,
+            explicit_id,
+            class,
+            &[],
+            now,
+        )
+    }
+
+    /// [`Ledger::add_slice`], naming the paths the slice works on: slices whose paths touch are
+    /// not built side by side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_slice_on(
+        &self,
+        repo: &str,
+        title: &str,
+        order_id: Option<&str>,
+        brief: Option<&str>,
+        prerequisites: &[String],
+        base_commit: Option<&str>,
+        explicit_id: Option<&str>,
+        class: SliceClass,
+        paths: &[String],
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
         if repo.trim().is_empty() {
             return Err(LedgerError::InvalidInput("repo must not be empty".into()));
         }
         if title.trim().is_empty() {
             return Err(LedgerError::InvalidInput("title must not be empty".into()));
         }
+        // The whole repository is the empty path.
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                let p = p.trim().trim_start_matches("./").trim_matches('/');
+                if p == "." { "" } else { p }.to_string()
+            })
+            .collect();
         self.mutate(|state| {
             let id = allocate_id(state, ItemKind::Slice, explicit_id)?;
 
@@ -495,6 +534,8 @@ impl Ledger {
                     latest_commit: None,
                     latest_ref: None,
                     superseded_by: Vec::new(),
+                    paths,
+                    may_rewrite: false,
                     landed_commit: None,
                     repair_rounds: 0,
                     zone: Some(class.zone),
@@ -661,6 +702,37 @@ impl Ledger {
         })
     }
 
+    /// Say that every commit of a slice is our own builders' work, so that it may be rewritten
+    /// onto a moved main. Only the engine says this, of what it built itself.
+    pub fn allow_rewrite(&self, slice_id: &str, now: i64) -> Result<(), LedgerError> {
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(slice_id)
+                .ok_or_else(|| LedgerError::NotFound(slice_id.to_string()))?
+                .clone();
+            let ItemDetails::Slice(sd) = &mut item.details else {
+                return Err(LedgerError::InvalidInput(format!(
+                    "{slice_id} is a {}, not a slice",
+                    item.kind
+                )));
+            };
+            let mut upserts = Vec::new();
+            if !sd.may_rewrite {
+                sd.may_rewrite = true;
+                item.updated_at = now;
+                upserts.push(item);
+            }
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts,
+                },
+                (),
+            ))
+        })
+    }
+
     /// Commission the initial `Attempt` for a `Ready` `Slice`, atomically marking the slice
     /// as waiting on that attempt.
     pub fn commission_attempt(&self, slice_id: &str, now: i64) -> Result<WorkItem, LedgerError> {
@@ -691,6 +763,12 @@ impl Ledger {
             if chain::unclassified(&slice) {
                 return Err(LedgerError::InvalidTransition(format!(
                     "slice {slice_id} has no zone or kind of work"
+                )));
+            }
+            if let Some(other) = chain::path_holder(state, &slice) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "slice {slice_id} waits: {} is working on the same paths",
+                    other.id
                 )));
             }
             let (tier, streak) = match &slice.details {
@@ -1270,6 +1348,9 @@ impl Ledger {
                         latest_commit: None,
                         latest_ref: None,
                         superseded_by: Vec::new(),
+                        // Left empty, they are taken from the slice that is replaced.
+                        paths: Vec::new(),
+                        may_rewrite: false,
                         landed_commit: None,
                         repair_rounds: 0,
                         zone: match &slice.details {
@@ -1772,6 +1853,16 @@ fn apply_outcome_atomic(
         }
     }
 
+    // Only our own builders' commits are ever rewritten.
+    if matches!(outcome, Outcome::Replayed { .. })
+        && !chain::owning_slice(state, &existing)
+            .is_some_and(|s| matches!(&s.details, ItemDetails::Slice(sd) if sd.may_rewrite))
+    {
+        return Err(LedgerError::InvalidTransition(format!(
+            "{id}: the commits of its slice are not ours to rewrite"
+        )));
+    }
+
     let trigger = classify_outcome(&existing, &outcome)?;
     let rule = lookup_rule(existing.kind, trigger).ok_or_else(|| {
         LedgerError::InvalidTransition(format!(
@@ -1997,6 +2088,21 @@ fn apply_outcome_atomic(
     }
 
     // Persist attempt commit metadata onto its owning slice as well.
+    if let Outcome::Replayed { commit_id, .. } = &outcome {
+        let slice = item
+            .slice_id
+            .as_deref()
+            .and_then(|s| simulated.items.get(s));
+        if let Some(mut slice) = slice.cloned() {
+            if let ItemDetails::Slice(sd) = &mut slice.details {
+                sd.latest_commit = Some(commit_id.clone());
+                sd.latest_ref = None;
+            }
+            slice.updated_at = now;
+            simulated.items.insert(slice.id.clone(), slice.clone());
+            upserts.insert(slice.id.clone(), slice);
+        }
+    }
     if item.kind == ItemKind::Attempt {
         if let Outcome::Passed {
             commit_id,

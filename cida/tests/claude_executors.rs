@@ -62,7 +62,11 @@ case ${STANDIN_MODE:-} in
       sleep 3
     fi ;;
 esac
-case $prompt in *"git rebase origin/main"*) git rebase -q origin/main ;; esac
+rebase=()
+[ "${STANDIN_MODE:-}" != resolve-conflicts ] || rebase=(-X theirs)
+case $prompt in *"git rebase origin/main"*) git rebase -q "${rebase[@]}" origin/main ;; esac
+# Sessions that run side by side are told apart by their slice.
+[ "${STANDIN_MODE:-}" != side-by-side ] || n=$CIDA_ITEM_SLICE_ID
 echo "work $n" > "work-$n.txt"
 git add "work-$n.txt"
 if [ "${STANDIN_MODE:-}" = steer-reviewer ]; then
@@ -481,22 +485,74 @@ fn red_check_is_repaired_with_the_log_and_then_lands() {
     assert!(rig.standin_file("prompt.2").contains("the-tests-broke"));
 }
 
-#[test]
-fn moved_main_refuses_the_landing_and_the_work_is_rebased() {
-    let mut rig = Rig::new("moved");
+/// While the first check runs, somebody else writes `file` on the forge.
+fn somebody_else_lands(rig: &mut Rig, file: &str) {
     let marker = rig.root.join("moved-once");
     let mover = rig.root.join("mover");
-    // While the first check runs, somebody else lands on the forge.
     rig.set(
         "CIDA_CHECK_CMD",
         &format!(
             "[ -f '{m}' ] && exit 0; touch '{m}'; git clone -q '{f}' '{c}' && cd '{c}' && \
-             echo other > other.txt && git add other.txt && git commit -qm 'somebody else' && git push -q origin HEAD:main",
+             echo other > {file} && git add {file} && git commit -qm 'somebody else' && git push -q origin HEAD:main",
             m = marker.display(),
             f = rig.forge().display(),
             c = mover.display()
         ),
     );
+}
+
+#[test]
+fn a_moved_main_is_replayed_without_a_session_and_checked_again() {
+    let mut rig = Rig::new("moved");
+    somebody_else_lands(&mut rig, "other.txt");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(
+        rig.main_log(),
+        ["work 1", "somebody else", "initial commit"]
+    );
+    let landings = rig.outcomes(ItemKind::Landing);
+    assert!(
+        matches!(
+            &landings[0],
+            Outcome::Replayed {
+                identical: true,
+                ..
+            }
+        ),
+        "{landings:?}"
+    );
+    assert_eq!(
+        (
+            rig.items(ItemKind::Attempt).len(),
+            rig.items(ItemKind::Review).len(),
+            rig.items(ItemKind::Check).len()
+        ),
+        (1, 1, 2)
+    );
+    // The record says what the checked range replays.
+    let reviewed = review_range(&rig.items(ItemKind::Review)[0]);
+    let ItemDetails::Check(again) = &rig.items(ItemKind::Check)[1].details else {
+        panic!("not a check");
+    };
+    let was = again.replayed_from.as_ref().expect("replayed_from");
+    assert_eq!((was.base_commit.clone(), was.tip_commit.clone()), reviewed);
+    assert_eq!(
+        (again.base_commit.clone().unwrap(), again.commit_id.clone()),
+        (
+            rig.git(&rig.forge(), &["rev-parse", "main~1"]),
+            rig.main_tip()
+        )
+    );
+}
+
+#[test]
+fn a_conflict_with_the_moved_main_goes_to_a_builder() {
+    let mut rig = Rig::new("conflict");
+    somebody_else_lands(&mut rig, "work-1.txt");
+    rig.set("STANDIN_MODE", "resolve-conflicts");
     let slice = rig.add_slice();
     rig.run();
 
@@ -520,6 +576,124 @@ fn moved_main_refuses_the_landing_and_the_work_is_rebased() {
     let somebody = rig.git(&rig.forge(), &["rev-parse", "main~2"]);
     let reviews = rig.items(ItemKind::Review);
     assert_eq!(review_range(&reviews[1]), (somebody, rig.main_tip()));
+}
+
+#[test]
+fn ten_slices_of_one_repository_are_each_built_and_reviewed_once() {
+    let mut rig = Rig::new("ten");
+    rig.set("STANDIN_MODE", "side-by-side");
+    let slices: Vec<String> = (0..10).map(|_| rig.add_slice()).collect();
+    let mut child = rig.spawn();
+    let deadline = Instant::now() + Duration::from_secs(400);
+    while child.try_wait().expect("wait").is_none() {
+        assert!(Instant::now() < deadline, "{}", rig.run_log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let ledger = rig.ledger();
+    for slice in &slices {
+        let outcome = ledger.get(slice).unwrap().unwrap().outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Landed { .. })),
+            "{slice}: {outcome:?}\n{}",
+            rig.run_log()
+        );
+    }
+    assert_eq!(
+        (
+            rig.items(ItemKind::Attempt).len(),
+            rig.items(ItemKind::Review).len(),
+            rig.main_log().len()
+        ),
+        (10, 10, 11),
+        "{}",
+        rig.run_log()
+    );
+    // One landing at a time, and nothing lands between a replay and its landing: no slice is
+    // replayed twice.
+    let replayed = rig
+        .outcomes(ItemKind::Landing)
+        .iter()
+        .filter(|o| {
+            matches!(
+                o,
+                Outcome::Replayed {
+                    identical: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(replayed <= 9, "{replayed}");
+}
+
+/// The landing script alone: main changes a line next to ours, or far from it.
+#[test]
+fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
+    let rig = Rig::new("replay-script");
+    let forge = rig.forge().display().to_string();
+    rig.git(&rig.root, &["clone", "-q", &forge, "author"]);
+    let author = rig.root.join("author");
+    let lines: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+    let write_line = |number: usize, text: &str| {
+        let mut now = lines.clone();
+        now[number - 1] = text.to_string();
+        fs::write(author.join("file"), now.join("\n") + "\n").expect("file");
+    };
+    let commit = |message: &str| {
+        rig.git(&author, &["add", "file"]);
+        rig.git(&author, &["commit", "-q", "-m", message]);
+        rig.git(&author, &["rev-parse", "HEAD"])
+    };
+    write_line(1, "1");
+    let base = commit("base");
+    rig.git(&author, &["push", "-q", "origin", "HEAD:main"]);
+    write_line(10, "ours");
+    let tip = commit("ours");
+    let keep = rig
+        .root
+        .join("work/keep/org/repo.git")
+        .display()
+        .to_string();
+    rig.git(&rig.root, &["init", "-q", "--bare", &keep]);
+    rig.git(&author, &["push", "-q", &keep, "HEAD:refs/cida/attempts/t"]);
+
+    let land = |may_rewrite: &str| {
+        let result = rig.root.join("landing-result.json");
+        let _ = fs::remove_file(&result);
+        let status = Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/landing.sh"))
+            .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .env("CIDA_ITEM_REPO", "org/repo")
+            .env("CIDA_ITEM_ID", "lnd-1")
+            .env("CIDA_ITEM_COMMIT_ID", &tip)
+            .env("CIDA_ITEM_BASE_COMMIT", &base)
+            .env("CIDA_ITEM_MAY_REWRITE", may_rewrite)
+            .env("CIDA_RESULT_FILE", &result)
+            .status()
+            .expect("script");
+        assert!(status.success());
+        fs::read_to_string(&result).expect("result")
+    };
+    let main_changes = |line: usize| {
+        rig.git(&author, &["reset", "-q", "--hard", &base]);
+        write_line(line, "theirs");
+        commit("theirs");
+        rig.git(&author, &["push", "-qf", "origin", "HEAD:main"]);
+    };
+
+    main_changes(25);
+    let said = land("0");
+    assert!(said.contains("\"conflict\""), "not ours: {said}");
+    let said = land("1");
+    assert!(said.contains("\"replayed\""), "{said}");
+    assert!(said.contains("\"identical\": \"yes\""), "{said}");
+    main_changes(12);
+    let said = land("1");
+    assert!(said.contains("\"identical\": \"no\""), "{said}");
+    main_changes(10);
+    let said = land("1");
+    assert!(said.contains("\"conflict\""), "{said}");
 }
 
 #[test]

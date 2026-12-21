@@ -1057,3 +1057,49 @@ fn a_job_over_its_size_is_stopped_when_memory_is_short() {
     assert_eq!((h.n("survived"), h.rounds(&s.id)), (0, 1));
     assert_eq!(h.events().matches("stopped_over_size").count(), 1);
 }
+
+/// The later of two slices on the same paths starts from the main that holds the earlier one.
+#[test]
+fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {
+    let h = H::new("paths");
+    let on_src = || {
+        h.l()
+            .add_slice_on(
+                "o/r",
+                "t",
+                None,
+                None,
+                &[],
+                Some("b0"),
+                None,
+                CLASS,
+                &["src".to_string()],
+                1,
+            )
+            .unwrap()
+    };
+    let (first, second) = (on_src(), on_src());
+    let note = |what: &str| format!("echo \"$CIDA_ITEM_SLICE_ID {what}\" >> $R/order\n");
+    let build = format!("{}sleep 0.3\n{PASS}", note("build"));
+    let land = note("land");
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", &build, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", &land, 30),
+        ],
+    );
+    h.run(&c, 200);
+    let order = fs::read_to_string(h.p("order")).unwrap();
+    assert_eq!(
+        order.lines().collect::<Vec<_>>(),
+        [
+            format!("{} build", first.id),
+            format!("{} land", first.id),
+            format!("{} build", second.id),
+            format!("{} land", second.id),
+        ]
+    );
+}

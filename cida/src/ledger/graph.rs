@@ -48,8 +48,24 @@ pub fn complete_successor(state: &LedgerState, succ: &mut WorkItem) {
     let Some(slice_id) = succ.slice_id.clone() else {
         return;
     };
+    let parent = succ.parent_id.as_deref().and_then(|id| state.items.get(id));
     match &mut succ.details {
         ItemDetails::Attempt(a) => a.required_commits = required_commits(state, &slice_id),
+        ItemDetails::Review(r)
+            if matches!(parent.map(|p| &p.details), Some(ItemDetails::Landing(_))) =>
+        {
+            let reviewed = match parent.map(|p| &p.details) {
+                Some(ItemDetails::Landing(l)) => l.review_id.as_deref(),
+                _ => None,
+            };
+            if let Some(ItemDetails::Review(old)) = reviewed
+                .and_then(|id| state.items.get(id))
+                .map(|i| &i.details)
+            {
+                r.builder_maker = old.builder_maker.clone();
+                r.builder_session = old.builder_session.clone();
+            }
+        }
         ItemDetails::Review(r) if r.base_commit == "EMPTY" => {
             if let Some(ItemDetails::Slice(sd)) = state.items.get(&slice_id).map(|s| &s.details) {
                 if let Some(base) = &sd.base_commit {

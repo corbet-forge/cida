@@ -30,6 +30,7 @@ use crate::dispatch::holds::{
     EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, ReasonClassTracker, SelfCheckTracker,
 };
 use crate::ledger::model::{ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem};
+use crate::ledger::path_holder;
 use crate::ledger::{measured_peak_for, Ledger};
 use jobs::JobRecord;
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -352,6 +353,8 @@ impl Dispatcher {
                     if item.kind == ItemKind::Order
                         && self.memory.planned.get(&item.id)
                             == Some(&adopt::order_signature(&state, item)) => {}
+                // One that waits for another slice's paths cannot start by itself.
+                ItemState::Ready if path_holder(&state, item).is_some() => {}
                 ItemState::Ready
                     if item.kind == ItemKind::Slice
                         || self.opts.config.executor_for(item.kind).is_some() =>
@@ -496,6 +499,30 @@ impl Dispatcher {
                     .or_insert_with(|| item.id.clone());
             }
         }
+        // A replayed change keeps its repository's main until it has landed: anything else that
+        // landed now would only move main under it again. The oldest one, should there be two.
+        let mut replaying: HashMap<String, (u64, String)> = HashMap::new();
+        for item in state.items.values() {
+            let replayed = match &item.details {
+                ItemDetails::Check(check) => check.replayed_from.is_some(),
+                ItemDetails::Landing(landing) => landing.replayed_from.is_some(),
+                _ => false,
+            };
+            if !replayed || matches!(item.state, ItemState::Terminal | ItemState::Held) {
+                continue;
+            }
+            let Some(slice) = &item.slice_id else {
+                continue;
+            };
+            let number = slice.rsplit('-').next().and_then(|n| n.parse().ok());
+            let age = (number.unwrap_or(u64::MAX), slice.clone());
+            let first = replaying
+                .entry(item.repo.clone())
+                .or_insert_with(|| age.clone());
+            if age < *first {
+                *first = age;
+            }
+        }
 
         let mut ready_items: Vec<WorkItem> = state
             .items
@@ -598,7 +625,11 @@ impl Dispatcher {
 
             // Publication serialization: ONLY `Landing` is serialized per repository.
             if item.kind == ItemKind::Landing {
-                if let Some(holder_item) = running_landings.get(&item.repo) {
+                let other_replay = replaying
+                    .get(&item.repo)
+                    .map(|(_, slice)| slice)
+                    .filter(|&slice| Some(slice) != item.slice_id.as_ref());
+                if let Some(holder_item) = running_landings.get(&item.repo).or(other_replay) {
                     let (free_b, res_b, psi, sw_out, sw_in) =
                         self.sensor_hold_numbers(&reading_res, now);
                     let peak = self.resolve_item_allowance(&state, &item, &exec, &peak_settings);
