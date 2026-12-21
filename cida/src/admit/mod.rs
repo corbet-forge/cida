@@ -1878,6 +1878,7 @@ pub(crate) struct Parsed {
     pub(crate) boot_id: Option<String>,
     /// `--ledger-dir <dir>` (status only): ledger directory for engine counts.
     pub(crate) ledger_dir: Option<PathBuf>,
+    pub(crate) textfile: Option<PathBuf>,
 }
 
 pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
@@ -1935,6 +1936,7 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
         reserve_id: None,
         boot_id: None,
         ledger_dir: None,
+        textfile: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -2240,6 +2242,7 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
             "--ledger-dir" if mode == "status" => {
                 p.ledger_dir = Some(PathBuf::from(value(&mut i)?))
             }
+            "--textfile" if mode == "status" => p.textfile = Some(PathBuf::from(value(&mut i)?)),
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;

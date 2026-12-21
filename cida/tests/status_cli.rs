@@ -375,3 +375,62 @@ fn status_usage_error_exits_2() {
     assert_eq!(out.status.code(), Some(2));
     assert!(Path::new(&fx.state).exists());
 }
+
+#[test]
+fn textfile_carries_the_two_gauges_and_keeps_the_old_file_when_the_ledger_is_gone() {
+    let root = std::env::temp_dir().join(format!("cida-status-textfile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ledger = root.join("ledger");
+    std::fs::create_dir_all(&ledger).expect("mkdir");
+    let file = root.join("cida.prom");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cida"))
+            .args(args)
+            .output()
+            .expect("run cida")
+    };
+    let status = |now: &str| {
+        let out = run(&[
+            "status",
+            "--ledger-dir",
+            ledger.to_str().expect("utf-8"),
+            "--now-epoch",
+            now,
+            "--textfile",
+            file.to_str().expect("utf-8"),
+        ]);
+        (out.status.code(), std::fs::read_to_string(&file).ok())
+    };
+
+    // No ledger yet: nothing is claimed.
+    assert_eq!(status(NOW), (Some(1), None));
+
+    let added = run(&[
+        "ledger",
+        "add-order",
+        "--repo",
+        "o/r",
+        "--title",
+        "work",
+        "--state-dir",
+        ledger.to_str().expect("utf-8"),
+    ]);
+    assert!(added.status.success(), "{added:?}");
+    let (code, text) = status(NOW);
+    let text = text.expect("written");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(&format!("\ncida_status_timestamp_seconds {NOW}\n")),
+        "{text}"
+    );
+    let since: i64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("cida_work_waiting_since_timestamp_seconds "))
+        .expect("gauge")
+        .parse()
+        .expect("number");
+    assert!(since > 0, "an order nobody planned waits: {text}");
+
+    std::fs::remove_dir_all(&ledger).expect("remove");
+    assert_eq!(status("1797836500"), (Some(1), Some(text)));
+}
