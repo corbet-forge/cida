@@ -1,6 +1,7 @@
 //! Turning a finished job into its ledger outcome. Nothing a job did is thrown away: while the
 //! ledger cannot take the outcome, the completion is kept and recorded again every tick.
 
+use super::adopt::given_up;
 use super::config::{
     item_env_vars, read_result_file, resolve_execution_outcome, KindExecutor, ResultPayload,
 };
@@ -9,6 +10,7 @@ use super::probe::{self, Answer};
 use super::{classify_failure_reason, jobs, Dispatcher, JobCompletion, RunningJob};
 use crate::admit::peaks;
 use crate::admit::reservations::{self, now_epoch};
+use crate::ledger::dropped;
 use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
 };
@@ -18,6 +20,14 @@ use std::time::{Duration, Instant};
 
 /// The outcome could not be stored; try again later.
 pub(super) struct NotStored;
+
+/// What the target branch said of a landing that ended with nothing to go by.
+pub(super) enum Published {
+    Recorded,
+    No,
+    /// No answer, and nothing else would ever ask again.
+    Unanswered,
+}
 
 fn storage(error: &LedgerError) -> bool {
     matches!(error, LedgerError::Io(_) | LedgerError::Corrupt(_))
@@ -88,6 +98,89 @@ impl Dispatcher {
         jobs::remove(&self.opts.ledger_dir, &job.record.item_id);
     }
 
+    /// A landing that ran may have published, whatever became of its job or its slice: before it
+    /// is counted lost or forgotten, the target branch is asked. A landing of a slice that is
+    /// still wanted is asked about again before it starts; one that is given up is not.
+    pub(super) fn published_after_all(&mut self, item: &WorkItem) -> Result<Published, NotStored> {
+        let Some(landed) = self
+            .opts
+            .config
+            .executor_for(ItemKind::Landing)
+            .and_then(|e| e.landed.clone())
+        else {
+            return Ok(Published::No);
+        };
+        match self.ask(&landed, item, &[]) {
+            Answer::Yes => {}
+            Answer::Unknown if self.slice_given_up(item) => return Ok(Published::Unanswered),
+            Answer::No | Answer::Unknown => return Ok(Published::No),
+        }
+        let now = now_epoch();
+        match self.ledger.landed_after_all(&item.id, now) {
+            Ok(result) => {
+                for notice in &result.notices {
+                    let fault = event(
+                        notice.event,
+                        &notice.slice_id,
+                        item.kind,
+                        &item.repo,
+                        &notice.reason,
+                        now,
+                    );
+                    self.emit_fault(&fault);
+                }
+            }
+            Err(e) if storage(&e) => {
+                eprintln!("cida run: cannot record {} as landed: {e}", item.id);
+                return Err(NotStored);
+            }
+            Err(e) => eprintln!("cida run: cannot record {} as landed: {e}", item.id),
+        }
+        Ok(Published::Recorded)
+    }
+
+    fn slice_given_up(&self, item: &WorkItem) -> bool {
+        item.slice_id
+            .as_deref()
+            .and_then(|id| self.ledger.get(id).ok().flatten())
+            .is_some_and(|slice| dropped(&slice).is_some())
+    }
+
+    /// Ask again after a while, longer each time.
+    fn ask_later(&self, job: &RunningJob) -> u32 {
+        let asked = job.unanswered.get().saturating_add(1);
+        job.unanswered.set(asked);
+        let wait = self.opts.tick_duration() * (1 << asked.min(6));
+        job.ask_again_at.set(Some(Instant::now() + wait));
+        asked
+    }
+
+    /// A planner run that came to nothing is run once more; after the second in a row its order
+    /// waits for a person, because no change of its slices would start it again by itself.
+    fn planner_failed(&mut self, item: &WorkItem, why: &str) {
+        let now = now_epoch();
+        let d = &self.opts.config.defaults;
+        let (base, max) = (d.retry_wait_secs, d.retry_wait_max_secs);
+        self.memory.planned.remove(&item.id);
+        if self.memory.wait(&item.id, &item.id, base, max, now) >= 2 {
+            // Lifting the hold grants two new runs.
+            self.memory.waits.remove(&item.id);
+            let held = "its planner ran twice and came to nothing";
+            match self
+                .ledger
+                .hold(&item.id, held, Some("cida-run"), Some(why), now)
+            {
+                Ok(_) => {
+                    self.stats.faults += 1;
+                    let fault = event("planner_failed", &item.id, item.kind, &item.repo, why, now);
+                    self.emit_fault(&fault);
+                }
+                Err(e) => eprintln!("cida run: cannot hold {}: {e}", item.id),
+            }
+        }
+        self.memory.save(&self.opts.ledger_dir);
+    }
+
     /// Record that a run ended without a result.
     pub(super) fn lose(&mut self, item: &WorkItem, holder: &str) -> Result<(), NotStored> {
         let now = now_epoch();
@@ -110,6 +203,9 @@ impl Dispatcher {
                 return Err(NotStored);
             }
             Err(e) => eprintln!("cida run: cannot release {}: {e}", item.id),
+        }
+        if item.kind == ItemKind::Order {
+            self.planner_failed(item, "a run ended without a result");
         }
         Ok(())
     }
@@ -135,12 +231,30 @@ impl Dispatcher {
             }
         };
         let exec = self.opts.config.executor_for(job.kind).cloned();
-        let (Some(exec), false) = (exec, item.state == ItemState::Terminal) else {
+        let given_up = given_up(&item);
+        let (Some(exec), false) = (exec, item.state == ItemState::Terminal && !given_up) else {
             self.close_job(job);
             return Ok(());
         };
+        if job.kind == ItemKind::Landing && (given_up || done.lost) {
+            match self.published_after_all(&item)? {
+                Published::Unanswered => {
+                    self.ask_later(job);
+                    return Err(NotStored);
+                }
+                Published::Recorded => {
+                    self.close_job(job);
+                    return Ok(());
+                }
+                Published::No if given_up => {
+                    self.close_job(job);
+                    return Ok(());
+                }
+                Published::No => {}
+            }
+        }
         if done.lost {
-            // Ended without a trace: run it again. A landing is asked about before it starts.
+            // Ended without a trace: run it again.
             eprintln!("cida run: job of {id} ended without an exit status");
             self.lose(&item, &job.record.holder)?;
             self.close_job(job);
@@ -201,8 +315,15 @@ impl Dispatcher {
         };
         let Some(outcome) = outcome else {
             self.release(job);
+            if job.kind == ItemKind::Order {
+                let why = format!("its planner ended with exit status {}", done.exit_code);
+                self.planner_failed(&item, &why);
+            }
             return Ok(());
         };
+        if job.kind == ItemKind::Order && self.memory.waits.remove(&id).is_some() {
+            self.memory.save(&self.opts.ledger_dir);
+        }
         // No answer to "is the commit kept?" drops nothing: the question is asked again.
         let Some(outcome) = self.verified(job, &item, &exec, outcome) else {
             return Err(NotStored);
@@ -317,9 +438,10 @@ impl Dispatcher {
             .as_deref()
             .and_then(|id| self.ledger.get(id).ok().flatten());
         let may_rewrite = matches!(
-            slice.map(|s| s.details),
+            slice.as_ref().map(|s| &s.details),
             Some(ItemDetails::Slice(sd)) if sd.may_rewrite
         );
+        let dropped = slice.as_ref().and_then(dropped).is_some();
         match (&item.details, outcome) {
             (ItemDetails::Landing(_), Outcome::Replayed { .. }) if !may_rewrite => {
                 Some(Outcome::Refused {
@@ -335,7 +457,13 @@ impl Dispatcher {
                     return Some(outcome);
                 }
                 // The truth about a landing is the target branch, whatever the job said.
-                Some(match self.ask(landed, item, &[]) {
+                let answer = self.ask(landed, item, &[]);
+                // Of a slice that is given up nothing would ask again.
+                if answer == Answer::Unknown && dropped && !outcome.is_landed() {
+                    self.ask_later(job);
+                    return None;
+                }
+                Some(match answer {
                     Answer::Yes => Outcome::Landed {
                         commit_id: landing.commit_id.clone(),
                     },
@@ -367,14 +495,10 @@ impl Dispatcher {
                     let answer = self.ask(kept, item, &extra);
                     if answer == Answer::Unknown {
                         // Asked for as long as it takes: a built commit is never dropped unheard.
-                        let asked = job.kept_unknown.get().saturating_add(1);
-                        job.kept_unknown.set(asked);
-                        let wait = self.opts.tick_duration() * (1 << asked.min(6));
-                        job.ask_again_at.set(Some(Instant::now() + wait));
-                        if asked == self.opts.config.defaults.check_transport_limit {
+                        if self.ask_later(job) == self.opts.config.defaults.check_transport_limit {
                             eprintln!(
-                                "cida run: ENGINE FAULT [kept_unanswered] item={}: {asked} times no answer whether {commit_id} is kept; still asking",
-                                item.id
+                                "cida run: ENGINE FAULT [kept_unanswered] item={}: {} times no answer whether {commit_id} is kept; still asking",
+                                item.id, job.unanswered.get()
                             );
                         }
                         return None;

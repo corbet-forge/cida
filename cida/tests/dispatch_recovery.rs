@@ -1108,3 +1108,110 @@ fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {
         ]
     );
 }
+
+/// The dispatcher is down while a landing publishes, and the slice or its order is abandoned
+/// meanwhile: the commit is on the target all the same, and the next dispatcher says so.
+#[test]
+fn a_landing_that_published_while_it_was_given_up_is_recorded_as_landed() {
+    let cases = [
+        ("slice abandoned", false),
+        ("order abandoned", false),
+        ("job died too", false),
+        ("reconciled meanwhile", false),
+        ("target unreadable at first", true),
+    ];
+    for (case, unreadable) in cases {
+        let h = H::new("given-up");
+        let order = h.l().add_order("o/r", "t", None, 1).unwrap();
+        let s = h
+            .l()
+            .add_slice(
+                "o/r",
+                "t",
+                Some(&order.id),
+                None,
+                &[],
+                Some("b0"),
+                None,
+                CLASS,
+                1,
+            )
+            .unwrap();
+        let sleep = if case == "job died too" { 30 } else { 1 };
+        let land = format!("echo x >> $R/pushed\nsleep {sleep}");
+        let c = h.cfg(
+            "",
+            &[
+                ("attempt", PASS, 30),
+                ("review", LAND, 30),
+                ("check", "exit 0", 30),
+                ("landing", &land, 60),
+            ],
+        );
+        // The first question of the second dispatcher may find the target unreadable.
+        let fail = if unreadable {
+            "[ ! -f $R/pushed ] || [ -f $R/asked ] || { touch $R/asked; exit 3; }\n"
+        } else {
+            ""
+        };
+        h.landed(&c, &format!("{fail}test -f $R/pushed"));
+        let mut d = h.bin(&c, 4000);
+        h.wait("pushed");
+        kill(&mut d, "-KILL");
+        let now = cida::ledger::current_epoch;
+        let whom = if case == "order abandoned" {
+            &order.id
+        } else {
+            &s.id
+        };
+        let abandoned = Outcome::Abandoned {
+            reason: "no longer wanted".into(),
+            by: "owner".into(),
+        };
+        h.l().record_outcome(whom, abandoned, now()).unwrap();
+        match case {
+            "job died too" => h.kill_jobs(),
+            "reconciled meanwhile" => {
+                h.l().reconcile(now()).unwrap();
+            }
+            _ => {}
+        }
+        h.run(&c, 200);
+        let slice = h.l().get(&s.id).unwrap().unwrap();
+        assert!(
+            matches!(slice.outcome, Some(Outcome::Landed { .. })),
+            "{case}: {slice:?}"
+        );
+        assert_eq!(h.n("runs-landing"), 1, "{case}");
+    }
+}
+
+/// A planner that fails, or dies with the machine, is run once more; then its order is held.
+#[test]
+fn a_planner_that_comes_to_nothing_twice_waits_for_a_person() {
+    for case in ["fails", "dies with the machine"] {
+        let h = H::new("planner-lost");
+        let o = h.l().add_order("o/r", "t", None, 1).unwrap();
+        let body = if case == "fails" {
+            "exit 1"
+        } else {
+            "sleep 30"
+        };
+        let c = h.cfg("retry_wait_secs = 0", &[("order", body, 60)]);
+        if case == "dies with the machine" {
+            for run in 1..=2 {
+                let mut d = h.bin(&c, 4000);
+                h.wait_lines("runs-order", run);
+                kill(&mut d, "-KILL");
+                h.kill_jobs();
+            }
+        }
+        h.run(&c, 60);
+        let order = h.l().get(&o.id).unwrap().unwrap();
+        assert_eq!(
+            (h.n("runs-order"), order.state),
+            (2, ItemState::Held),
+            "{case}: {order:?}"
+        );
+    }
+}

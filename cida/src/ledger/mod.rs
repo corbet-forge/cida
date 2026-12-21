@@ -6,7 +6,7 @@
 
 mod bounds;
 mod chain;
-pub(crate) use chain::path_holder;
+pub(crate) use chain::{dropped, path_holder};
 pub mod cli;
 mod graph;
 pub mod model;
@@ -992,7 +992,8 @@ impl Ledger {
     /// Hand the lease of a job from the dispatcher that started it to the one that takes it
     /// over, in one write: the item keeps running and keeps a pending hold, so that the run ends
     /// and only what would follow it is held. This also works when the lease has already been
-    /// taken back. A job of a dropped slice is not taken over.
+    /// taken back. A job of a dropped slice is not taken over, except a landing: it may be
+    /// publishing, and its end is what says whether it did.
     pub fn adopt_lease(
         &self,
         id: &str,
@@ -1021,7 +1022,9 @@ impl Ledger {
                     "cannot adopt terminal item {id}"
                 )));
             }
-            if let Some(slice) = chain::owning_slice(state, &item) {
+            let slice =
+                chain::owning_slice(state, &item).filter(|_| item.kind != ItemKind::Landing);
+            if let Some(slice) = slice {
                 if let Some(label) = chain::dropped(slice) {
                     return Err(LedgerError::InvalidTransition(format!(
                         "cannot adopt {id}: slice {} is {label}",
@@ -1056,6 +1059,28 @@ impl Ledger {
                 },
                 item,
             ))
+        })
+    }
+
+    /// The target branch holds the commit of this landing, whatever became of its run or its
+    /// slice: record it, also on a landing that was already given up.
+    pub fn landed_after_all(&self, id: &str, now: i64) -> Result<OutcomeResult, LedgerError> {
+        let bound = self.repair_bound;
+        self.mutate(|state| {
+            let item = state
+                .items
+                .get_mut(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
+            let ItemDetails::Landing(landing) = &item.details else {
+                return Err(LedgerError::InvalidInput(format!("{id} is not a landing")));
+            };
+            let commit_id = landing.commit_id.clone();
+            if matches!(item.outcome, Some(Outcome::Abandoned { .. })) {
+                item.state = ItemState::Running;
+                item.outcome = None;
+            }
+            let landed = Outcome::Landed { commit_id };
+            apply_outcome_atomic(state, bound, id, landed, None, now)
         })
     }
 
@@ -1990,6 +2015,17 @@ fn apply_outcome_atomic(
             if let Some(sid) = item.slice_id.clone() {
                 if let Some(mut slice) = simulated.items.get(&sid).cloned() {
                     if can_still_land(&slice) {
+                        if matches!(slice.outcome, Some(Outcome::Abandoned { .. })) {
+                            notices.push(Notice {
+                                event: "landed_after_abandon",
+                                slice_id: slice.id.clone(),
+                                repo: slice.repo.clone(),
+                                reason: format!(
+                                    "slice {} was abandoned, but {commit_id} landed and is on main",
+                                    slice.id
+                                ),
+                            });
+                        }
                         slice.state = ItemState::Terminal;
                         slice.lease = None;
                         slice.hold = None;

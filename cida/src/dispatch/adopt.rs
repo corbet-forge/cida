@@ -21,7 +21,8 @@ impl Dispatcher {
         let now = now_epoch();
         let id = record.item_id.clone();
         let item = match self.ledger.get(&id) {
-            Ok(Some(item)) if item.state != ItemState::Terminal => item,
+            // A landing that was given up may have published: it is followed to its end.
+            Ok(Some(item)) if item.state != ItemState::Terminal || given_up(&item) => item,
             Ok(_) => {
                 record.stop(&self.opts.systemctl);
                 jobs::remove(&self.opts.ledger_dir, &id);
@@ -32,41 +33,39 @@ impl Dispatcher {
                 return;
             }
         };
-        let alive = record.alive(&self.opts.systemctl);
-        let ended = record.exit_code().is_some();
-        if !alive && !ended {
-            // The wrapper writes its pid first: without it the job never ran.
-            if record.pid_file.exists() {
-                if self.lose(&item, &record.holder).is_err() {
-                    return;
-                }
-            } else {
-                let _ = self.ledger.release_lease(&id, &record.holder, now);
-            }
+        if !record.alive(&self.opts.systemctl)
+            && record.exit_code().is_none()
+            && record.claim_start()
+        {
+            // It never ran and now never will: nothing to count.
+            let _ = self.ledger.release_lease(&id, &record.holder, now);
             jobs::remove(&self.opts.ledger_dir, &id);
             return;
         }
-        let old_holder = record.holder.clone();
-        self.run_seq += 1;
-        record.holder = format!("{}:{}", self.opts.holder_prefix, self.run_seq);
-        let ttl = self.opts.config.defaults.lease_ttl_secs.max(1);
-        let leased = self
-            .ledger
-            .adopt_lease(
-                &id,
-                &old_holder,
-                &record.holder,
-                std::process::id(),
-                ttl,
-                now,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|_| jobs::save(&self.opts.ledger_dir, &record));
-        if let Err(e) = leased {
-            eprintln!("cida run: stopping the job of {id}, it cannot be adopted: {e}");
-            record.stop(&self.opts.systemctl);
-            jobs::remove(&self.opts.ledger_dir, &id);
-            return;
+        // What ran and is gone is watched like the rest: the watcher finds it lost.
+        if item.state != ItemState::Terminal {
+            let old_holder = record.holder.clone();
+            self.run_seq += 1;
+            record.holder = format!("{}:{}", self.opts.holder_prefix, self.run_seq);
+            let ttl = self.opts.config.defaults.lease_ttl_secs.max(1);
+            let leased = self
+                .ledger
+                .adopt_lease(
+                    &id,
+                    &old_holder,
+                    &record.holder,
+                    std::process::id(),
+                    ttl,
+                    now,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|_| jobs::save(&self.opts.ledger_dir, &record));
+            if let Err(e) = leased {
+                eprintln!("cida run: stopping the job of {id}, it cannot be adopted: {e}");
+                record.stop(&self.opts.systemctl);
+                jobs::remove(&self.opts.ledger_dir, &id);
+                return;
+            }
         }
         let timeout = self
             .opts
@@ -92,6 +91,11 @@ impl Dispatcher {
             tx,
         );
     }
+}
+
+/// A landing whose slice or order was abandoned or superseded while it may have been publishing.
+pub(super) fn given_up(item: &WorkItem) -> bool {
+    item.kind == ItemKind::Landing && matches!(item.outcome, Some(Outcome::Abandoned { .. }))
 }
 
 /// What a planner saw: which slices the order has and how each one ended.
