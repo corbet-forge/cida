@@ -69,38 +69,46 @@ const SWAP_HISTORY_KEEP_S: u64 = 300;
 /// no other wake arrives first.
 const RESUME_RECHECK_S: u64 = 30;
 
-/// The lookback band's young edge: samples younger than this are left out of the
-/// sustained-rate computation (the stopgap's 60–180 s lookback shape).
+/// The lookback baseline's young edge: the baseline sample must be at least
+/// this old, so the measured span always covers a real lookback (the stopgap's
+/// 60–180 s lookback shape) and never a just-taken reading.
 const SWAP_LOOKBACK_YOUNG_EDGE_S: u64 = 10;
 
-/// The swap-in rate over `[now-window_s, now-10s]` from raw `pswpin` counters
-/// (delta/elapsed between the band's endpoints), and whether anon refaults advanced
-/// over the same span. `None` when the history has no sample pair spanning a
-/// positive part of the band (a cold start, a reset, or a window too young).
+/// The swap-in rate from raw `pswpin` counters, measured from the lookback
+/// baseline — the oldest sample in `[now-window_s, now-10s]` — to now (the
+/// newest history sample, `history.last()`), and whether anon refaults
+/// advanced over the same span. Ending at now (not at the newest in-band
+/// sample) keeps the span honest: a brief burst long ago followed by idle
+/// swap dilutes to its true average instead of posing as a sustained rate
+/// over a tiny elapsed span, and two wakes `window_s` apart still span the
+/// full window. `None` when there is no baseline at least 10 s old within
+/// the window, no newest reading pair (a cold start or a counter reset), or
+/// the span is not positive.
 fn swap_lookback_rates(history: &[SwapSample], now: Instant, window_s: u64) -> Option<(f64, bool)> {
     let window = Duration::from_secs(window_s.max(1));
     let young_edge = Duration::from_secs(SWAP_LOOKBACK_YOUNG_EDGE_S);
-    let in_band = |s: &SwapSample| {
-        let age = now.checked_duration_since(s.at).unwrap_or(Duration::MAX);
-        age >= young_edge && age <= window
-    };
-    let band: Vec<&SwapSample> = history.iter().filter(|s| in_band(s)).collect();
-    // The oldest and the newest sample in the band bound the measured span.
-    let oldest = band.iter().min_by_key(|s| s.at)?;
-    let newest = band.iter().max_by_key(|s| s.at)?;
-    let elapsed = newest.at.checked_duration_since(oldest.at)?;
+    let baseline = history
+        .iter()
+        .filter(|s| {
+            let age = now.checked_duration_since(s.at).unwrap_or(Duration::MAX);
+            age >= young_edge && age <= window
+        })
+        .min_by_key(|s| s.at)?;
+    // Now is the newest sample the engine appended (see `swap_sustained_rate`).
+    let newest = history.last()?;
+    let elapsed = newest.at.checked_duration_since(baseline.at)?;
     let secs = elapsed.as_secs_f64();
     if secs <= 0.0 {
         return None;
     }
-    let (Some(a), Some(b)) = (oldest.pswpin, newest.pswpin) else {
+    let (Some(a), Some(b)) = (baseline.pswpin, newest.pswpin) else {
         return None;
     };
     if b < a {
         return None; // counter reset: no rate over this span
     }
     let rate = (b - a) as f64 / secs;
-    let anon_advanced = match (oldest.refault_anon, newest.refault_anon) {
+    let anon_advanced = match (baseline.refault_anon, newest.refault_anon) {
         (Some(x), Some(y)) => y > x,
         _ => false,
     };
@@ -108,10 +116,11 @@ fn swap_lookback_rates(history: &[SwapSample], now: Instant, window_s: u64) -> O
 }
 
 /// Whether swap is sustained-active at `snapshot_now` given the engine history:
-/// the `pswpin` rate over `[now-window, now-10s]` at or above
-/// `guard_swapin_gate_per_s`, confirmed by PSI `full` avg10 at or above 1.0 at this
-/// wake or by anon refaults advancing over the same window. A too-young history
-/// (no sample pair in the band) is false: the guard does nothing on a cold start.
+/// the `pswpin` rate from the `[now-window, now-10s]` lookback baseline to now
+/// at or above `guard_swapin_gate_per_s`, confirmed by PSI `full` avg10 at or
+/// above 1.0 at this wake or by anon refaults advancing over the same span. A
+/// too-young history (no baseline at least 10 s old within the window) is
+/// false: the guard does nothing on a cold start.
 pub fn swap_actively_sustained(
     snapshot_now: &Snapshot,
     history: &[SwapSample],
@@ -127,8 +136,9 @@ pub fn swap_sustained_rate(
     settings: &Settings,
 ) -> Option<f64> {
     let now = history.last().map(|s| s.at).unwrap_or_else(Instant::now);
-    // The current wake's own reading is the band's young edge in production (the
-    // engine appends it); evaluate over the full span ending at `now`.
+    // The current wake's own reading is the span's end in production (the
+    // engine appends it); the baseline is the oldest sample at least 10 s old
+    // within the window, so the rate always measures baseline-to-now.
     let (rate, anon_advanced) = swap_lookback_rates(history, now, settings.guard_swapin_window_s)?;
     if rate < settings.guard_swapin_gate_per_s {
         return None;
@@ -145,6 +155,10 @@ pub fn swap_sustained_rate(
 /// (`stop_kib > 0`), not already paused by this guard, not in `pending_kills`.
 /// Youngest by `armed_at` (fallback `granted_at`); tie-break smallest id. Older
 /// workers are deliberately left alone — they are the ones about to finish.
+/// Identity verification itself is the caller's job: [`Engine`] verifies each
+/// structural candidate youngest-first and pauses the first that passes
+/// (see `pause_youngest_verified`), so an unverifiable youngest scope never
+/// masks an older verified one.
 pub fn select_pause_candidate<'a>(
     table: &'a [Reservation],
     paused_ids: &std::collections::HashSet<String>,
@@ -1012,41 +1026,81 @@ impl<'a> Engine<'a> {
         let Ok(snap) = self.fresh_snapshot() else {
             return;
         };
-        // Sustained-active-swap predicate over the engine history (§2). False is
-        // the normal case for the pause leg: no pause this wake. (The resume
-        // leg below still runs: a quiet snapshot resumes paused scopes.)
+        // Resume first (§4): a scope this guard paused is continued as soon as
+        // swap goes quiet, before any new pause is considered — never
+        // SIGSTOPped and immediately SIGCONTed on the same wake. A snapshot
+        // that is still active keeps paused scopes paused.
+        self.resume_paused(table, &snap);
+        // Sustained-active-swap predicate over the engine history (§2). False
+        // is the normal case for the pause leg: no pause this wake.
         let sustained = swap_sustained_rate(&snap, &self.history, &self.watcher.settings);
         // Cooldown: at most one pause action per `guard_pause_cooldown_s`. A
-        // failed pause still arms the cooldown (no retry storm).
+        // failed pause attempt still arms the cooldown (no retry storm), but
+        // an empty verified candidate set — nothing to attempt on — does not.
         let now = self.now();
         let cooldown_allows = self.last_pause_at.is_none_or(|last| {
             now.checked_duration_since(last).is_some_and(|age| {
                 age >= Duration::from_secs(self.watcher.settings.guard_pause_cooldown_s)
             })
         });
-        let mut paused_this_wake = false;
         if let Some(rate) = sustained {
             if cooldown_allows {
-                self.last_pause_at = Some(now);
-                let paused_ids: std::collections::HashSet<String> =
-                    self.paused.keys().cloned().collect();
-                let pending_ids: std::collections::HashSet<String> = self
-                    .pending_kills
-                    .iter()
-                    .map(|p| p.res.id.clone())
-                    .collect();
-                if let Some(candidate) =
-                    select_pause_candidate(table, &paused_ids, &pending_ids).cloned()
-                {
-                    paused_this_wake = self.pause_candidate(&candidate, rate, &snap, now);
-                }
+                let _ = self.pause_youngest_verified(table, rate, &snap, now);
             }
         }
-        let _ = paused_this_wake;
-        // Resume leg: runs on every wake that reached a guard pass (and on
-        // cgroup/deadline wakes in the loop). A snapshot that is still
-        // sustained-active keeps paused scopes paused.
-        self.resume_paused(table, &snap);
+    }
+
+    /// Pick the youngest *verified* pause candidate and pause it. Identity is
+    /// verified before picking, so one stale or unverifiable youngest
+    /// reservation can never mask every older verified factory scope on
+    /// every wake. The pause cooldown is armed only on an actual pause
+    /// attempt (a verified candidate exists), never on an empty candidate
+    /// set. Returns whether a scope was paused.
+    fn pause_youngest_verified(
+        &mut self,
+        table: &[Reservation],
+        rate: f64,
+        snap: &Snapshot,
+        now: Instant,
+    ) -> bool {
+        let paused_ids: std::collections::HashSet<String> = self.paused.keys().cloned().collect();
+        let pending_ids: std::collections::HashSet<String> = self
+            .pending_kills
+            .iter()
+            .map(|p| p.res.id.clone())
+            .collect();
+        // Youngest-first over the structural candidates (armed, stoppable,
+        // not paused/pending), verifying each until one passes: the pick is
+        // the youngest verified factory scope, and no unverifiable scope
+        // masks an older verified one.
+        let mut candidates: Vec<Reservation> = table
+            .iter()
+            .filter(|r| {
+                r.state == ResState::Armed
+                    && r.stop_kib > 0
+                    && !paused_ids.contains(&r.id)
+                    && !pending_ids.contains(&r.id)
+            })
+            .cloned()
+            .collect();
+        candidates.sort_by(|a, b| {
+            let age_b = b.armed_at.unwrap_or(b.granted_at);
+            let age_a = a.armed_at.unwrap_or(a.granted_at);
+            age_b
+                .cmp(&age_a)
+                .then_with(|| b.granted_at.cmp(&a.granted_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for candidate in candidates {
+            if self.verify(&candidate).is_err() {
+                continue;
+            }
+            // A verified candidate exists: this is an actual pause attempt,
+            // so the cooldown arms now (a failed signal still arms it).
+            self.last_pause_at = Some(now);
+            return self.pause_candidate(&candidate, rate, snap, now);
+        }
+        false
     }
 
     /// Pause one verified candidate (SIGSTOP + event record). Returns whether
@@ -2335,17 +2389,18 @@ mod tests {
     #[test]
     fn sustained_predicate_rate_gate_boundaries() {
         let w = World::new("sustained-gate");
-        let watcher = pause_watcher(&w, false); // gate 1000/s over [now-60, now-10s]
+        let watcher = pause_watcher(&w, false); // gate 1000/s, window 60 s
         let start = Instant::now();
-        // Band [t+0 .. t+50] relative to evaluating wake at t+60: samples at
-        // t+0 (60 s old) and t+50 (10 s old). Delta 49500 over 50 s = 990/s: below.
-        let below = samples(start, &[(0, 0, 0), (50, 49_500, 0), (60, 60_000, 0)]);
+        // Baseline-to-now: the baseline is the t+0 sample (60 s old at the
+        // t+60 wake) and now is the t+60 sample. Delta 59400 over 60 s =
+        // 990/s: below the gate.
+        let below = samples(start, &[(0, 0, 0), (50, 49_500, 0), (60, 59_400, 0)]);
         assert!(!swap_actively_sustained(
             &snap_now(5.0),
             &below,
             &watcher.settings
         ));
-        // Exactly at the gate: 50000 over 50 s = 1000/s with full pressure -> true.
+        // Exactly at the gate: 60000 over 60 s = 1000/s with full pressure -> true.
         let at_gate = samples(start, &[(0, 0, 0), (50, 50_000, 0), (60, 60_000, 0)]);
         assert!(swap_actively_sustained(
             &snap_now(5.0),
@@ -2359,8 +2414,9 @@ mod tests {
             &unconfirmed,
             &watcher.settings
         ));
-        // Above the gate with anon refaults advancing (PSI full quiet): true.
-        let anon = samples(start, &[(0, 0, 0), (50, 60_000, 25), (60, 70_000, 25)]);
+        // Above the gate with anon refaults advancing baseline-to-now (PSI
+        // full quiet): true.
+        let anon = samples(start, &[(0, 0, 0), (50, 50_000, 0), (60, 70_000, 25)]);
         assert!(swap_actively_sustained(
             &snap_now(0.0),
             &anon,
@@ -2379,6 +2435,141 @@ mod tests {
             &reset,
             &watcher.settings
         ));
+    }
+
+    #[test]
+    fn sustained_predicate_measures_baseline_to_now() {
+        let w = World::new("sustained-baseline-now");
+        let watcher = pause_watcher(&w, false); // gate 1000/s, window 60 s
+        let start = Instant::now();
+        // Two wakes one window apart: the baseline sample is 60 s old and the
+        // rate runs from it to now (the newest sample): 60000/60 = 1000/s,
+        // exactly the gate, PSI full confirms -> true.
+        let sparse = samples(start, &[(0, 0, 0), (60, 60_000, 0)]);
+        assert!(swap_actively_sustained(
+            &snap_now(5.0),
+            &sparse,
+            &watcher.settings
+        ));
+        // A 2 s burst 60 s ago, then idle: baseline-to-now is 12000/60 =
+        // 200/s -> false, even though the burst itself ran at 6000/s.
+        let burst_idle = samples(start, &[(0, 0, 0), (2, 12_000, 0), (60, 12_000, 0)]);
+        assert!(!swap_actively_sustained(
+            &snap_now(5.0),
+            &burst_idle,
+            &watcher.settings
+        ));
+    }
+
+    #[test]
+    fn resume_runs_before_pause_on_a_quiet_but_sustained_wake() {
+        let (w, ra, rb) = two_builder_world("resume-before-pause");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        // t=0: quiet baseline sample. t=+50: burst confirms via PSI full and
+        // pauses the youngest (rb).
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 10, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls(), vec![(rb.unit.clone(), Signal::Stop)]);
+        // Idle feeding wakes under PSI full pressure (resume blocked there)
+        // keep rb paused without any new pause.
+        clock.advance(50);
+        write_swap_reading(&w, 60_060, 10, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(100);
+        write_swap_reading(&w, 60_060, 10, 5.0);
+        eng.guard_pass(&table);
+        assert!(eng.paused.contains_key(&rb.id));
+        // t=+250: a burst read back with PSI full quiet and anon refaults
+        // flat: unconfirmed (no pause), and the instant rate is far above
+        // the resume bound (no resume).
+        clock.advance(50);
+        write_swap_reading(&w, 120_060, 10, 0.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(rb.unit.clone(), Signal::Stop)],
+            "{:?}",
+            units.kill_calls()
+        );
+        // t=+260: idle again — instant swap-in ~5/s and PSI full 0 (quiet) —
+        // but baseline-to-now (the t=+200 sample) is ~1000/s with anon
+        // refaults advanced: sustained. Resume must run before any new
+        // pause is considered, so rb is continued first and only then
+        // re-paused as the youngest; it is never stopped-then-continued
+        // on this wake.
+        clock.advance(10);
+        write_swap_reading(&w, 120_110, 11, 0.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![
+                (rb.unit.clone(), Signal::Stop),
+                (rb.unit.clone(), Signal::Cont),
+                (rb.unit.clone(), Signal::Stop),
+            ],
+            "{:?}",
+            units.kill_calls()
+        );
+        assert!(eng.paused.contains_key(&rb.id));
+        assert!(!eng.paused.contains_key(&ra.id));
+        assert!(
+            units.kill_calls().iter().all(|(u, _)| u != &ra.unit),
+            "oldest scope never signalled: {:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn unverifiable_youngest_never_masks_verified_older_or_burns_cooldown() {
+        let (w, ra, rb) = two_builder_world("pause-verify-first");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra)); // rb deliberately has no facts: unverifiable
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        // t=0 -> t=+50: sustained swap, but the only scope on the table is
+        // the unverifiable youngest. Nothing is signalled and the pause
+        // cooldown must not be armed by the empty verified candidate set.
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(std::slice::from_ref(&rb));
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(std::slice::from_ref(&rb));
+        assert!(
+            units.kill_calls().is_empty(),
+            "unverifiable scope never signalled: {:?}",
+            units.kill_calls()
+        );
+        assert!(
+            eng.last_pause_at.is_none(),
+            "no verified candidate: cooldown must not burn"
+        );
+        // t=+60: sustained swap continues on the full table. The verified
+        // older scope is the youngest *verified* candidate and must pause
+        // now — rb must never mask it.
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        let table = eng.load();
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(ra.unit.clone(), Signal::Stop)],
+            "{:?}",
+            units.kill_calls()
+        );
+        assert!(eng.paused.contains_key(&ra.id));
+        assert!(!eng.paused.contains_key(&rb.id));
     }
 
     /// Two verified builder scopes; writes the quiet baseline counters.
@@ -2460,8 +2651,8 @@ mod tests {
         let mut log: Vec<u8> = Vec::new();
         let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
         let table = eng.load();
-        // t=0: quiet baseline; t+=50: pswpin +60000 (1200/s over the band) with
-        // PSI full 5.0 -> sustained. Pause must hit the youngest (rb) only.
+        // t=0: quiet baseline; t+=50: pswpin +60000 (1200/s baseline-to-now)
+        // with PSI full 5.0 -> sustained. Pause must hit the youngest (rb).
         write_swap_reading(&w, 0, 0, 5.0);
         eng.guard_pass(&table);
         assert!(
@@ -2641,7 +2832,8 @@ mod tests {
         assert_eq!(paused_after_first, vec![rb.id.clone()]);
         // After the cooldown: the next pause takes the next youngest that is
         // not already paused (ra), never rb again. Feed the advancing counters
-        // on the way so the lookback band stays populated as the clock moves.
+        // on the way so the baseline-to-now rate stays at the gate as the
+        // clock moves.
         clock.advance(30);
         write_swap_reading(&w, 142_800, 0, 5.0);
         eng.guard_pass(&table);

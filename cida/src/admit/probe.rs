@@ -497,7 +497,8 @@ impl Probe for ProcProbe {
         )?;
         // Two reads of the counters, `window` apart; the rates are deltas over that
         // time, exactly as before. A zero window reads the same values twice, a refault
-        // rate of 0 and no swap-out or swap-in rate.
+        // rate of 0 and no swap-out or swap-in rate. With a real window a counter
+        // reset gives `None` (via `counter_rate`), never a fabricated 0.0.
         let vmstat_path = self.proc_root.join("vmstat");
         let (second_refaults, second_refault_anon, second_pswpout, second_pswpin) =
             if window.is_zero() {
@@ -528,16 +529,10 @@ impl Probe for ProcProbe {
             }
             _ => None,
         };
-        let refault_anon_per_s = match (first.refault_anon, second_refault_anon) {
-            (Some(a), Some(b)) => {
-                let secs = window.as_secs_f64();
-                if secs > 0.0 {
-                    Some(b.saturating_sub(a) as f64 / secs)
-                } else {
-                    Some(0.0)
-                }
-            }
-            _ => None,
+        let refault_anon_per_s = if window.is_zero() {
+            first.refault_anon.map(|_| 0.0)
+        } else {
+            counter_rate(first.refault_anon, second_refault_anon, window)
         };
         let swapout_per_s = if window.is_zero() {
             None

@@ -140,9 +140,10 @@ pub struct Settings {
     /// `swapin_gate_per_s`; this one is only for pausing, so it is set much
     /// higher: pausing is a heavier step than refusing a new start.
     pub guard_swapin_gate_per_s: f64,
-    /// Seconds of lookback the guard's pause needs: swap must stay active across
-    /// a window of at least this many seconds (samples 10 s to this many seconds
-    /// old) before the youngest worker is paused.
+    /// Seconds of lookback the guard's pause needs: the `pswpin` rate runs
+    /// from the lookback baseline (a sample 10 s to this many seconds old)
+    /// to now, and must stay at or above the gate before the youngest worker
+    /// is paused.
     pub guard_swapin_window_s: u64,
     /// Swap-ins per second below which swap counts as quiet again (one tenth of
     /// the pause gate), together with PSI `full` avg10 below 1.0: a paused

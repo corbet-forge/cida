@@ -327,6 +327,22 @@ impl GuardProcess {
             if !unit.starts_with("cida-admit-") || !unit.ends_with(".scope") {
                 continue;
             }
+            // Defensive SIGCONT first: a worker left stopped (T) cannot be
+            // killed cleanly and must never be orphaned in teardown.
+            let mut cont = Command::new("systemctl");
+            cont.args([
+                "--user",
+                "kill",
+                "--signal=SIGCONT",
+                "--kill-whom=all",
+                unit,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            if let Ok(mut child) = cont.spawn() {
+                let _ = wait_child_timeout(&mut child, Duration::from_secs(5));
+            }
             let mut cmd = Command::new("systemctl");
             cmd.args([
                 "--user",
@@ -1134,9 +1150,7 @@ fn write_engine_proc(proc_root: &Path, pswpin: u64, refault_anon: u64, psi_full_
         "MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n",
     )
     .expect("meminfo");
-    for _ in 0..2 {
-        // Pressure file written per reading below; self/cgroup is static.
-    }
+    // Pressure file is written per reading below; self/cgroup is static.
     std::fs::write(
         proc_root.join("self/cgroup"),
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice\n",
@@ -1386,11 +1400,12 @@ fn real_scope_guard_quiet_swap_does_nothing_and_pauses_youngest_on_active_swap()
     assert!(old.try_wait().is_none() && young.try_wait().is_none());
 
     // --- §3: sustained active swap pauses the youngest only. ----------------
-    // Seeded lookback: pswpin rate ≥ gate (1000/s over the band) with PSI
+    // Seeded lookback: pswpin rate ≥ gate (1000/s baseline-to-now) with PSI
     // full ≥ 1.0. Real `systemctl kill SIGSTOP` against the real scopes.
-    // The fake clock runs ahead of wall time by design; the lookback band is
-    // [now−60 s, now−10 s], so the pause lands on the third seeded wake,
-    // exactly as in the engine's unit tests. `run_once` also evaluates the
+    // The fake clock runs ahead of wall time by design; the baseline is the
+    // oldest sample 10–60 s old and the rate runs to now, so the pause lands
+    // on the third seeded wake, exactly as in the engine's unit tests.
+    // `run_once` also evaluates the
     // over-reservation stop on the same wakes — harmless here (workers sit
     // far below their stop thresholds) — but a verify failure there (e.g. a
     // `systemctl show` timeout under load) must not be mistaken for a pause
