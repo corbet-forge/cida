@@ -1036,6 +1036,9 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        // Every `_measure` candidate stayed detached (never armed), so none
+        // claimed `root`: remove it here instead of leaking the temp dir.
+        let _ = std::fs::remove_dir_all(root);
         false
     }
 

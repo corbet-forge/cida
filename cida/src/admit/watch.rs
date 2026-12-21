@@ -1027,7 +1027,10 @@ impl<'a> Engine<'a> {
     }
 
     /// `--once`: evaluate every armed reservation once (with `--confirm-now`, back to back)
-    /// and exit. Does not wait for events.
+    /// and exit. Does not wait for events, but does wait out one grace for any scope
+    /// still pending a KILL when the pass ends (the ceiling sweep parks its victims in
+    /// `pending_kills` without firing; `evaluate_all` only fires KILLs for the
+    /// over-reservation group it stops itself).
     pub fn run_once(&mut self, waiter: &mut dyn Waiter, confirm_now: bool) {
         let table = self.load();
         // Ceilings first: `guard --once` must catch pids-ceiling hits too,
@@ -1035,6 +1038,17 @@ impl<'a> Engine<'a> {
         self.sweep_pids_ceilings(&table);
         let table = self.load();
         self.evaluate_all(&table, confirm_now, waiter);
+        if !self.pending_kills.is_empty() {
+            // Survivors of the ceiling sweep (or of a stop `evaluate_all`
+            // collected but whose group path left them pending): one shared
+            // grace wait through the waiter, then KILL — the same single-wait
+            // shape `stop_group` uses for over-reservation stops.
+            let grace = Duration::from_secs(self.watcher.settings.grace_s);
+            if let Err(e) = waiter.wait(Some(grace)) {
+                let _ = writeln!(self.log, "cida admit: waiting out the grace failed: {e}");
+            }
+            self.fire_due_kills(true);
+        }
     }
 
     /// The event loop (forever, or `max_steps` iterations for tests). Blocks in `wait` with
@@ -2397,19 +2411,46 @@ mod tests {
         w.save(vec![r.clone()]);
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = pressure_watcher(&w, false);
+        let mut watcher = pressure_watcher(&w, false);
+        // A nonzero grace distinct from the default (10s): the `--once` KILL
+        // path must wait exactly this long through the waiter, once.
+        watcher.settings.grace_s = 7;
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         let mut eng = Engine::new(&watcher, &units, &mut log);
         eng.run_once(&mut waiter, true);
+        let kills = units.kill_calls();
         assert!(
-            units
-                .kill_calls()
+            kills
                 .iter()
                 .any(|(u, s)| u == &r.unit && *s == Signal::Term),
-            "{:?}",
-            units.kill_calls()
+            "TERM expected: {kills:?}"
         );
+        // The sweep only TERMs and parks the scope in `pending_kills`; `--once`
+        // must wait the grace and then KILL survivors (review defect: `run_once`
+        // dropped the SIGKILL when no over-reservation stop followed).
+        assert!(
+            kills
+                .iter()
+                .any(|(u, s)| u == &r.unit && *s == Signal::Kill),
+            "KILL expected after the grace wait: {kills:?}"
+        );
+        let grace_waits: Vec<_> = waiter
+            .wait_calls
+            .iter()
+            .filter(|d| d.is_some_and(|dt| dt == Duration::from_secs(7)))
+            .collect();
+        assert_eq!(
+            grace_waits.len(),
+            1,
+            "exactly one grace wait expected: {:?}",
+            waiter.wait_calls
+        );
+        // The ceiling stop, not an over-reservation one: the scope is well
+        // under its stop threshold (1 GiB committed vs 2 GiB stop_kib).
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why, StopReason::PidsCeiling, "{events:?}");
     }
 
     #[test]
@@ -2449,6 +2490,51 @@ mod tests {
         );
     }
 
+    /// A waiter that materializes a pids-ceiling hit on its FIRST `wait`, i.e.
+    /// after `setup_loop`, the startup sweep, watch sync and the startup
+    /// evaluation have all run. Deferred-write tests use it so the hit can only
+    /// be caught by the wake under test, never by the startup sweep.
+    struct CeilingOnFirstWait {
+        inner: FakeWaiter,
+        cg_dir: PathBuf,
+        wrote: bool,
+    }
+
+    impl CeilingOnFirstWait {
+        fn new(cg_dir: PathBuf) -> CeilingOnFirstWait {
+            CeilingOnFirstWait {
+                inner: FakeWaiter::new(),
+                cg_dir,
+                wrote: false,
+            }
+        }
+    }
+
+    impl Waiter for CeilingOnFirstWait {
+        fn add_watch(&mut self, path: &Path) -> Option<i32> {
+            self.inner.add_watch(path)
+        }
+        fn remove_watch(&mut self, wd: i32) {
+            self.inner.remove_watch(wd)
+        }
+        fn watch_pressure(
+            &mut self,
+            path: &Path,
+            stall_us: u64,
+            window_us: u64,
+        ) -> Result<(), String> {
+            self.inner.watch_pressure(path, stall_us, window_us)
+        }
+        fn wait(&mut self, deadline: Option<Duration>) -> Result<Vec<Event>, String> {
+            if !self.wrote {
+                self.wrote = true;
+                std::fs::write(self.cg_dir.join("pids.events"), "max 1\n").expect("w");
+                std::fs::write(self.cg_dir.join("pids.current"), "999\n").expect("w");
+            }
+            self.inner.wait(deadline)
+        }
+    }
+
     #[test]
     fn state_changed_sweep_stops_new_pids_ceiling_hit() {
         let w = World::new("state-changed-pids");
@@ -2470,13 +2556,10 @@ mod tests {
         units.set(&r.unit, w.facts_for(&r));
         let watcher = pressure_watcher(&w, false);
         let mut log: Vec<u8> = Vec::new();
-        let mut waiter = FakeWaiter::new();
-        // Wake 1: state file changed. The ceiling hit appears only now
-        // (written before the loop's first reload would see it is not needed:
-        // the sweep must run in the state_changed branch itself).
-        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
-        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
-        waiter.push(vec![Event {
+        // The ceiling hit materializes on the first `wait`, after the startup
+        // sweep: only the state_changed branch's own sweep can stop it.
+        let mut waiter = CeilingOnFirstWait::new(dir.clone());
+        waiter.inner.push(vec![Event {
             path: w.state.join("reservations.json"),
             modify: true,
             ignored: false,
@@ -2503,10 +2586,10 @@ mod tests {
         let w = World::new("double-stop");
         let gib = 1024u64 * 1024;
         // Over memory threshold AND over pids ceiling: one wake with both
-        // event files must stop once (requeued, not blocked).
+        // event files must stop once (requeued, not blocked). The ceiling hit
+        // materializes on the first `wait` (after the startup sweep), so the
+        // stop is attributable to the wake under test.
         let (cg, ino, dir) = w.make_scope(&"l".repeat(32), 8 * gib * 1024);
-        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
-        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
         let mut r = w.armed(
             &"l".repeat(32),
             "builder",
@@ -2525,8 +2608,8 @@ mod tests {
         let mut watcher = pressure_watcher(&w, false);
         watcher.settings.stop_samples = 1;
         let mut log: Vec<u8> = Vec::new();
-        let mut waiter = FakeWaiter::new();
-        waiter.push(vec![
+        let mut waiter = CeilingOnFirstWait::new(dir.clone());
+        waiter.inner.push(vec![
             Event {
                 path: dir.join("pids.events"),
                 modify: true,

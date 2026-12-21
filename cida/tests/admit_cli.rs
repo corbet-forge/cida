@@ -917,6 +917,49 @@ fn cli_run_tasksmax_repo_and_list_metrics() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `admit enter --config <p>` must be accepted: `enter_main` pre-scans the head
+/// args for `--config` (so `load_with_env` sees it) and the flag loop needs its
+/// own arm, or every direct `enter --config` fails as an unknown argument.
+/// Reachable failure here: no pending reservation for the id, so `enter`
+/// refuses with exit 4 (never the exit-2 usage error) and the command never runs.
+#[test]
+fn cli_enter_accepts_config_flag() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT_ENTER: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT_ENTER.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "cida-admit-enter-config-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    let cfg = root.join("admit.json");
+    std::fs::write(&cfg, "{}\n").expect("w");
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let out = std::process::Command::new(bin)
+        .args(["admit", "enter", "--id", &"e".repeat(32), "--state-dir"])
+        .arg(&state)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["--", "/bin/sh", "-c", "exit 0"])
+        .env_remove("CIDA_ADMIT_CONFIG")
+        .output()
+        .expect("run cida admit enter");
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "enter --config must be parsed (exit 4 refuse), not a usage error: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("unknown argument"),
+        "stderr must not call --config unknown: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Slice 03: `cida guard` requeue-once marks end to end (binary, fakes only).
 /// A stopped `--work-id` is refused blindly by `admit` and `admit run` (even
 /// with `--wait`); `--from-requeue` consumes the single retry, whose clean exit

@@ -2406,6 +2406,12 @@ fn enter_main(args: &[String]) -> i32 {
                 Ok(v) => systemctl = Some(v),
                 Err(e) => return usage_err(&e),
             },
+            // Already consumed by the pre-scan above (which fed `load_with_env`);
+            // consume the value here too so `--config <p>` is not unknown.
+            "--config" => match take(&mut i) {
+                Ok(_) => {}
+                Err(e) => return usage_err(&e),
+            },
             "--peak-window" => match take(&mut i) {
                 Ok(v) => match v.parse::<usize>() {
                     Ok(n) => settings.peak_window = n,
@@ -2807,6 +2813,12 @@ pub fn main_entry(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // The env-mutating precedence tests below share `CIDA_ADMIT_*` variables
+    // and run in parallel by default; this lock serializes them (assertions
+    // unchanged) so one test's env cannot leak into another's load.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn settings() -> Settings {
         Settings::default()
@@ -3938,6 +3950,7 @@ mod tests {
 
     #[test]
     fn load_with_env_precedence_env_over_config() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
         // Guard against an ambient CIDA_ADMIT_* leaking in from the test runner.
         let keys = [
             "CIDA_ADMIT_CONFIG",
@@ -3979,6 +3992,7 @@ mod tests {
 
     #[test]
     fn cli_flags_beat_env_and_config() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let keys = [
             "CIDA_ADMIT_CONFIG",
             "CIDA_ADMIT_RESERVE_MIB",
