@@ -1260,3 +1260,22 @@ fn a_damaged_complete_last_line_is_not_dropped() {
         assert_eq!(fs::read(aside).unwrap(), &raw[kept..], "{counted}");
     }
 }
+
+#[test]
+fn a_clock_jump_does_not_take_a_lease_from_its_living_process() {
+    let l = Ledger::open(dir("clock-jump"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let a = l.commission_attempt(&s.id, 2).unwrap();
+    l.acquire_lease(&a.id, "w", std::process::id(), 60, 1000)
+        .unwrap();
+    let report = l.reconcile(1000 + 3600).unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(now_at(&l, &a.id).state, ItemState::Running);
+    let why = l.why(&a.id, 1000 + 3600).unwrap().summary;
+    assert!(why.contains("still runs"), "{why}");
+
+    // A lease that names no process is taken by time, as before.
+    l.release_lease(&a.id, "w", 1000).unwrap();
+    l.acquire_lease(&a.id, "w", 0, 60, 1000).unwrap();
+    assert_eq!(l.reconcile(1061).unwrap().reclaimed_expired, vec![a.id]);
+}

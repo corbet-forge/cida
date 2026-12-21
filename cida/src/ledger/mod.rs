@@ -177,7 +177,9 @@ impl Ledger {
                 let expired = lease.expires_at <= now;
                 let boot = current_boot_id(&self.proc_root);
                 let alive = lease_process_alive(&self.proc_root, &boot, &lease);
-                let note = if expired {
+                let note = if expired && lease_process_proven(&boot, &lease, alive) {
+                    " [lease expired; its process still runs, so it keeps it]"
+                } else if expired {
                     " [lease expired; pending reconcile]"
                 } else if !alive {
                     " [process gone; pending reconcile]"
@@ -1257,8 +1259,9 @@ impl Ledger {
             let (expired, dead) = match &item.lease {
                 None => (true, false),
                 Some(l) => {
-                    let exp = l.expires_at <= now;
                     let alive = lease_process_alive(&proc_root, &boot, l);
+                    // Time alone, which a clock jump moves, never takes a lease from its process.
+                    let exp = l.expires_at <= now && !lease_process_proven(&boot, l, alive);
                     (exp, !alive)
                 }
             };
@@ -2216,6 +2219,16 @@ fn lease_process_alive(proc_root: &Path, current_boot: &str, lease: &Lease) -> b
         }
     }
     true
+}
+
+/// Whether the process that took the lease is known to be the one still running: it lives, on
+/// the same boot, with the start time it had then. A lease without a process is not.
+fn lease_process_proven(current_boot: &str, lease: &Lease, alive: bool) -> bool {
+    alive
+        && lease.pid != 0
+        && lease.pid_starttime.is_some()
+        && !current_boot.is_empty()
+        && lease.boot_id == current_boot
 }
 
 /// Default ledger directory: `$CIDA_LEDGER_DIR`, else `$XDG_STATE_HOME/cida/ledger`,

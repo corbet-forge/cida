@@ -1315,10 +1315,16 @@ fn leases_renew_expire_and_reconcile_dead_or_rebooted_processes() {
         ItemState::Running
     );
 
-    // At t=220, s1's lease expires -> reclaimed to Ready.
-    let rep2 = ledger.reconcile(220).unwrap();
+    // At t=220 s1's lease expires, but its process still runs: time alone does not take it.
+    assert!(ledger.reconcile(220).unwrap().is_empty());
+    // With the process gone as well, the expired lease is reclaimed to Ready.
+    let stat = fs::read(proc_root.join("1001/stat")).unwrap();
+    fs::remove_dir_all(proc_root.join("1001")).unwrap();
+    let rep2 = ledger.reconcile(221).unwrap();
     assert_eq!(rep2.reclaimed_expired, vec![s1.id.clone()]);
     assert_eq!(ledger.get(&s1.id).unwrap().unwrap().state, ItemState::Ready);
+    fs::create_dir_all(proc_root.join("1001")).unwrap();
+    fs::write(proc_root.join("1001/stat"), stat).unwrap();
 
     // Re-acquire s1 under boot-1, then simulate a reboot (boot-2) -> reclaimed on startup!
     ledger
