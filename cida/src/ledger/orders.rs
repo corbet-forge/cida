@@ -2,7 +2,7 @@
 
 use crate::ledger::chain::{self, store};
 use crate::ledger::model::{
-    ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, Zone,
+    HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, Zone,
 };
 use crate::ledger::store::LedgerState;
 use crate::ledger::{compute_order_blockers, graph, restored_non_held_state};
@@ -26,6 +26,146 @@ pub fn never_wider(state: &LedgerState, slice_id: &str, zone: Zone) -> Result<()
             )))
         }
         _ => Ok(()),
+    }
+}
+
+/// Whether `item` belongs to the order `id`, directly or through the replan orders below it.
+fn is_below(state: &LedgerState, item: &WorkItem, id: &str) -> bool {
+    let mut next = item.order_id.as_deref();
+    for _ in 0..state.items.len() {
+        match next {
+            Some(o) if o == id => return true,
+            Some(o) => next = state.items.get(o).and_then(|i| i.order_id.as_deref()),
+            None => break,
+        }
+    }
+    false
+}
+
+/// The hold of an order the owner stopped, also one that applies from the end of its planning run.
+/// An order held only because what it replans is held does not count.
+fn stop_of(order: &WorkItem) -> Option<&HoldRecord> {
+    order.hold.as_ref().filter(|h| {
+        order.kind == ItemKind::Order
+            && order.state != ItemState::Terminal
+            && h.cause == HoldCause::Manual
+    })
+}
+
+/// The held order that keeps `item` stopped.
+pub fn stopping_order<'a>(state: &'a LedgerState, item: &WorkItem) -> Option<&'a WorkItem> {
+    let slice = chain::owning_slice(state, item);
+    state
+        .items
+        .values()
+        .filter(|order| stop_of(order).is_some() && order.id != item.id)
+        .find(|order| {
+            is_below(state, item, &order.id) || slice.is_some_and(|s| is_below(state, s, &order.id))
+        })
+}
+
+/// The abandoned order `order` belongs to, if it belongs to one.
+pub fn abandoned_above<'a>(state: &'a LedgerState, order: &WorkItem) -> Option<&'a WorkItem> {
+    state.items.values().find(|above| {
+        above.kind == ItemKind::Order
+            && matches!(above.outcome, Some(Outcome::Abandoned { .. }))
+            && is_below(state, order, &above.id)
+    })
+}
+
+/// Bring the slices and replan orders in line with the holds on their orders: what an order the
+/// owner held has under it stops, and what no held order covers any more is let go again. Items
+/// held for a reason of their own keep that reason.
+pub fn enforce_holds(state: &mut LedgerState, upserts: &mut BTreeMap<String, WorkItem>, now: i64) {
+    let open: Vec<String> = state
+        .items
+        .values()
+        .filter(|it| matches!(it.kind, ItemKind::Slice | ItemKind::Order))
+        .filter(|it| it.state != ItemState::Terminal)
+        .map(|it| it.id.clone())
+        .collect();
+    for id in open {
+        let Some(mut item) = state.items.get(&id).cloned() else {
+            continue;
+        };
+        let stop = stopping_order(state, &item).and_then(|order| {
+            stop_of(order).map(|hold| HoldRecord {
+                reason: format!("order {} is held: {}", order.id, hold.reason),
+                owner: hold.owner.clone(),
+                detail: Some(format!("unhold {}", order.id)),
+                since: now,
+                cause: HoldCause::Order,
+            })
+        });
+        let is_slice = item.kind == ItemKind::Slice;
+        match (stop, item.hold.as_ref().map(|h| h.cause)) {
+            (Some(hold), None) => {
+                if item.state != ItemState::Running {
+                    item.state = ItemState::Held;
+                }
+                item.hold = Some(hold.clone());
+                item.updated_at = now;
+                store(state, upserts, item);
+                if is_slice {
+                    chain::hold_chain(state, upserts, &id, &hold, now);
+                }
+            }
+            (None, Some(HoldCause::Order)) => {
+                item.hold = None;
+                if item.state == ItemState::Held {
+                    item.state = restored_non_held_state(state, &item);
+                }
+                item.updated_at = now;
+                store(state, upserts, item);
+                if is_slice {
+                    chain::unhold_chain(state, upserts, &id, now);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Abandoning an order drops the slices and replan orders under it. What runs is let finish, and
+/// what would follow it is dropped with its slice.
+pub fn abandon_below(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    order: &WorkItem,
+    reason: &str,
+    by: &str,
+    now: i64,
+) {
+    // A replan order whose slice has been taken over has done its work: the parts stay.
+    let done = replan_target(order)
+        .and_then(|id| state.items.get(id))
+        .is_some_and(|t| matches!(t.outcome, Some(Outcome::Superseded { .. })));
+    if done {
+        return;
+    }
+    let under: Vec<String> = state
+        .items
+        .values()
+        .filter(|it| matches!(it.kind, ItemKind::Slice | ItemKind::Order))
+        .filter(|it| it.state != ItemState::Terminal && it.id != order.id)
+        .filter(|it| is_below(state, it, &order.id))
+        .map(|it| it.id.clone())
+        .collect();
+    let why = format!("order {} abandoned: {reason}", order.id);
+    for id in under {
+        let Some(mut item) = state.items.get(&id).cloned() else {
+            continue;
+        };
+        // A running planner finishes; what it adds now is refused.
+        if item.kind == ItemKind::Order && item.state == ItemState::Running {
+            continue;
+        }
+        let is_slice = item.kind == ItemKind::Slice;
+        chain::abandon(&mut item, why.clone(), by, now);
+        store(state, upserts, item);
+        if is_slice {
+            chain::drop_chain(state, upserts, &id, now);
+        }
     }
 }
 

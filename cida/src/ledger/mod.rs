@@ -421,6 +421,12 @@ impl Ledger {
                         "cannot add slice to terminal order {oid}"
                     )));
                 }
+                if let Some(gone) = orders::abandoned_above(state, &ord) {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot add slice to order {oid}: order {} is abandoned",
+                        gone.id
+                    )));
+                }
                 if let Some(target) = orders::replan_target(&ord) {
                     orders::never_wider(state, target, class.zone)?;
                 }
@@ -477,14 +483,19 @@ impl Ledger {
                 }),
             };
 
-            let mut upserts = vec![item.clone()];
+            let id = item.id.clone();
+            let mut simulated = state.clone();
+            let mut upserts = BTreeMap::new();
+            chain::store(&mut simulated, &mut upserts, item);
             if let Some(ord) = updated_order {
-                upserts.push(ord);
+                chain::store(&mut simulated, &mut upserts, ord);
             }
+            orders::enforce_holds(&mut simulated, &mut upserts, now);
+            let item = simulated.items[&id].clone();
             Ok((
                 StatePatch {
                     next_id: state.next_id,
-                    upserts,
+                    upserts: upserts.into_values().collect(),
                 },
                 item,
             ))
@@ -861,6 +872,9 @@ impl Ledger {
             if item.kind == ItemKind::Slice {
                 chain::hold_chain(state, &mut upserts, id, &hold, now);
             }
+            if item.kind == ItemKind::Order {
+                orders::enforce_holds(state, &mut upserts, now);
+            }
             Ok((
                 StatePatch {
                     next_id: state.next_id,
@@ -884,6 +898,12 @@ impl Ledger {
                 return Err(LedgerError::InvalidTransition(format!(
                     "item {id} is {}, not held",
                     item.state
+                )));
+            }
+            if let Some(order) = orders::stopping_order(state, &item) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} stays stopped while order {0} is held: unhold {0}",
+                    order.id
                 )));
             }
             if let Some(slice) = chain::owning_slice(state, &item) {
@@ -930,6 +950,12 @@ impl Ledger {
             chain::store(state, &mut upserts, item.clone());
             if item.kind == ItemKind::Slice {
                 chain::unhold_chain(state, &mut upserts, id, now);
+            }
+            if item.kind == ItemKind::Order {
+                orders::enforce_holds(state, &mut upserts, now);
+                // What was kept from being marked while the order's hold covered it.
+                graph::settle_dependents(state, &mut upserts, now);
+                chain::hold_unclassified(state, &mut upserts, now);
             }
             orders::close_finished(state, &mut upserts, now);
             let item = state.items[id].clone();
@@ -1120,6 +1146,7 @@ impl Ledger {
             chain::drop_chain(&mut simulated, &mut upserts, slice_id, now);
             graph::settle_dependents(&mut simulated, &mut upserts, now);
             graph::no_cycle(&simulated)?;
+            orders::enforce_holds(&mut simulated, &mut upserts, now);
             orders::close_finished(&mut simulated, &mut upserts, now);
 
             state.next_id = simulated.next_id;
@@ -1376,6 +1403,7 @@ impl Ledger {
         graph::settle_dependents(&mut state, &mut upserts, now);
 
         chain::hold_unclassified(&mut state, &mut upserts, now);
+        orders::enforce_holds(&mut state, &mut upserts, now);
 
         // 4c: An order with a complete plan and nothing left to land is done.
         orders::close_finished(&mut state, &mut upserts, now);
@@ -1769,10 +1797,15 @@ fn apply_outcome_atomic(
         }
         chain::drop_chain(&mut simulated, &mut upserts, &item.id, now);
     }
-    if item.kind == ItemKind::Slice || landed_slice.is_some() {
+    if let (ItemKind::Order, Outcome::Abandoned { reason, by }) = (item.kind, &outcome) {
+        simulated.items.insert(item.id.clone(), item.clone());
+        orders::abandon_below(&mut simulated, &mut upserts, &item, reason, by, now);
+    }
+    if matches!(item.kind, ItemKind::Slice | ItemKind::Order) || landed_slice.is_some() {
         simulated.items.insert(item.id.clone(), item.clone());
         graph::settle_dependents(&mut simulated, &mut upserts, now);
         graph::no_cycle(&simulated)?;
+        orders::enforce_holds(&mut simulated, &mut upserts, now);
         orders::close_finished(&mut simulated, &mut upserts, now);
     }
     if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {

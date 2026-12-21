@@ -355,6 +355,8 @@ pub enum HoldCause {
     /// The slice says neither who may compute it nor what kind of work it is; lifted only by
     /// superseding or abandoning it.
     Unclassified,
+    /// The owner held the order the item belongs to; lifted with that order's hold.
+    Order,
 }
 
 /// Details specific to an `Order` item.
