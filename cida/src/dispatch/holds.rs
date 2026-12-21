@@ -10,10 +10,10 @@
 //!   triggers immediate reconciliation.
 
 use crate::admit::peaks::format_iso8601_utc;
+use crate::admit::requeue::append_line;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// One recorded hold for a ready item that was not started.
@@ -145,12 +145,7 @@ impl HoldStore {
         fs::create_dir_all(&self.state_dir)
             .map_err(|e| format!("create state dir {}: {e}", self.state_dir.display()))?;
         let path = holds_log_path(&self.state_dir);
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        writeln!(f, "{line}").map_err(|e| format!("write {}: {e}", path.display()))?;
+        append_line(&path, &line).map_err(|e| format!("append to {}: {e}", path.display()))?;
         self.active.insert(entry.item.clone(), entry.clone());
         Ok(entry)
     }
@@ -189,12 +184,7 @@ impl HoldStore {
         let path = events_log_path(&self.state_dir);
         let line =
             serde_json::to_string(fault).map_err(|e| format!("serialize fault event: {e}"))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        writeln!(f, "{line}").map_err(|e| format!("write {}: {e}", path.display()))?;
+        append_line(&path, &line).map_err(|e| format!("append to {}: {e}", path.display()))?;
         Ok(())
     }
 }
