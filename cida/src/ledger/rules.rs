@@ -493,14 +493,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                 ));
             }
             if let ItemDetails::Review(rev) = &item.details {
-                if rev.base_commit != *reviewed_base || rev.tip_commit != *reviewed_tip {
-                    return Err(LedgerError::ReviewedTipMismatch {
-                        expected_base: rev.base_commit.clone(),
-                        expected_tip: rev.tip_commit.clone(),
-                        got_base: reviewed_base.clone(),
-                        got_tip: reviewed_tip.clone(),
-                    });
-                }
+                check_reviewed_range(rev, reviewed_base, reviewed_tip)?;
                 check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
             }
             Ok(RuleTrigger::ReviewLand)
@@ -511,6 +504,8 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                 reviewer,
                 reviewer_maker,
                 reviewer_session,
+                reviewed_base,
+                reviewed_tip,
                 ..
             },
         ) => {
@@ -520,6 +515,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                 ));
             }
             if let ItemDetails::Review(rev) = &item.details {
+                check_reviewed_range(rev, reviewed_base, reviewed_tip)?;
                 check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
             }
             Ok(RuleTrigger::ReviewFix)
@@ -576,6 +572,19 @@ pub fn unproven_maker<'a>(review: &'a ReviewDetails, reviewer_maker: &str) -> Op
     builder
         .eq_ignore_ascii_case(reviewer_maker.trim())
         .then_some(builder)
+}
+
+/// A verdict binds to exactly the range that was asked about.
+fn check_reviewed_range(rev: &ReviewDetails, base: &str, tip: &str) -> Result<(), LedgerError> {
+    if rev.base_commit == base && rev.tip_commit == tip {
+        return Ok(());
+    }
+    Err(LedgerError::ReviewedTipMismatch {
+        expected_base: rev.base_commit.clone(),
+        expected_tip: rev.tip_commit.clone(),
+        got_base: base.to_string(),
+        got_tip: tip.to_string(),
+    })
 }
 
 /// Independence is judged by the session: nobody reviews their own session's work, and one

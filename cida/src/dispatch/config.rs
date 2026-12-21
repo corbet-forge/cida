@@ -784,10 +784,17 @@ pub fn resolve_execution_outcome(
                 .and_then(|p| p.feedback.clone().or_else(|| p.reason.clone()))
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(reason_text);
+            // The ledger refuses a verdict that names another range, or none.
             Ok(Outcome::Fix {
                 reviewer,
                 reviewer_maker,
                 feedback,
+                reviewed_base: payload
+                    .and_then(|p| p.reviewed_base.clone())
+                    .unwrap_or_default(),
+                reviewed_tip: payload
+                    .and_then(|p| p.reviewed_tip.clone())
+                    .unwrap_or_default(),
                 reviewer_session: payload.and_then(|p| p.reviewer_session.clone()),
             })
         }

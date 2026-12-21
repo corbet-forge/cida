@@ -1248,6 +1248,8 @@ fn cmd_outcome(args: &[String]) -> i32 {
         "fix" => Outcome::Fix {
             reviewer: reviewer.unwrap_or_default(),
             reviewer_maker: reviewer_maker.unwrap_or_default(),
+            reviewed_base: reviewed_base.unwrap_or_default(),
+            reviewed_tip: reviewed_tip.unwrap_or_default(),
             feedback: feedback.unwrap_or_default(),
             reviewer_session: session,
         },

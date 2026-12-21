@@ -685,6 +685,8 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                     reviewer_session: None,
                     reviewer: "rev-b".into(),
                     reviewer_maker: "maker-b".into(),
+                    reviewed_base: "base1".into(),
+                    reviewed_tip: "tip1".into(),
                     feedback: "handle empty input".into(),
                 },
                 110,
@@ -1391,6 +1393,8 @@ fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
                 reviewer_session: None,
                 reviewer: "reviewer-b".to_string(),
                 reviewer_maker: "maker-b".to_string(),
+                reviewed_base: "base0".to_string(),
+                reviewed_tip: "tip1".to_string(),
                 feedback: "please fix".to_string(),
             },
             104,
@@ -1483,6 +1487,8 @@ fn verdict(maker: &str, session: Option<&str>, fix: bool) -> Outcome {
         Outcome::Fix {
             reviewer: "r".into(),
             reviewer_maker: maker.into(),
+            reviewed_base: "base1".into(),
+            reviewed_tip: "tip1".into(),
             feedback: "no".into(),
             reviewer_session: session.map(str::to_string),
         }

@@ -488,10 +488,12 @@ fn assert_bounded(name: &str, mut round: impl FnMut(&Ledger, &WorkItem, usize) -
     panic!("{name}: 60 rounds and no bound; last {}", current.id);
 }
 
-fn fix() -> Outcome {
+fn fix(base: &str, tip: &str) -> Outcome {
     Outcome::Fix {
         reviewer: "r".into(),
         reviewer_maker: "b".into(),
+        reviewed_base: base.into(),
+        reviewed_tip: tip.into(),
         feedback: "no".into(),
         reviewer_session: None,
     }
@@ -500,8 +502,9 @@ fn fix() -> Outcome {
 #[test]
 fn review_fix_rounds_are_bounded() {
     assert_bounded("fix", |l, attempt, i| {
-        let review = next(l, &attempt.id, passed(&format!("c{i}")));
-        next(l, &review.id, fix())
+        let tip = format!("c{i}");
+        let review = next(l, &attempt.id, passed(&tip));
+        next(l, &review.id, fix("b", &tip))
     });
 }
 
@@ -645,7 +648,7 @@ fn attempts_carry_no_old_base_and_name_what_it_must_contain() {
 
     // What follows keeps the demand, and takes no base over either.
     let review = next(&l, &in_lib.id, passed("c1"));
-    let repair = next(&l, &review.id, fix());
+    let repair = next(&l, &review.id, fix("OLD", "c1"));
     assert_eq!(attempt_base(&repair), (None, vec!["NEW".to_string()]));
 }
 
@@ -858,4 +861,31 @@ fn a_hold_on_a_run_that_gives_up_stays_with_the_slice() {
     l.record_outcome(&attempt.id, abandoned(), 4).unwrap();
     assert_eq!(l.get(&s.id).unwrap().unwrap().state, ItemState::Held);
     assert!(l.commission_attempt(&s.id, 5).is_err(), "started again");
+}
+
+#[test]
+fn a_fix_verdict_names_exactly_the_range_that_was_asked_about() {
+    let l = Ledger::open(dir("fix-range"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let review = next(&l, &attempt.id, passed("c"));
+    for (base, tip) in [("b", "other"), ("other", "c"), ("", "")] {
+        let refused = l.record_outcome(&review.id, fix(base, tip), 3);
+        assert!(
+            matches!(refused, Err(LedgerError::ReviewedTipMismatch { .. })),
+            "{base}..{tip}: {refused:?}"
+        );
+    }
+    next(&l, &review.id, fix("b", "c"));
+}
+
+#[test]
+fn a_fix_verdict_recorded_without_a_range_still_loads() {
+    // What was written before is what is written now, less the two new fields.
+    let mut old = serde_json::to_value(fix("b", "c")).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    assert!(fields.remove("reviewed_base").is_some());
+    assert!(fields.remove("reviewed_tip").is_some());
+    let loaded: Outcome = serde_json::from_value(old).unwrap();
+    assert_eq!(loaded, fix("", ""));
 }

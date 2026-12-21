@@ -94,6 +94,7 @@ case $verdict in
       reviewed_base "$base" reviewed_tip "$actual" ;;
   FIX)
     result outcome fix reviewer "$name" reviewer_maker "$maker" reviewer_session "$session" \
+      reviewed_base "$base" reviewed_tip "$actual" \
       feedback "$(head -c 30000 "$out")" ;;
   *) invalid "first line is neither LAND nor FIX, see $out" ;;
 esac

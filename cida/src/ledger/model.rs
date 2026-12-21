@@ -261,6 +261,12 @@ pub enum Outcome {
         reviewer: String,
         reviewer_maker: String,
         feedback: String,
+        /// The range that was judged, as in `Land`. Empty only in records written before it
+        /// was demanded.
+        #[serde(default)]
+        reviewed_base: String,
+        #[serde(default)]
+        reviewed_tip: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviewer_session: Option<String>,
     },
