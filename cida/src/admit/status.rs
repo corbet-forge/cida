@@ -20,7 +20,7 @@
 
 use crate::admit::peaks;
 use crate::admit::probe::{parse_vmstat_pswpin, parse_vmstat_refault_anon, Probe as _, ProcProbe};
-use crate::admit::requeue::{self, RequeueEntry, StopEvent, StopReason};
+use crate::admit::requeue::{self, RequeueEntry, StopEvent};
 use crate::admit::reservations::{self, ResState, Reservation};
 use crate::admit::{format_gib, Settings};
 use std::collections::HashMap;
@@ -145,19 +145,12 @@ fn worker_state(
 /// `ts`). Events for ids that are not armed workers are ignored by the caller;
 /// an unreadable events file yields an empty map.
 fn paused_by_id(events: &[StopEvent]) -> HashMap<String, String> {
-    let mut paused: HashMap<String, String> = HashMap::new();
-    for ev in events {
-        match ev.why {
-            StopReason::PausedActiveSwap => {
-                paused.insert(ev.id.clone(), ev.ts.clone());
-            }
-            StopReason::ResumedSwapQuiet => {
-                paused.remove(&ev.id);
-            }
-            _ => {}
-        }
-    }
-    paused
+    // The one pause/resume interpretation, shared with the guard's restart
+    // recovery: the event behind each currently-paused id.
+    requeue::paused_events_by_id(events)
+        .into_iter()
+        .map(|(id, ev)| (id, ev.ts))
+        .collect()
 }
 
 fn worker_status(

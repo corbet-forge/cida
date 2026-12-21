@@ -190,6 +190,30 @@ pub fn append_stop_event(path: &Path, event: &StopEvent) -> Result<(), String> {
     writeln!(f, "{}", event.to_value()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// The pause event behind every currently-paused id in `events`: the latest
+/// `paused_active_swap` event for an id with no later `resumed_swap_quiet`
+/// event for that id. This is the one interpretation of the pause/resume
+/// events — `cida status` derives its paused flag from it and the guard's
+/// restart recovery (`crate::admit::watch::Engine::recover_paused`) rebuilds
+/// its in-memory paused set from it — so status and the guard can never
+/// disagree about whether a scope is paused. Duplicate pause events for one
+/// id keep the latest as the single entry.
+pub fn paused_events_by_id(events: &[StopEvent]) -> std::collections::HashMap<String, StopEvent> {
+    let mut paused: std::collections::HashMap<String, StopEvent> = std::collections::HashMap::new();
+    for ev in events {
+        match ev.why {
+            StopReason::PausedActiveSwap => {
+                paused.insert(ev.id.clone(), ev.clone());
+            }
+            StopReason::ResumedSwapQuiet => {
+                paused.remove(&ev.id);
+            }
+            _ => {}
+        }
+    }
+    paused
+}
+
 /// Read every stop event in `path`: a missing file reads as empty and malformed lines
 /// are skipped cleanly.
 pub fn read_stop_events(path: &Path) -> Vec<StopEvent> {

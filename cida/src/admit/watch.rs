@@ -362,7 +362,7 @@ impl<'a> Engine<'a> {
         now_fn: Box<dyn Fn() -> Instant + Send + Sync>,
         rolling: RollingProbe,
     ) -> Self {
-        Engine {
+        let mut engine = Engine {
             watcher,
             units,
             log,
@@ -376,6 +376,88 @@ impl<'a> Engine<'a> {
             paused: HashMap::new(),
             last_pause_at: None,
             now_fn,
+        };
+        engine.recover_paused();
+        engine
+    }
+
+    /// Rebuild the in-memory paused set from the stops events file, so a pause
+    /// made by a previous guard process (which the restarted systemd unit
+    /// replaced) survives the restart: the existing resume path then resumes
+    /// the recovered scope when swap is quiet, exactly as if no restart had
+    /// happened, instead of leaving it SIGSTOPped forever.
+    ///
+    /// The events are read with the status rule ([`requeue::paused_events_by_id`]):
+    /// an id is paused iff its latest pause/resume-relevant event is
+    /// `paused_active_swap` with no later `resumed_swap_quiet`. A missing or
+    /// unreadable events file starts empty (one log line) — recovery never
+    /// fails startup. An entry survives only when a live reservation with
+    /// that id is armed right now and the scope still verifies (the same
+    /// `verify_identity` + `Units::show` checks `resume_paused` applies
+    /// before signalling); a pause for a gone, pending, or unverifiable
+    /// scope is dropped silently (one log line, no event, no signal).
+    /// Recovery itself sends no signal and writes no event — signals happen
+    /// only through the existing resume/pause paths, and recovered entries
+    /// are excluded from re-pause exactly like live ones.
+    pub fn recover_paused(&mut self) {
+        let events_path =
+            requeue::stops_events_path(&self.watcher.settings, &self.watcher.state_dir);
+        // `read_stop_events` tolerates a missing/corrupt file (it returns
+        // what it can), so an unreadable file also reads as empty here; both
+        // cases start empty with one log line and never fail startup.
+        if !events_path.exists() {
+            self.log_line(&format!(
+                "cida-guard: no stops events file at {} to recover pauses from; starting with none paused",
+                events_path.display()
+            ));
+            return;
+        }
+        let events = requeue::read_stop_events(&events_path);
+        let paused_events = requeue::paused_events_by_id(&events);
+        if paused_events.is_empty() {
+            return;
+        }
+        let table = self.load();
+        // Deterministic order: recovered and dropped lines read in file
+        // order, not hash order.
+        let mut ids: Vec<&String> = paused_events.keys().collect();
+        ids.sort_by_key(|id| {
+            events
+                .iter()
+                .rposition(|e| &e.id == *id && e.why == StopReason::PausedActiveSwap)
+                .unwrap_or(usize::MAX)
+        });
+        for id in ids {
+            let ev = &paused_events[id];
+            let res = table.iter().find(|r| &r.id == id);
+            let survives = match res {
+                Some(res) => {
+                    res.state == ResState::Armed
+                        && self.units.show(&res.unit).is_ok()
+                        && self.verify(res).is_ok()
+                }
+                None => false,
+            };
+            if !survives {
+                self.log_line(&format!(
+                    "cida-guard: dropped recovered pause of {} ({}) from before restart; scope gone, not armed, or no longer verifiable",
+                    ev.unit, ev.class
+                ));
+                continue;
+            }
+            let info = PausedInfo {
+                unit: ev.unit.clone(),
+                ts: self.now(),
+                work_id: ev.work_id.clone(),
+                class: ev.class.clone(),
+                repo: ev.repo.clone(),
+                committed_kib: ev.memory_kib,
+            };
+            self.paused.insert(ev.id.clone(), info);
+            self.log_line(&format!(
+                "cida-guard: recovered pause of {} ({}) from before restart",
+                ev.unit, ev.class
+            ));
         }
     }
 
@@ -950,6 +1032,20 @@ impl<'a> Engine<'a> {
             if !self.swap_is_quiet(snap) {
                 continue;
             }
+            // Same identity gate as every signal: a paused scope (including
+            // one recovered from before a restart) is continued only while
+            // it still verifies as the factory scope it was paused as. A
+            // scope that no longer verifies is dropped without a signal —
+            // identity drift (a reused unit, a moved cgroup) must never be
+            // SIGCONTed on faith.
+            if let Err(why) = self.verify(res) {
+                self.paused.remove(&id);
+                self.log_line(&format!(
+                    "cida-guard: paused scope {} no longer verifies ({why}); dropping it without a signal",
+                    info.unit
+                ));
+                continue;
+            }
             if self.watcher.dry_run {
                 self.log_line(&format!(
                     "cida-guard: would resume {} (swap quiet)",
@@ -1410,6 +1506,17 @@ impl<'a> Engine<'a> {
     ) -> Result<(), String> {
         self.setup_loop(waiter)?;
         let mut table = self.load();
+        // Resume what swap-quiet allows before anything else at startup, so
+        // a pause recovered from before a restart (or any pause already
+        // held) is continued on this first pass — the same resume-first
+        // order `guard_pass` uses. Ceiling sweeps and over-reservation
+        // stops below then never act on a scope that was about to resume.
+        if !self.paused.is_empty() {
+            let table_now = table.clone();
+            if let Ok(snap) = self.fresh_snapshot() {
+                self.resume_paused(&table_now, &snap);
+            }
+        }
         // Catch scopes already over their process ceiling before watches are
         // armed (a `pids.events` wake may never come for a pre-existing hit).
         self.sweep_pids_ceilings(&table);
@@ -3662,5 +3769,454 @@ mod tests {
             "pids watch leaked: {:?}",
             waiter.inner.watched_paths()
         );
+    }
+
+    /// One armed builder scope below its stop threshold, so a guard pass can
+    /// only pause/resume it, never stop it.
+    fn one_builder_world(name: &str) -> (World, Reservation) {
+        let w = World::new(name);
+        let gib = 1024u64 * 1024;
+        let (cg, ino, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let mut r = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv-a",
+        );
+        r.work_id = Some("step-one".to_string());
+        w.save(vec![r.clone()]);
+        (w, r)
+    }
+
+    /// Append one stop event for `res` to the stops events file, as a previous
+    /// guard process would have left it.
+    fn seed_event(
+        w: &World,
+        res: &Reservation,
+        why: StopReason,
+        committed_kib: u64,
+    ) -> requeue::StopEvent {
+        let ev = requeue::new_event(
+            &res.id,
+            &res.unit,
+            &res.class,
+            res.repo.clone(),
+            res.work_id.clone(),
+            why,
+            "seeded for the recovery test".to_string(),
+            committed_kib,
+            res.peak_kib,
+        );
+        requeue::append_stop_event(
+            &requeue::stops_events_path(&Settings::default(), &w.state),
+            &ev,
+        )
+        .expect("seed event");
+        ev
+    }
+
+    fn seed_pause(w: &World, res: &Reservation, committed_kib: u64) -> requeue::StopEvent {
+        seed_event(w, res, StopReason::PausedActiveSwap, committed_kib)
+    }
+
+    #[test]
+    fn recovered_pause_resumes_on_first_quiet_run_once() {
+        let (w, r) = one_builder_world("recover-quiet-once");
+        meminfo(&w, 512 * 1024);
+        let pause = seed_pause(&w, &r, 777_000);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        // Recovery itself sends no signal and writes no event.
+        assert!(eng.paused.contains_key(&r.id), "pause recovered at startup");
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "recovery writes no event: {events:?}");
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(r.unit.clone(), Signal::Cont)],
+            "exactly one SIGCONT on the first quiet pass: {:?}",
+            units.kill_calls()
+        );
+        assert!(
+            !eng.paused.contains_key(&r.id),
+            "entry cleared after resume"
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
+        assert_eq!(events[1].id, r.id);
+        assert_eq!(events[1].unit, r.unit);
+        assert_eq!(events[1].class, "builder");
+        assert_eq!(events[1].work_id.as_deref(), Some("step-one"));
+        assert_eq!(
+            events[1].memory_kib, pause.memory_kib,
+            "resume record carries the committed-at-pause figure from the pause event"
+        );
+        // A pause/resume cycle never removes the reservation.
+        let left = reservations::peek_reservations(&w.state, "boot-test");
+        assert_eq!(left.items.len(), 1);
+        let text = String::from_utf8_lossy(&log);
+        assert!(
+            text.contains(&format!("recovered pause of {} (builder)", r.unit)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("resumed {} (swap quiet)", r.unit)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn recovered_pause_stays_paused_while_swap_active_then_resumes_when_quiet() {
+        let (w, r) = one_builder_world("recover-stays-paused");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 555_000);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(eng.paused.contains_key(&r.id));
+        let table = eng.load();
+        // PSI full pressure: swap is not quiet, the recovered scope stays
+        // frozen, with no signal and no new event (and no re-pause).
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(
+            units.kill_calls().is_empty(),
+            "swap still active across the restart: no signal at all: {:?}",
+            units.kill_calls()
+        );
+        assert!(
+            eng.paused.contains_key(&r.id),
+            "still paused (a real entry)"
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(
+            events.len(),
+            1,
+            "no new event while it stays paused: {events:?}"
+        );
+        // A later quiet wake resumes it.
+        clock.advance(50);
+        write_swap_reading(&w, 0, 0, 0.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(r.unit.clone(), Signal::Cont)],
+            "{:?}",
+            units.kill_calls()
+        );
+        assert!(!eng.paused.contains_key(&r.id));
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
+    }
+
+    #[test]
+    fn pause_followed_by_resume_recovers_nothing() {
+        let (w, r) = one_builder_world("recover-already-resumed");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 111_000);
+        seed_event(&w, &r, StopReason::ResumedSwapQuiet, 111_000);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(eng.paused.is_empty(), "a resumed pause recovers nothing");
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2, "no new events: {events:?}");
+        assert!(
+            !String::from_utf8_lossy(&log).contains("recovered pause of"),
+            "{}",
+            String::from_utf8_lossy(&log)
+        );
+    }
+
+    #[test]
+    fn unrecoverable_pauses_are_dropped_at_startup_without_signals() {
+        let w = World::new("recover-dropped");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        // Unverifiable: armed reservation whose unit no longer shows.
+        let (cg_u, ino_u, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let ru = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_u,
+            ino_u,
+            "inv-u",
+        );
+        // Pending: a pause event for a reservation that never armed.
+        let mut rp = w.armed(
+            &"b".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            "/x",
+            1,
+            "inv-p",
+        );
+        rp.state = ResState::Pending;
+        rp.cgroup = None;
+        rp.cgroup_inode = None;
+        rp.invocation_id = None;
+        rp.armed_at = None;
+        // Vanished: a pause event with no reservation at all.
+        let gone = w.armed(
+            &"c".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            "/x",
+            1,
+            "inv-g",
+        );
+        w.save(vec![ru.clone(), rp.clone()]);
+        seed_pause(&w, &ru, 1000);
+        seed_pause(&w, &rp, 2000);
+        seed_pause(&w, &gone, 3000);
+        let units = FakeUnits::new(); // no facts for any unit: nothing verifies
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(eng.paused.is_empty(), "nothing unrecoverable is kept");
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false); // startup (and the pass) must not fail or signal
+        let text = String::from_utf8_lossy(&log).into_owned();
+        let dropped = text
+            .lines()
+            .filter(|l| l.contains("dropped recovered pause"))
+            .count();
+        assert_eq!(dropped, 3, "one dropped line per dropped id:\n{text}");
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 3, "drops write no events: {events:?}");
+        let left = reservations::peek_reservations(&w.state, "boot-test");
+        assert_eq!(
+            left.items.len(),
+            2,
+            "reservations untouched by recovery drops"
+        );
+    }
+
+    #[test]
+    fn two_recovered_pauses_excluded_from_repause_youngest_unpaused_paused() {
+        let (w, ra, rb) = two_builder_world("recover-two");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg_c, ino_c, _) = w.make_scope(&"c".repeat(32), gib * 1024);
+        let mut rc = w.armed(
+            &"c".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_c,
+            ino_c,
+            "inv-c",
+        );
+        rc.armed_at = Some(3000);
+        w.save(vec![ra.clone(), rb.clone(), rc.clone()]);
+        seed_pause(&w, &ra, 4100);
+        seed_pause(&w, &rb, 4200);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        units.set(&rc.unit, w.facts_for(&rc));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(eng.paused.contains_key(&ra.id) && eng.paused.contains_key(&rb.id));
+        assert!(!eng.paused.contains_key(&rc.id));
+        let table = eng.load();
+        // Cold wake under PSI full pressure: resume blocked, no pause yet.
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        // Sustained-active-swap wake: the pause must land on rc, the youngest
+        // *unpaused* verified scope — recovered scopes are never re-paused.
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(rc.unit.clone(), Signal::Stop)],
+            "only the youngest unpaused scope is paused: {:?}",
+            units.kill_calls()
+        );
+        assert!(eng.paused.contains_key(&ra.id));
+        assert!(eng.paused.contains_key(&rb.id));
+        assert!(eng.paused.contains_key(&rc.id));
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[2].why, StopReason::PausedActiveSwap);
+        assert_eq!(events[2].id, rc.id);
+    }
+
+    #[test]
+    fn missing_events_file_starts_empty_and_quiet_pass_pauses_nothing() {
+        let (w, r) = one_builder_world("recover-missing-file");
+        meminfo(&w, 512 * 1024);
+        assert!(!w.state.join("stops.jsonl").exists());
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(eng.paused.is_empty());
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert!(
+            !w.state.join("stops.jsonl").exists(),
+            "a quiet pass with nothing to recover writes no events file"
+        );
+    }
+
+    #[test]
+    fn dry_run_once_with_recoverable_pause_changes_nothing() {
+        let (w, r) = one_builder_world("recover-dry-once");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 999_000);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, true);
+        let before_tree = w.snapshot_tree();
+        let before_events = std::fs::read_to_string(w.state.join("stops.jsonl")).expect("events");
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert!(
+            eng.paused.contains_key(&r.id),
+            "recovery runs in dry-run too (in memory only)"
+        );
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert!(
+            units.kill_calls().is_empty(),
+            "dry-run signals nothing: {:?}",
+            units.kill_calls()
+        );
+        let text = String::from_utf8_lossy(&log);
+        assert!(
+            text.contains(&format!("would resume {} (swap quiet)", r.unit)),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(w.state.join("stops.jsonl")).expect("events"),
+            before_events,
+            "dry-run writes no resume event"
+        );
+        assert_eq!(w.snapshot_tree(), before_tree, "dry-run changes no state");
+    }
+
+    #[test]
+    fn duplicated_pause_event_recovers_one_entry_and_one_sigcont() {
+        let (w, r) = one_builder_world("recover-duplicate-pause");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 222_000);
+        seed_pause(&w, &r, 222_000);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        assert_eq!(eng.paused.len(), 1, "duplicate pause events keep one entry");
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut waiter = FakeWaiter::new();
+        eng.run_once(&mut waiter, false);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(r.unit.clone(), Signal::Cont)],
+            "exactly one SIGCONT, never a double resume: {:?}",
+            units.kill_calls()
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(
+            events.len(),
+            3,
+            "two seeded pauses + one resume: {events:?}"
+        );
+        assert_eq!(events[2].why, StopReason::ResumedSwapQuiet);
+    }
+
+    #[test]
+    fn recovered_pause_resumes_at_loop_startup() {
+        let (w, r) = one_builder_world("recover-loop-startup");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 333_000);
+        write_swap_reading(&w, 0, 0, 0.0);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(1)).expect("loop");
+        assert_eq!(
+            units.kill_calls(),
+            vec![(r.unit.clone(), Signal::Cont)],
+            "the restarted loop resumes the recovered scope exactly once: {:?}",
+            units.kill_calls()
+        );
+        assert!(!eng.paused.contains_key(&r.id));
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
+    }
+
+    #[test]
+    fn recovered_set_agrees_with_status_paused_on_the_same_fixture() {
+        let (w, r) = one_builder_world("recover-status-agree");
+        meminfo(&w, 512 * 1024);
+        let pause = seed_pause(&w, &r, 444_000);
+        // `cida status` on the same fixture reports the worker paused...
+        let settings = Settings::default();
+        let report = crate::admit::status::collect_status(
+            &settings,
+            &w.state,
+            &w.proc_root,
+            &w.cg_root,
+            reservations::now_epoch(),
+        );
+        let worker = report
+            .workers
+            .iter()
+            .find(|x| x.id == r.id)
+            .expect("worker listed");
+        assert!(worker.paused, "status shows the worker paused");
+        assert_eq!(worker.paused_at.as_deref(), Some(pause.ts.as_str()));
+        // ...and a fresh engine recovers exactly that pause.
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let info = eng.paused.get(&r.id).expect("the same pause is recovered");
+        assert_eq!(info.unit, pause.unit);
+        assert_eq!(info.class, pause.class);
+        assert_eq!(info.repo, pause.repo);
+        assert_eq!(info.work_id, pause.work_id);
+        assert_eq!(info.committed_kib, pause.memory_kib);
+        assert_eq!(eng.paused.len(), 1);
     }
 }
