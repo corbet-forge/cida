@@ -706,7 +706,8 @@ pub fn build_single_successor(
                     source_tier: prev.source_tier,
                     builder: None,
                     builder_maker: None,
-                    base_commit: prev.base_commit.clone(),
+                    base_commit: None,
+                    required_commits: Vec::new(),
                     start_commit: prev.start_commit.clone(),
                     commit_id: None,
                     commit_ref: None,
@@ -731,7 +732,8 @@ pub fn build_single_successor(
                     source_tier: prev.source_tier,
                     builder: None,
                     builder_maker: None,
-                    base_commit: prev.base_commit.clone(),
+                    base_commit: None,
+                    required_commits: Vec::new(),
                     start_commit: prev.start_commit.clone(),
                     commit_id: None,
                     commit_ref: None,
@@ -756,7 +758,8 @@ pub fn build_single_successor(
                     source_tier: SourceTier::Stronger,
                     builder: None,
                     builder_maker: None,
-                    base_commit: prev.base_commit.clone(),
+                    base_commit: None,
+                    required_commits: Vec::new(),
                     start_commit: prev.start_commit.clone(),
                     commit_id: None,
                     commit_ref: None,
@@ -806,13 +809,9 @@ pub fn build_single_successor(
                 Outcome::Fix { feedback, .. } => feedback.clone(),
                 _ => String::new(),
             };
-            let (base_commit, start_commit, seed_empty_repo) = match &item.details {
-                ItemDetails::Review(r) => (
-                    Some(r.base_commit.clone()),
-                    Some(r.tip_commit.clone()),
-                    r.first_push,
-                ),
-                _ => (None, None, false),
+            let (start_commit, seed_empty_repo) = match &item.details {
+                ItemDetails::Review(r) => (Some(r.tip_commit.clone()), r.first_push),
+                _ => (None, false),
             };
             let attached = if feedback.is_empty() {
                 item.id.clone()
@@ -827,7 +826,8 @@ pub fn build_single_successor(
                     source_tier: SourceTier::Standard,
                     builder: None,
                     builder_maker: None,
-                    base_commit,
+                    base_commit: None,
+                    required_commits: Vec::new(),
                     start_commit,
                     commit_id: None,
                     commit_ref: None,
@@ -886,18 +886,10 @@ pub fn build_single_successor(
                 Outcome::Refused { reason, log } => format!("{}: {log}", reason.as_str()),
                 _ => String::new(),
             };
-            let (base_commit, start_commit, seed_empty_repo) = match &item.details {
-                ItemDetails::Check(c) => (
-                    c.base_commit.clone(),
-                    Some(c.commit_id.clone()),
-                    c.first_push,
-                ),
-                ItemDetails::Landing(l) => (
-                    l.base_commit.clone(),
-                    Some(l.commit_id.clone()),
-                    l.first_push,
-                ),
-                _ => (None, None, false),
+            let (start_commit, seed_empty_repo) = match &item.details {
+                ItemDetails::Check(c) => (Some(c.commit_id.clone()), c.first_push),
+                ItemDetails::Landing(l) => (Some(l.commit_id.clone()), l.first_push),
+                _ => (None, false),
             };
             Some(base(
                 ItemKind::Attempt,
@@ -907,7 +899,8 @@ pub fn build_single_successor(
                     source_tier: SourceTier::Standard,
                     builder: None,
                     builder_maker: None,
-                    base_commit,
+                    base_commit: None,
+                    required_commits: Vec::new(),
                     start_commit,
                     commit_id: None,
                     commit_ref: None,
@@ -977,6 +970,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit: None,
+                    required_commits: Vec::new(),
                     start_commit: None,
                     commit_id: None,
                     commit_ref: None,

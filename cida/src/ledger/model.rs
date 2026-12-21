@@ -398,7 +398,13 @@ pub struct AttemptDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_maker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The base the builder reported. None until it passed: an attempt is built on the target's
+    /// main as it is when the attempt starts.
     pub base_commit: Option<String>,
+    /// Landed commits of the slice's prerequisites in the same repository; that main must
+    /// contain them.
+    #[serde(default)]
+    pub required_commits: Vec<String>,
     /// Commit a repair attempt starts from (the reviewed or checked tip); `None` for a first build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_commit: Option<String>,

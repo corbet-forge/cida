@@ -383,6 +383,9 @@ fn print_item_human(item: &WorkItem) {
             if let Some(r) = &d.commit_ref {
                 println!("commit_ref: {r}");
             }
+            if !d.required_commits.is_empty() {
+                println!("required_commits: {}", d.required_commits.join(" "));
+            }
             if let Some(s) = &d.start_commit {
                 println!("start_commit: {s}");
             }

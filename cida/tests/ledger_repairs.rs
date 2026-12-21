@@ -610,3 +610,41 @@ fn unholding_a_bound_slice_grants_new_rounds() {
         .unwrap();
     assert!(fourth.bound_reached.is_none(), "{fourth:?}");
 }
+
+fn attempt_base(item: &WorkItem) -> (Option<String>, Vec<String>) {
+    let ItemDetails::Attempt(a) = &item.details else {
+        panic!("{item:?} is no attempt");
+    };
+    (a.base_commit.clone(), a.required_commits.clone())
+}
+
+#[test]
+fn attempts_carry_no_old_base_and_name_what_it_must_contain() {
+    let l = Ledger::open(dir("fresh-base"));
+    let lib = slice(&l, "o/lib", &[], Some("OLD"));
+    let same = slice(&l, "o/lib", std::slice::from_ref(&lib.id), Some("OLD"));
+    let other = slice(&l, "o/app", std::slice::from_ref(&lib.id), None);
+    let landing = to_landing(&l, &lib.id, "OLD", "NEW");
+    l.record_outcome(
+        &landing.id,
+        Outcome::Landed {
+            commit_id: "NEW".into(),
+        },
+        9,
+    )
+    .unwrap();
+
+    let in_lib = l.commission_attempt(&same.id, 10).unwrap();
+    assert_eq!(attempt_base(&in_lib), (None, vec!["NEW".to_string()]));
+    let in_app = l.commission_attempt(&other.id, 10).unwrap();
+    assert_eq!(
+        attempt_base(&in_app),
+        (None, Vec::new()),
+        "another repository"
+    );
+
+    // What follows keeps the demand, and takes no base over either.
+    let review = next(&l, &in_lib.id, passed("c1"));
+    let repair = next(&l, &review.id, fix());
+    assert_eq!(attempt_base(&repair), (None, vec!["NEW".to_string()]));
+}

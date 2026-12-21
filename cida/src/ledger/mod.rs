@@ -570,10 +570,8 @@ impl Ledger {
                     open.id
                 )));
             }
-            let (tier, streak, base_commit) = match &slice.details {
-                ItemDetails::Slice(sd) => {
-                    (sd.current_tier, sd.failure_streak, sd.base_commit.clone())
-                }
+            let (tier, streak) = match &slice.details {
+                ItemDetails::Slice(sd) => (sd.current_tier, sd.failure_streak),
                 _ => unreachable!(),
             };
             let attempt_number = next_attempt_number(state, Some(slice_id));
@@ -601,7 +599,8 @@ impl Ledger {
                     source_tier: tier,
                     builder: None,
                     builder_maker: None,
-                    base_commit,
+                    base_commit: None,
+                    required_commits: graph::required_commits(state, slice_id),
                     start_commit: None,
                     commit_id: None,
                     commit_ref: None,
@@ -1277,6 +1276,7 @@ impl Ledger {
                 if let Some(mut succ) =
                     build_single_successor(rule, &item, &outcome, new_id, now, next_att)
                 {
+                    graph::complete_successor(&state, &mut succ);
                     item.successor_ids.push(succ.id.clone());
                     item.updated_at = now;
                     report.created_missing_successors.push(succ.id.clone());
@@ -1643,6 +1643,7 @@ fn apply_outcome_atomic(
                         ))
                     })?;
                 item.successor_ids.push(succ.id.clone());
+                graph::complete_successor(&simulated, &mut succ);
                 if let Some(hold) = &pending_hold {
                     succ.state = ItemState::Held;
                     succ.hold = Some(hold.clone());

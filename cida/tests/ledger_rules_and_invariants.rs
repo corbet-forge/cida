@@ -1401,7 +1401,8 @@ fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
         panic!("expected attempt");
     };
     assert_eq!(ad.start_commit.as_deref(), Some("tip1"));
-    assert_eq!(ad.base_commit.as_deref(), Some("base0"));
+    // No fixed base is carried over: the repair is built on main as it is when it starts.
+    assert_eq!(ad.base_commit, None);
 
     // A transport retry keeps the starting point.
     let res = ledger

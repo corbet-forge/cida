@@ -1,7 +1,9 @@
 //! The prerequisite graph between slices: no dependent may wait for something that cannot come.
 
 use crate::ledger::chain::{self, store};
-use crate::ledger::model::{HoldCause, HoldRecord, ItemState, LedgerError, Outcome, WorkItem};
+use crate::ledger::model::{
+    HoldCause, HoldRecord, ItemDetails, ItemState, LedgerError, Outcome, WorkItem,
+};
 use crate::ledger::restored_non_held_state;
 use crate::ledger::store::LedgerState;
 use std::collections::{BTreeMap, HashSet};
@@ -21,6 +23,42 @@ pub fn resolve(state: &LedgerState, prerequisites: &[String]) -> Vec<String> {
         }
     }
     resolved
+}
+
+/// The commits a new attempt's base must contain: what the slice's prerequisites in the same
+/// repository landed as.
+pub fn required_commits(state: &LedgerState, slice_id: &str) -> Vec<String> {
+    let Some(slice) = state.items.get(slice_id) else {
+        return Vec::new();
+    };
+    resolve(state, &slice.prerequisites)
+        .iter()
+        .filter_map(|id| state.items.get(id))
+        .filter(|p| p.repo == slice.repo)
+        .filter_map(|p| match &p.outcome {
+            Some(Outcome::Landed { commit_id }) => Some(commit_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fill in what a new successor takes from its slice: an attempt what its base must contain, a
+/// review whose builder named no base the slice's, as the start of the reviewed range.
+pub fn complete_successor(state: &LedgerState, succ: &mut WorkItem) {
+    let Some(slice_id) = succ.slice_id.clone() else {
+        return;
+    };
+    match &mut succ.details {
+        ItemDetails::Attempt(a) => a.required_commits = required_commits(state, &slice_id),
+        ItemDetails::Review(r) if r.base_commit == "EMPTY" => {
+            if let Some(ItemDetails::Slice(sd)) = state.items.get(&slice_id).map(|s| &s.details) {
+                if let Some(base) = &sd.base_commit {
+                    r.base_commit = base.clone();
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn abandoned<'a>(state: &LedgerState, prerequisites: &'a [String]) -> Option<&'a String> {
