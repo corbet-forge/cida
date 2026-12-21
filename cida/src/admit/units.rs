@@ -17,11 +17,15 @@ pub struct UnitFacts {
     pub active_state: String,
 }
 
-/// Signals go through the unit only, never by pid.
+/// Signals go through the unit only, never by pid. `Stop`/`Cont` pause and resume a
+/// scope for the guard's sustained-active-swap leg (SIGSTOP to a cgroup's processes is
+/// the documented scope-freeze primitive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
     Term,
     Kill,
+    Stop,
+    Cont,
 }
 
 impl Signal {
@@ -29,6 +33,8 @@ impl Signal {
         match self {
             Signal::Term => "SIGTERM",
             Signal::Kill => "SIGKILL",
+            Signal::Stop => "SIGSTOP",
+            Signal::Cont => "SIGCONT",
         }
     }
 }
@@ -235,9 +241,17 @@ mod tests {
         );
         assert_eq!(fake.show("u.scope").expect("show").invocation_id, "i");
         fake.kill("u.scope", Signal::Term).expect("kill");
+        fake.kill("u.scope", Signal::Stop).expect("pause");
+        fake.kill("u.scope", Signal::Cont).expect("resume");
         assert_eq!(
             fake.kill_calls(),
-            vec![("u.scope".to_string(), Signal::Term)]
+            vec![
+                ("u.scope".to_string(), Signal::Term),
+                ("u.scope".to_string(), Signal::Stop),
+                ("u.scope".to_string(), Signal::Cont),
+            ]
         );
+        assert_eq!(Signal::Stop.as_str(), "SIGSTOP");
+        assert_eq!(Signal::Cont.as_str(), "SIGCONT");
     }
 }

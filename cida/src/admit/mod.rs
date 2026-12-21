@@ -129,8 +129,28 @@ pub struct Settings {
     /// Process ceiling: the most tasks (threads) admitted work may hold; `0` is no
     /// ceiling. Data only for now (config/env/flag), enforced by callers.
     pub tasks_max: u64,
-    /// Free-memory floor, in MiB, for guard pressure stops; data only for now.
+    /// Deprecated: still parsed for config compatibility; the guard's pressure
+    /// leg no longer reads it (owner policy 2026-12-21: the guard steps in only
+    /// when swap stays active, then pauses the youngest factory worker). It is
+    /// still reported by `cida status`.
     pub guard_floor_mib: u64,
+    /// Swap-ins (`pswpin`) per second at or above which swap counts as active
+    /// for the guard's sustained-active-swap pause (50 MiB/s read back; the
+    /// stopgap's start value). Admission's own quiet-swap gate is
+    /// `swapin_gate_per_s`; this one is only for pausing, so it is set much
+    /// higher: pausing is a heavier step than refusing a new start.
+    pub guard_swapin_gate_per_s: f64,
+    /// Seconds of lookback the guard's pause needs: swap must stay active across
+    /// a window of at least this many seconds (samples 10 s to this many seconds
+    /// old) before the youngest worker is paused.
+    pub guard_swapin_window_s: u64,
+    /// Swap-ins per second below which swap counts as quiet again (one tenth of
+    /// the pause gate), together with PSI `full` avg10 below 1.0: a paused
+    /// worker is resumed then.
+    pub guard_resume_swapin_per_s: f64,
+    /// Minimum seconds between two pauses by the guard, so a pause that does
+    /// not calm swap is not retried in a storm.
+    pub guard_pause_cooldown_s: u64,
     /// Linux PSI trigger stall bound, in microseconds (for a guard caller).
     pub psi_trigger_stall_us: u64,
     /// Linux PSI trigger window, in microseconds: 0.5 s to 10 s, stall at most the window.
@@ -178,6 +198,10 @@ impl Default for Settings {
             class_defaults_mib: std::collections::BTreeMap::new(),
             tasks_max: 2500,
             guard_floor_mib: 10240,
+            guard_swapin_gate_per_s: 12800.0,
+            guard_swapin_window_s: 60,
+            guard_resume_swapin_per_s: 1280.0,
+            guard_pause_cooldown_s: 90,
             psi_trigger_stall_us: 150_000,
             psi_trigger_window_us: 2_000_000,
             wait_retry_ms: 5000,
@@ -210,6 +234,15 @@ impl Settings {
         }
         if !self.pressure_full_gate.is_finite() || self.pressure_full_gate < 0.0 {
             return bad("pressure_full_gate");
+        }
+        if !self.guard_swapin_gate_per_s.is_finite() || self.guard_swapin_gate_per_s < 0.0 {
+            return bad("guard_swapin_gate_per_s");
+        }
+        if self.guard_swapin_window_s == 0 {
+            return bad("guard_swapin_window_s");
+        }
+        if !self.guard_resume_swapin_per_s.is_finite() || self.guard_resume_swapin_per_s < 0.0 {
+            return bad("guard_resume_swapin_per_s");
         }
         if self.peak_margin_percent == 0 {
             return bad("peak_margin_percent");
@@ -328,6 +361,22 @@ impl Settings {
         }
         take_u64("CIDA_ADMIT_TASKS_MAX", &mut s.tasks_max)?;
         take_u64("CIDA_ADMIT_GUARD_FLOOR_MIB", &mut s.guard_floor_mib)?;
+        take_f64(
+            "CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S",
+            &mut s.guard_swapin_gate_per_s,
+        )?;
+        take_u64(
+            "CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S",
+            &mut s.guard_swapin_window_s,
+        )?;
+        take_f64(
+            "CIDA_ADMIT_GUARD_RESUME_SWAPIN_PER_S",
+            &mut s.guard_resume_swapin_per_s,
+        )?;
+        take_u64(
+            "CIDA_ADMIT_GUARD_PAUSE_COOLDOWN_S",
+            &mut s.guard_pause_cooldown_s,
+        )?;
         take_u64(
             "CIDA_ADMIT_PSI_TRIGGER_STALL_US",
             &mut s.psi_trigger_stall_us,
@@ -486,6 +535,10 @@ impl Settings {
             "class_defaults_mib",
             "tasks_max",
             "guard_floor_mib",
+            "guard_swapin_gate_per_s",
+            "guard_swapin_window_s",
+            "guard_resume_swapin_per_s",
+            "guard_pause_cooldown_s",
             "psi_trigger_stall_us",
             "psi_trigger_window_us",
             "wait_retry_ms",
@@ -550,6 +603,10 @@ impl Settings {
         }
         u64_key!("tasks_max", tasks_max);
         u64_key!("guard_floor_mib", guard_floor_mib);
+        f64_key!("guard_swapin_gate_per_s", guard_swapin_gate_per_s);
+        u64_key!("guard_swapin_window_s", guard_swapin_window_s);
+        f64_key!("guard_resume_swapin_per_s", guard_resume_swapin_per_s);
+        u64_key!("guard_pause_cooldown_s", guard_pause_cooldown_s);
         u64_key!("psi_trigger_stall_us", psi_trigger_stall_us);
         u64_key!("psi_trigger_window_us", psi_trigger_window_us);
         u64_key!("wait_retry_ms", wait_retry_ms);
@@ -689,6 +746,22 @@ impl Settings {
         }
         take_u64("CIDA_ADMIT_TASKS_MAX", &mut s.tasks_max)?;
         take_u64("CIDA_ADMIT_GUARD_FLOOR_MIB", &mut s.guard_floor_mib)?;
+        take_f64(
+            "CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S",
+            &mut s.guard_swapin_gate_per_s,
+        )?;
+        take_u64(
+            "CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S",
+            &mut s.guard_swapin_window_s,
+        )?;
+        take_f64(
+            "CIDA_ADMIT_GUARD_RESUME_SWAPIN_PER_S",
+            &mut s.guard_resume_swapin_per_s,
+        )?;
+        take_u64(
+            "CIDA_ADMIT_GUARD_PAUSE_COOLDOWN_S",
+            &mut s.guard_pause_cooldown_s,
+        )?;
         take_u64(
             "CIDA_ADMIT_PSI_TRIGGER_STALL_US",
             &mut s.psi_trigger_stall_us,
@@ -1215,6 +1288,10 @@ fn settings_value(s: &Settings) -> serde_json::Value {
         "class_defaults_mib": s.class_defaults_mib,
         "tasks_max": s.tasks_max,
         "guard_floor_mib": s.guard_floor_mib,
+        "guard_swapin_gate_per_s": s.guard_swapin_gate_per_s,
+        "guard_swapin_window_s": s.guard_swapin_window_s,
+        "guard_resume_swapin_per_s": s.guard_resume_swapin_per_s,
+        "guard_pause_cooldown_s": s.guard_pause_cooldown_s,
         "psi_trigger_stall_us": s.psi_trigger_stall_us,
         "psi_trigger_window_us": s.psi_trigger_window_us,
         "wait_retry_ms": s.wait_retry_ms,
@@ -1310,7 +1387,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1691,6 +1768,30 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                 settings.guard_floor_mib = v
                     .parse::<u64>()
                     .map_err(|_| format!("--guard-floor-mib value '{v}' is not a number"))?;
+            }
+            "--guard-swapin-gate-per-s" => {
+                let v = value(&mut i)?;
+                settings.guard_swapin_gate_per_s = v.parse::<f64>().map_err(|_| {
+                    format!("--guard-swapin-gate-per-s value '{v}' is not a number")
+                })?;
+            }
+            "--guard-swapin-window-s" => {
+                let v = value(&mut i)?;
+                settings.guard_swapin_window_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--guard-swapin-window-s value '{v}' is not a number"))?;
+            }
+            "--guard-resume-swapin-per-s" => {
+                let v = value(&mut i)?;
+                settings.guard_resume_swapin_per_s = v.parse::<f64>().map_err(|_| {
+                    format!("--guard-resume-swapin-per-s value '{v}' is not a number")
+                })?;
+            }
+            "--guard-pause-cooldown-s" => {
+                let v = value(&mut i)?;
+                settings.guard_pause_cooldown_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--guard-pause-cooldown-s value '{v}' is not a number"))?;
             }
             "--psi-trigger-stall-us" => {
                 let v = value(&mut i)?;
@@ -2912,6 +3013,10 @@ mod tests {
         assert_eq!(s.swapout_gate_per_s, 1000.0);
         assert_eq!(s.swapin_gate_per_s, 2560.0);
         assert_eq!(s.pressure_full_gate, 1.0);
+        assert_eq!(s.guard_swapin_gate_per_s, 12800.0);
+        assert_eq!(s.guard_swapin_window_s, 60);
+        assert_eq!(s.guard_resume_swapin_per_s, 1280.0);
+        assert_eq!(s.guard_pause_cooldown_s, 90);
         assert_eq!(s.refault_window_ms, 1000);
         assert_eq!(s.default_peak_mib, 3072);
         assert_eq!(s.unmeasured_peak_mib, 8192);
@@ -4014,6 +4119,10 @@ mod tests {
         assert_eq!(s.stops_events_file, None);
         assert_eq!(s.swapin_gate_per_s, 2560.0);
         assert_eq!(s.pressure_full_gate, 1.0);
+        assert_eq!(s.guard_swapin_gate_per_s, 12800.0);
+        assert_eq!(s.guard_swapin_window_s, 60);
+        assert_eq!(s.guard_resume_swapin_per_s, 1280.0);
+        assert_eq!(s.guard_pause_cooldown_s, 90);
     }
 
     #[test]
@@ -4047,6 +4156,74 @@ mod tests {
         match saved {
             Some(v) => std::env::set_var("CIDA_ADMIT_PRESSURE_FULL_GATE", v),
             None => std::env::remove_var("CIDA_ADMIT_PRESSURE_FULL_GATE"),
+        }
+    }
+
+    #[test]
+    fn guard_swapin_settings_config_env_flag_and_validation() {
+        // Config-file overlay.
+        let s = Settings::from_config_str(
+            r#"{"guard_swapin_gate_per_s": 20000.0, "guard_swapin_window_s": 120, "guard_resume_swapin_per_s": 2000.0, "guard_pause_cooldown_s": 45, "guard_floor_mib": 512}"#,
+        )
+        .expect("config");
+        assert_eq!(s.guard_swapin_gate_per_s, 20000.0);
+        assert_eq!(s.guard_swapin_window_s, 120);
+        assert_eq!(s.guard_resume_swapin_per_s, 2000.0);
+        assert_eq!(s.guard_pause_cooldown_s, 45);
+        // The deprecated floor still parses, unchanged.
+        assert_eq!(s.guard_floor_mib, 512);
+        // Invalid values are rejected by validate().
+        assert!(Settings::from_config_str(r#"{"guard_swapin_gate_per_s": -1.0}"#).is_err());
+        assert!(Settings::from_config_str(r#"{"guard_resume_swapin_per_s": -1.0}"#).is_err());
+        assert!(Settings::from_config_str(r#"{"guard_swapin_window_s": 0}"#).is_err());
+        let bad_nan = Settings {
+            guard_swapin_gate_per_s: f64::NAN,
+            ..Settings::default()
+        };
+        assert!(bad_nan.validate().is_err());
+        let bad_inf = Settings {
+            guard_resume_swapin_per_s: f64::INFINITY,
+            ..Settings::default()
+        };
+        assert!(bad_inf.validate().is_err());
+        // CLI flags win over the defaults.
+        let args: Vec<String> = [
+            "--class",
+            "builder",
+            "--guard-swapin-gate-per-s",
+            "999.5",
+            "--guard-swapin-window-s",
+            "30",
+            "--guard-resume-swapin-per-s",
+            "99.5",
+            "--guard-pause-cooldown-s",
+            "7",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let p = parse_args(&args, "guard").expect("flags");
+        assert_eq!(p.settings.guard_swapin_gate_per_s, 999.5);
+        assert_eq!(p.settings.guard_swapin_window_s, 30);
+        assert_eq!(p.settings.guard_resume_swapin_per_s, 99.5);
+        assert_eq!(p.settings.guard_pause_cooldown_s, 7);
+        // Env overlay (serialized with the other env tests).
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let saved_gate = std::env::var("CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S").ok();
+        let saved_window = std::env::var("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S").ok();
+        std::env::set_var("CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S", "4321.25");
+        std::env::set_var("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S", "33");
+        let s = Settings::from_env().expect("env");
+        assert_eq!(s.guard_swapin_gate_per_s, 4321.25);
+        assert_eq!(s.guard_swapin_window_s, 33);
+        for (key, saved) in [
+            ("CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S", saved_gate),
+            ("CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S", saved_window),
+        ] {
+            match saved {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
         }
     }
 
@@ -4735,6 +4912,10 @@ mod tests {
         assert_eq!(doc["class_defaults_mib"]["agent"], serde_json::json!(4096));
         assert_eq!(doc["tasks_max"], serde_json::json!(2500));
         assert_eq!(doc["guard_floor_mib"], serde_json::json!(10240));
+        assert_eq!(doc["guard_swapin_gate_per_s"], serde_json::json!(12800.0));
+        assert_eq!(doc["guard_swapin_window_s"], serde_json::json!(60));
+        assert_eq!(doc["guard_resume_swapin_per_s"], serde_json::json!(1280.0));
+        assert_eq!(doc["guard_pause_cooldown_s"], serde_json::json!(90));
         assert_eq!(doc["psi_trigger_stall_us"], serde_json::json!(150_000));
         assert_eq!(doc["psi_trigger_window_us"], serde_json::json!(2_000_000));
         assert_eq!(doc["pressure_full_gate"], serde_json::json!(1.0));

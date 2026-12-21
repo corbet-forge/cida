@@ -14,6 +14,7 @@
 
 use crate::admit::events::{Event, Waiter};
 use crate::admit::peaks;
+use crate::admit::probe::{Probe, RollingProbe, Snapshot};
 use crate::admit::requeue::{self, StopReason};
 use crate::admit::reservations::{self, ResState, Reservation};
 use crate::admit::units::{Signal, Units};
@@ -52,82 +53,132 @@ fn gib1(kib: u64) -> String {
     format!("{:.1} GiB", kib as f64 / 1048576.0)
 }
 
-/// One pressure-victim candidate: a verified stoppable scope and what it has committed.
-#[derive(Debug, Clone)]
-pub struct VictimCandidate<'a> {
-    pub res: &'a Reservation,
-    pub committed_kib: u64,
+/// One raw counter reading for the sustained-active-swap history: when it was taken
+/// and the `pswpin` / `workingset_refault_anon` counters from that wake's snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapSample {
+    pub at: Instant,
+    pub pswpin: Option<u64>,
+    pub refault_anon: Option<u64>,
 }
 
-/// The scope a PSI pressure event below the guard floor stops.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PressureChoice {
-    OverReservation {
-        id: String,
-        excess_kib: u64,
-        committed_kib: u64,
-    },
-    Youngest {
-        id: String,
-        committed_kib: u64,
-    },
-}
+/// How far back the engine keeps counter samples: the last ~5 minutes.
+const SWAP_HISTORY_KEEP_S: u64 = 300;
 
-/// Pick the victim for a memory-pressure stop. Only armed, stoppable (`stop_kib > 0`)
-/// scopes are considered. A scope over its own reservation (`committed_kib > peak_kib`)
-/// wins by the largest excess (tie-break: youngest armed, then smallest id); when none
-/// exceeds its reservation, the youngest stoppable scope goes (tie-break: latest
-/// `granted_at`, then smallest id).
-pub fn select_pressure_victim(candidates: &[VictimCandidate<'_>]) -> Option<PressureChoice> {
-    let stoppable: Vec<&VictimCandidate<'_>> = candidates
-        .iter()
-        .filter(|c| c.res.state == ResState::Armed && c.res.stop_kib > 0)
-        .collect();
-    if stoppable.is_empty() {
+/// While a scope is paused, the bounded interval between resume re-checks when
+/// no other wake arrives first.
+const RESUME_RECHECK_S: u64 = 30;
+
+/// The lookback band's young edge: samples younger than this are left out of the
+/// sustained-rate computation (the stopgap's 60–180 s lookback shape).
+const SWAP_LOOKBACK_YOUNG_EDGE_S: u64 = 10;
+
+/// The swap-in rate over `[now-window_s, now-10s]` from raw `pswpin` counters
+/// (delta/elapsed between the band's endpoints), and whether anon refaults advanced
+/// over the same span. `None` when the history has no sample pair spanning a
+/// positive part of the band (a cold start, a reset, or a window too young).
+fn swap_lookback_rates(history: &[SwapSample], now: Instant, window_s: u64) -> Option<(f64, bool)> {
+    let window = Duration::from_secs(window_s.max(1));
+    let young_edge = Duration::from_secs(SWAP_LOOKBACK_YOUNG_EDGE_S);
+    let in_band = |s: &SwapSample| {
+        let age = now.checked_duration_since(s.at).unwrap_or(Duration::MAX);
+        age >= young_edge && age <= window
+    };
+    let band: Vec<&SwapSample> = history.iter().filter(|s| in_band(s)).collect();
+    // The oldest and the newest sample in the band bound the measured span.
+    let oldest = band.iter().min_by_key(|s| s.at)?;
+    let newest = band.iter().max_by_key(|s| s.at)?;
+    let elapsed = newest.at.checked_duration_since(oldest.at)?;
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
         return None;
     }
-    let over: Vec<&&VictimCandidate<'_>> = stoppable
-        .iter()
-        .filter(|c| c.committed_kib > c.res.peak_kib)
-        .collect();
-    if !over.is_empty() {
-        let best = over
-            .iter()
-            .max_by(|a, b| {
-                let excess_a = a.committed_kib - a.res.peak_kib;
-                let excess_b = b.committed_kib - b.res.peak_kib;
-                excess_a
-                    .cmp(&excess_b)
-                    .then_with(|| {
-                        a.res
-                            .armed_at
-                            .unwrap_or(a.res.granted_at)
-                            .cmp(&b.res.armed_at.unwrap_or(b.res.granted_at))
-                    })
-                    .then_with(|| b.res.id.cmp(&a.res.id))
-            })
-            .expect("non-empty over list");
-        return Some(PressureChoice::OverReservation {
-            id: best.res.id.clone(),
-            excess_kib: best.committed_kib - best.res.peak_kib,
-            committed_kib: best.committed_kib,
-        });
+    let (Some(a), Some(b)) = (oldest.pswpin, newest.pswpin) else {
+        return None;
+    };
+    if b < a {
+        return None; // counter reset: no rate over this span
     }
-    let youngest = stoppable
+    let rate = (b - a) as f64 / secs;
+    let anon_advanced = match (oldest.refault_anon, newest.refault_anon) {
+        (Some(x), Some(y)) => y > x,
+        _ => false,
+    };
+    Some((rate, anon_advanced))
+}
+
+/// Whether swap is sustained-active at `snapshot_now` given the engine history:
+/// the `pswpin` rate over `[now-window, now-10s]` at or above
+/// `guard_swapin_gate_per_s`, confirmed by PSI `full` avg10 at or above 1.0 at this
+/// wake or by anon refaults advancing over the same window. A too-young history
+/// (no sample pair in the band) is false: the guard does nothing on a cold start.
+pub fn swap_actively_sustained(
+    snapshot_now: &Snapshot,
+    history: &[SwapSample],
+    settings: &Settings,
+) -> bool {
+    swap_sustained_rate(snapshot_now, history, settings).is_some()
+}
+
+/// [`swap_actively_sustained`] with the measured lookback rate, for the pause record.
+pub fn swap_sustained_rate(
+    snapshot_now: &Snapshot,
+    history: &[SwapSample],
+    settings: &Settings,
+) -> Option<f64> {
+    let now = history.last().map(|s| s.at).unwrap_or_else(Instant::now);
+    // The current wake's own reading is the band's young edge in production (the
+    // engine appends it); evaluate over the full span ending at `now`.
+    let (rate, anon_advanced) = swap_lookback_rates(history, now, settings.guard_swapin_window_s)?;
+    if rate < settings.guard_swapin_gate_per_s {
+        return None;
+    }
+    if snapshot_now.psi_full_avg10 >= 1.0 || anon_advanced {
+        Some(rate)
+    } else {
+        None
+    }
+}
+
+/// The scope a pause should wait: the youngest verified pause candidate. Pure
+/// selection over reservations (the caller verifies identity): armed, stoppable
+/// (`stop_kib > 0`), not already paused by this guard, not in `pending_kills`.
+/// Youngest by `armed_at` (fallback `granted_at`); tie-break smallest id. Older
+/// workers are deliberately left alone — they are the ones about to finish.
+pub fn select_pause_candidate<'a>(
+    table: &'a [Reservation],
+    paused_ids: &std::collections::HashSet<String>,
+    pending_kill_ids: &std::collections::HashSet<String>,
+) -> Option<&'a Reservation> {
+    table
         .iter()
-        .max_by(|a, b| {
-            a.res
-                .armed_at
-                .unwrap_or(a.res.granted_at)
-                .cmp(&b.res.armed_at.unwrap_or(b.res.granted_at))
-                .then_with(|| a.res.granted_at.cmp(&b.res.granted_at))
-                .then_with(|| b.res.id.cmp(&a.res.id))
+        .filter(|r| {
+            r.state == ResState::Armed
+                && r.stop_kib > 0
+                && !paused_ids.contains(&r.id)
+                && !pending_kill_ids.contains(&r.id)
         })
-        .expect("non-empty stoppable list");
-    Some(PressureChoice::Youngest {
-        id: youngest.res.id.clone(),
-        committed_kib: youngest.committed_kib,
-    })
+        .max_by(|a, b| {
+            let age_a = a.armed_at.unwrap_or(a.granted_at);
+            let age_b = b.armed_at.unwrap_or(b.granted_at);
+            age_a
+                .cmp(&age_b)
+                .then_with(|| a.granted_at.cmp(&b.granted_at))
+                .then_with(|| b.id.cmp(&a.id))
+        })
+}
+
+/// What the guard recorded when it paused a scope, kept until it resumes (or the
+/// scope vanishes). A pause is not a stop: the reservation stays armed and no
+/// requeue mark is written.
+#[derive(Debug, Clone)]
+pub struct PausedInfo {
+    pub unit: String,
+    pub ts: Instant,
+    pub work_id: Option<String>,
+    pub class: String,
+    pub repo: Option<String>,
+    pub committed_kib: u64,
 }
 
 /// The ordinary over-threshold stop item: why `over_reservation`, one shared detail.
@@ -139,18 +190,6 @@ fn over_item(res: Reservation, usage_kib: u64, samples: u32) -> StopItem {
         why: StopReason::OverReservation,
         detail: "over its stop threshold".to_string(),
     }
-}
-
-/// `MemAvailable` in KiB from `<proc_root>/meminfo`; `None` when unreadable.
-fn mem_available_kib(proc_root: &Path) -> Option<u64> {
-    let content = std::fs::read_to_string(proc_root.join("meminfo")).ok()?;
-    for line in content.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next() == Some("MemAvailable:") {
-            return fields.next()?.parse::<u64>().ok();
-        }
-    }
-    None
 }
 
 /// The stop line (and, dry, the would-stop line): one line per stopped scope.
@@ -273,10 +312,42 @@ pub struct Engine<'a> {
     watch_wd: HashMap<String, (Option<i32>, Option<i32>)>,
     /// Reservations whose `memory.events` watch failed (already logged + evaluated once).
     watch_failed: std::collections::HashSet<String>,
+    /// The rolling (never sleeping) probe for the guard's swap readings: kept
+    /// across wakes so the instantaneous rates have a previous counter to
+    /// measure against, and so every wake's raw counters land in `history`.
+    rolling: RollingProbe,
+    /// Raw `pswpin` / anon-refault counter readings with timestamps, pruned to
+    /// the last ~5 minutes on each wake, for [`swap_actively_sustained`].
+    history: Vec<SwapSample>,
+    /// Scopes this guard has paused (SIGSTOP) for sustained active swap, by id.
+    paused: HashMap<String, PausedInfo>,
+    /// When the last pause action was attempted (the cooldown clock).
+    last_pause_at: Option<Instant>,
+    /// The clock seam for tests: `paused` timestamps and the pause cooldown read
+    /// `now()`; production is [`Instant::now`].
+    now_fn: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl<'a> Engine<'a> {
     pub fn new(watcher: &'a Watcher, units: &'a dyn Units, log: &'a mut dyn Write) -> Self {
+        Engine::with_clock(
+            watcher,
+            units,
+            log,
+            Box::new(Instant::now),
+            RollingProbe::new(watcher.proc_root.clone(), watcher.cgroup_root.clone()),
+        )
+    }
+
+    /// An engine with an injected clock and rolling probe (tests drive the
+    /// sustained-swap history by hand; no sleeps, no real machine state).
+    pub fn with_clock(
+        watcher: &'a Watcher,
+        units: &'a dyn Units,
+        log: &'a mut dyn Write,
+        now_fn: Box<dyn Fn() -> Instant + Send + Sync>,
+        rolling: RollingProbe,
+    ) -> Self {
         Engine {
             watcher,
             units,
@@ -286,7 +357,16 @@ impl<'a> Engine<'a> {
             pending_kills: Vec::new(),
             watch_wd: HashMap::new(),
             watch_failed: std::collections::HashSet::new(),
+            rolling,
+            history: Vec::new(),
+            paused: HashMap::new(),
+            last_pause_at: None,
+            now_fn,
         }
+    }
+
+    fn now(&self) -> Instant {
+        (self.now_fn)()
     }
 
     fn watcher_uid(&self) -> u32 {
@@ -779,87 +859,286 @@ impl<'a> Engine<'a> {
         count
     }
 
-    /// Handle one PSI pressure event: sweep process ceilings first (a fork bomb under
-    /// pressure goes at once), then — when `MemAvailable` is below the guard floor —
-    /// stop the one verified victim [`select_pressure_victim`] chooses.
-    fn handle_pressure_event(&mut self, table: &[Reservation]) {
-        self.sweep_pids_ceilings(table);
-        let floor_kib = self.watcher.settings.guard_floor_mib.saturating_mul(1024);
-        let Some(available) = mem_available_kib(&self.watcher.proc_root) else {
-            return;
+    /// Take a fresh (never sleeping) snapshot from the engine's rolling probe,
+    /// append its raw counters to the history (pruned to the last ~5 minutes),
+    /// and return it. `Err` only when the base reading is unreadable; the pause
+    /// and resume legs then simply do nothing this wake.
+    fn fresh_snapshot(&mut self) -> Result<Snapshot, String> {
+        let snap = self.rolling.snapshot(Duration::ZERO)?;
+        let now = self.now();
+        // Raw counters for the lookback: re-read `vmstat` directly, because the
+        // snapshot carries only rates (and a reset makes those `None`). When the
+        // file is unreadable the sample simply has no counters.
+        let vmstat = std::fs::read_to_string(self.watcher.proc_root.join("vmstat")).ok();
+        let sample = SwapSample {
+            at: now,
+            pswpin: vmstat
+                .as_deref()
+                .and_then(crate::admit::probe::parse_vmstat_pswpin),
+            refault_anon: vmstat
+                .as_deref()
+                .and_then(crate::admit::probe::parse_vmstat_refault_anon),
         };
-        if available >= floor_kib {
+        self.history.push(sample);
+        let keep = Duration::from_secs(SWAP_HISTORY_KEEP_S)
+            + Duration::from_secs(self.watcher.settings.guard_swapin_window_s);
+        self.history.retain(|s| {
+            now.checked_duration_since(s.at)
+                .is_some_and(|age| age <= keep)
+        });
+        Ok(snap)
+    }
+
+    /// Whether swap goes quiet at this snapshot for resume purposes: swap-in
+    /// below the resume bound (or first becoming `None` after a counter reset,
+    /// treated as quiet only together with the full check) and PSI `full` avg10
+    /// below 1.0.
+    fn swap_is_quiet(&self, snap: &Snapshot) -> bool {
+        if snap.psi_full_avg10 >= 1.0 {
+            return false;
+        }
+        match snap.swapin_per_s {
+            Some(rate) => rate < self.watcher.settings.guard_resume_swapin_per_s,
+            None => true,
+        }
+    }
+
+    /// Resume every paused scope that the current snapshot allows (swap quiet),
+    /// and silently drop paused entries whose scope has vanished (reservation
+    /// gone, or its unit no longer shows). A vanished scope is never signalled.
+    /// Runs on every wake, before any new pause is considered.
+    fn resume_paused(&mut self, table: &[Reservation], snap: &Snapshot) {
+        if self.paused.is_empty() {
             return;
         }
-        // Collect verified stoppable candidates; identity failures are logged, never stopped.
-        let mut owned: Vec<(Reservation, u64)> = Vec::new();
-        for res in table {
-            if res.state != ResState::Armed || res.stop_kib == 0 {
-                continue;
-            }
-            if self.pending_kills.iter().any(|p| p.res.id == res.id) {
-                continue;
-            }
-            let Some(cgroup) = res.cgroup.as_deref() else {
+        let ids: Vec<String> = self.paused.keys().cloned().collect();
+        for id in ids {
+            let Some(info) = self.paused.get(&id).cloned() else {
                 continue;
             };
-            let dir = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup);
-            if !dir.exists() {
+            let Some(res) = table.iter().find(|r| r.id == id) else {
+                // Reservation removed: the scope is gone. Drop silently (one log line).
+                self.paused.remove(&id);
+                self.log_line(&format!(
+                    "cida-guard: paused scope {} is gone; dropping it without a signal",
+                    info.unit
+                ));
+                continue;
+            };
+            if res.state != ResState::Armed || self.units.show(&info.unit).is_err() {
+                self.paused.remove(&id);
+                self.log_line(&format!(
+                    "cida-guard: paused scope {} is gone; dropping it without a signal",
+                    info.unit
+                ));
                 continue;
             }
-            if let Err(why) = self.verify(res) {
-                self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+            if !self.swap_is_quiet(snap) {
                 continue;
             }
-            let committed = reservations::committed_kib(&dir).unwrap_or(0);
-            owned.push((res.clone(), committed));
+            if self.watcher.dry_run {
+                self.log_line(&format!(
+                    "cida-guard: would resume {} (swap quiet)",
+                    info.unit
+                ));
+                continue;
+            }
+            match self.units.kill(&info.unit, Signal::Cont) {
+                Ok(()) => {
+                    self.paused.remove(&id);
+                    let line = format!("cida-guard: resumed {} (swap quiet)", info.unit);
+                    self.log_line(&line);
+                    let mut event = requeue::new_event(
+                        &id,
+                        &info.unit,
+                        &info.class,
+                        info.repo.clone(),
+                        info.work_id.clone(),
+                        StopReason::ResumedSwapQuiet,
+                        "swap went quiet; resumed".to_string(),
+                        info.committed_kib,
+                        res.peak_kib,
+                    );
+                    let cg_dir = res
+                        .cgroup
+                        .as_deref()
+                        .map(|cg| reservations::cgroup_dir(&self.watcher.cgroup_root, cg));
+                    if let Some(dir) = cg_dir.as_deref() {
+                        event.pids_current = reservations::pids_current(dir);
+                        event.pids_max = reservations::pids_max(dir).unwrap_or(res.tasks_max);
+                    }
+                    event.requeued = false;
+                    event.restart_blocked = false;
+                    let events_path =
+                        requeue::stops_events_path(&self.watcher.settings, &self.watcher.state_dir);
+                    if let Err(e) = requeue::append_stop_event(&events_path, &event) {
+                        let _ = writeln!(
+                            self.log,
+                            "cida guard: cannot append to {}: {e}",
+                            events_path.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(self.log, "cida-guard: resuming {} failed: {e}", info.unit);
+                    // Keep the entry: a later wake retries the resume.
+                }
+            }
         }
-        let candidates: Vec<VictimCandidate<'_>> = owned
-            .iter()
-            .map(|(res, committed)| VictimCandidate {
-                res,
-                committed_kib: *committed,
+    }
+
+    /// Handle one PSI pressure event: sweep process ceilings first (a fork bomb
+    /// under pressure goes at once, unchanged), then the sustained-active-swap
+    /// leg — the normal case does nothing (quiet swap: nothing recorded, nothing
+    /// signalled); only sustained active swap pauses the youngest verified
+    /// factory scope (SIGSTOP, never a kill), subject to the pause cooldown.
+    fn handle_pressure_event(&mut self, table: &[Reservation]) {
+        self.sweep_pids_ceilings(table);
+        let refreshed = self.load();
+        let table: &[Reservation] = if refreshed.is_empty() && !table.is_empty() {
+            table
+        } else {
+            &refreshed
+        };
+        let owned: Vec<Reservation> = table.to_vec();
+        self.guard_pass(&owned);
+    }
+
+    /// One guard pass: resume what swap-quiet allows, then pause the youngest
+    /// when swap is sustained-active. False predicate is the normal case:
+    /// nothing recorded, nothing signalled. Shared by the pressure wake and
+    /// `guard --once`.
+    fn guard_pass(&mut self, table: &[Reservation]) {
+        let Ok(snap) = self.fresh_snapshot() else {
+            return;
+        };
+        // Sustained-active-swap predicate over the engine history (§2). False is
+        // the normal case for the pause leg: no pause this wake. (The resume
+        // leg below still runs: a quiet snapshot resumes paused scopes.)
+        let sustained = swap_sustained_rate(&snap, &self.history, &self.watcher.settings);
+        // Cooldown: at most one pause action per `guard_pause_cooldown_s`. A
+        // failed pause still arms the cooldown (no retry storm).
+        let now = self.now();
+        let cooldown_allows = self.last_pause_at.is_none_or(|last| {
+            now.checked_duration_since(last).is_some_and(|age| {
+                age >= Duration::from_secs(self.watcher.settings.guard_pause_cooldown_s)
             })
-            .collect();
-        let Some(choice) = select_pressure_victim(&candidates) else {
-            self.log_line(
-                "cida-guard: memory pressure below floor but no stoppable factory scope is running",
-            );
-            return;
-        };
-        let (id, why, detail, committed) = match &choice {
-            PressureChoice::OverReservation {
-                id,
-                excess_kib,
-                committed_kib,
-            } => (
-                id.clone(),
-                StopReason::PressureOverReservation,
-                format!(
-                    "memory pressure below guard floor; committed {committed_kib} KiB exceeds its reservation by {excess_kib} KiB"
-                ),
-                *committed_kib,
-            ),
-            PressureChoice::Youngest { id, committed_kib } => (
-                id.clone(),
-                StopReason::PressureYoungest,
-                format!(
-                    "memory pressure below guard floor; youngest stoppable scope at {committed_kib} KiB committed"
-                ),
-                *committed_kib,
-            ),
-        };
-        let Some((victim, _)) = owned.iter().find(|(res, _)| res.id == id).cloned() else {
-            return;
-        };
-        let termed = self.stop_group_term(vec![StopItem {
-            res: victim,
-            usage_kib: committed,
-            samples: 1,
-            why,
-            detail,
-        }]);
-        self.pending_kills.extend(termed);
+        });
+        let mut paused_this_wake = false;
+        if let Some(rate) = sustained {
+            if cooldown_allows {
+                self.last_pause_at = Some(now);
+                let paused_ids: std::collections::HashSet<String> =
+                    self.paused.keys().cloned().collect();
+                let pending_ids: std::collections::HashSet<String> = self
+                    .pending_kills
+                    .iter()
+                    .map(|p| p.res.id.clone())
+                    .collect();
+                if let Some(candidate) =
+                    select_pause_candidate(table, &paused_ids, &pending_ids).cloned()
+                {
+                    paused_this_wake = self.pause_candidate(&candidate, rate, &snap, now);
+                }
+            }
+        }
+        let _ = paused_this_wake;
+        // Resume leg: runs on every wake that reached a guard pass (and on
+        // cgroup/deadline wakes in the loop). A snapshot that is still
+        // sustained-active keeps paused scopes paused.
+        self.resume_paused(table, &snap);
+    }
+
+    /// Pause one verified candidate (SIGSTOP + event record). Returns whether
+    /// the scope was paused. Identity is re-verified immediately before the
+    /// signal; a failure logs `not stopping` and pauses nothing.
+    fn pause_candidate(
+        &mut self,
+        candidate: &Reservation,
+        rate: f64,
+        snap: &Snapshot,
+        now: Instant,
+    ) -> bool {
+        if let Err(why) = self.verify(candidate) {
+            self.log_line(&format!("cida-admit: not stopping {}: {why}", candidate.id));
+            return false;
+        }
+        let cg_dir = candidate
+            .cgroup
+            .as_deref()
+            .map(|cg| reservations::cgroup_dir(&self.watcher.cgroup_root, cg));
+        let committed = cg_dir
+            .as_deref()
+            .and_then(reservations::committed_kib)
+            .unwrap_or(0);
+        if self.watcher.dry_run {
+            self.log_line(&format!(
+                "cida-guard: would pause {} (swap active for over {}s, {:.0} pages/s read back, PSI full {:.2} %)",
+                candidate.unit,
+                self.watcher.settings.guard_swapin_window_s,
+                rate,
+                snap.psi_full_avg10
+            ));
+            return false;
+        }
+        match self.units.kill(&candidate.unit, Signal::Stop) {
+            Ok(()) => {
+                let info = PausedInfo {
+                    unit: candidate.unit.clone(),
+                    ts: now,
+                    work_id: candidate.work_id.clone(),
+                    class: candidate.class.clone(),
+                    repo: candidate.repo.clone(),
+                    committed_kib: committed,
+                };
+                self.paused.insert(candidate.id.clone(), info);
+                let detail = format!(
+                    "swap active for over {}s ({:.0} pages/s read back, PSI full {:.2} %); youngest worker waits so older ones can finish",
+                    self.watcher.settings.guard_swapin_window_s,
+                    rate,
+                    snap.psi_full_avg10
+                );
+                self.log_line(&format!("cida-guard: paused {} ({detail})", candidate.unit));
+                let mut event = requeue::new_event(
+                    &candidate.id,
+                    &candidate.unit,
+                    &candidate.class,
+                    candidate.repo.clone(),
+                    candidate.work_id.clone(),
+                    StopReason::PausedActiveSwap,
+                    detail,
+                    committed,
+                    candidate.peak_kib,
+                );
+                if let Some(dir) = cg_dir.as_deref() {
+                    event.memory_current_kib = reservations::memory_current_kib(dir);
+                    event.memory_peak_kib = reservations::memory_peak_kib(dir);
+                    event.pids_current = reservations::pids_current(dir);
+                    event.pids_max = reservations::pids_max(dir).unwrap_or(candidate.tasks_max);
+                }
+                event.requeued = false;
+                event.restart_blocked = false;
+                let events_path =
+                    requeue::stops_events_path(&self.watcher.settings, &self.watcher.state_dir);
+                if let Err(e) = requeue::append_stop_event(&events_path, &event) {
+                    let _ = writeln!(
+                        self.log,
+                        "cida guard: cannot append to {}: {e}",
+                        events_path.display()
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    self.log,
+                    "cida-guard: pausing {} failed: {e}",
+                    candidate.unit
+                );
+                // Clears nothing; the cooldown still applies to the next attempt.
+                false
+            }
+        }
     }
 
     /// The next real deadline: pending expiry, confirm re-check, or grace expiry.
@@ -889,6 +1168,14 @@ impl<'a> Engine<'a> {
         for p in &self.pending_kills {
             if best.is_none_or(|b| p.deadline < b) {
                 best = Some(p.deadline);
+            }
+        }
+        // While a scope is paused, a bounded re-check so a quieting swap resumes
+        // it even without any other wake: at most the resume recheck interval.
+        if !self.paused.is_empty() {
+            let d = now + Duration::from_secs(RESUME_RECHECK_S);
+            if best.is_none_or(|b| d < b) {
+                best = Some(d);
             }
         }
         best
@@ -1037,6 +1324,11 @@ impl<'a> Engine<'a> {
         // not only over-reservation stops.
         self.sweep_pids_ceilings(&table);
         let table = self.load();
+        // One guard pass (resume, then pause on sustained active swap) — the
+        // same evaluation a pressure wake runs. With a cold history the
+        // predicate is false, so `--once` on a fresh engine pauses nothing.
+        self.guard_pass(&table);
+        let table = self.load();
         self.evaluate_all(&table, confirm_now, waiter);
         if !self.pending_kills.is_empty() {
             // Survivors of the ceiling sweep (or of a stop `evaluate_all`
@@ -1099,6 +1391,14 @@ impl<'a> Engine<'a> {
                     break;
                 }
                 self.fire_earliest_deadline(&mut table);
+                // A deadline wake also runs the resume check (and keeps the
+                // swap history fed while paused).
+                if !self.paused.is_empty() {
+                    let table_now = table.clone();
+                    if let Ok(snap) = self.fresh_snapshot() {
+                        self.resume_paused(&table_now, &snap);
+                    }
+                }
                 // A pending prune or a vanished scope changes the watch set.
                 self.sync_watches(waiter, &table);
                 continue;
@@ -1146,10 +1446,16 @@ impl<'a> Engine<'a> {
                 }
             }
             if pressure_fired {
-                // PSI trigger: process ceilings first, then the floor victim.
+                // PSI trigger: process ceilings first, then pause/resume.
                 self.handle_pressure_event(&table);
                 table = self.load();
                 self.sync_watches(waiter, &table);
+            } else if !self.paused.is_empty() {
+                // A cgroup-events wake: the resume check runs on every wake.
+                if let Ok(snap) = self.fresh_snapshot() {
+                    let table_now = table.clone();
+                    self.resume_paused(&table_now, &snap);
+                }
             }
             if ceiling_touched.is_empty() && !pressure_fired {
                 // (the pressure sweep above already covered ceilings this wake)
@@ -1888,135 +2194,7 @@ mod tests {
         assert!(units.kill_calls().is_empty());
     }
 
-    #[test]
-    fn pressure_victim_picks_largest_excess_over_reservation() {
-        let w = World::new("victim-excess");
-        let mib = 1024u64;
-        let big = w.armed(
-            &"a".repeat(32),
-            "builder",
-            2 * 1024 * mib,
-            3 * 1024 * mib,
-            "/x",
-            1,
-            "i",
-        );
-        let small_over = w.armed(
-            &"b".repeat(32),
-            "builder",
-            2 * 1024 * mib,
-            3 * 1024 * mib,
-            "/x",
-            1,
-            "i",
-        );
-        let under = w.armed(
-            &"c".repeat(32),
-            "builder",
-            2 * 1024 * mib,
-            3 * 1024 * mib,
-            "/x",
-            1,
-            "i",
-        );
-        let cands = vec![
-            VictimCandidate {
-                res: Box::leak(Box::new(under)),
-                committed_kib: 1024 * mib,
-            },
-            VictimCandidate {
-                res: Box::leak(Box::new(small_over)),
-                committed_kib: 2 * 1024 * mib + 500 * mib,
-            },
-            VictimCandidate {
-                res: Box::leak(Box::new(big)),
-                committed_kib: 2 * 1024 * mib + 2 * 1024 * mib,
-            },
-        ];
-        assert_eq!(
-            select_pressure_victim(&cands),
-            Some(PressureChoice::OverReservation {
-                id: "a".repeat(32),
-                excess_kib: 2 * 1024 * mib,
-                committed_kib: 4 * 1024 * mib,
-            })
-        );
-    }
-
-    #[test]
-    fn pressure_victim_picks_youngest_when_none_over() {
-        let w = World::new("victim-youngest");
-        let mut old = w.armed(
-            &"a".repeat(32),
-            "builder",
-            4096 * 1024,
-            6144 * 1024,
-            "/x",
-            1,
-            "i",
-        );
-        old.armed_at = Some(1000);
-        let mut young = w.armed(
-            &"b".repeat(32),
-            "builder",
-            4096 * 1024,
-            6144 * 1024,
-            "/x",
-            1,
-            "i",
-        );
-        young.armed_at = Some(3000);
-        young.granted_at = 2900;
-        let cands = vec![
-            VictimCandidate {
-                res: Box::leak(Box::new(old)),
-                committed_kib: 1024 * 1024,
-            },
-            VictimCandidate {
-                res: Box::leak(Box::new(young)),
-                committed_kib: 1024 * 1024,
-            },
-        ];
-        assert_eq!(
-            select_pressure_victim(&cands),
-            Some(PressureChoice::Youngest {
-                id: "b".repeat(32),
-                committed_kib: 1024 * 1024,
-            })
-        );
-    }
-
-    #[test]
-    fn pressure_victim_skips_unstoppable_pending_and_empty() {
-        let w = World::new("victim-skip");
-        let mut unstoppable = w.armed(&"a".repeat(32), "builder", 1024 * 1024, 0, "/x", 1, "i");
-        unstoppable.armed_at = Some(9000);
-        let mut pending = w.armed(
-            &"b".repeat(32),
-            "builder",
-            1024 * 1024,
-            2048 * 1024,
-            "/x",
-            1,
-            "i",
-        );
-        pending.state = ResState::Pending;
-        let cands = vec![
-            VictimCandidate {
-                res: Box::leak(Box::new(unstoppable)),
-                committed_kib: 8 * 1024 * 1024,
-            },
-            VictimCandidate {
-                res: Box::leak(Box::new(pending)),
-                committed_kib: 8 * 1024 * 1024,
-            },
-        ];
-        assert_eq!(select_pressure_victim(&cands), None);
-        assert_eq!(select_pressure_victim(&[]), None);
-    }
-
     fn meminfo(w: &World, available_kib: u64) {
-        std::fs::create_dir_all(w.proc_root.join("pressure")).expect("mkdir");
         std::fs::write(
             w.proc_root.join("meminfo"),
             format!("MemAvailable: {available_kib} kB\n"),
@@ -2027,18 +2205,188 @@ mod tests {
     fn pressure_watcher(w: &World, dry: bool) -> Watcher {
         let mut watcher = w.watcher(dry);
         watcher.enable_psi = true;
-        watcher.settings.guard_floor_mib = 1024;
         watcher.settings.stop_samples = 5;
         watcher
     }
 
+    /// Write the fake `/proc` reading the guard's swap legs consume: a pressure
+    /// file with the given `full` avg10 and a `vmstat` with the given counters.
+    fn write_swap_reading(w: &World, pswpin: u64, refault_anon: u64, psi_full_avg10: f64) {
+        std::fs::create_dir_all(w.proc_root.join("pressure")).expect("mkdir");
+        std::fs::write(
+            w.proc_root.join("pressure/memory"),
+            format!(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10={psi_full_avg10:.2} avg60=0.00 avg300=0.00 total=0\n"
+            ),
+        )
+        .expect("pressure");
+        std::fs::write(
+            w.proc_root.join("vmstat"),
+            format!("pswpin {pswpin}\nworkingset_refault_anon {refault_anon}\n"),
+        )
+        .expect("vmstat");
+    }
+
+    /// An engine whose clock stands still unless the test advances it, with a
+    /// rolling probe sharing that clock: the guard history is driven by hand.
+    struct GuardClock {
+        now: std::sync::Arc<std::sync::Mutex<Instant>>,
+    }
+
+    fn guard_engine<'a>(
+        w: &World,
+        watcher: &'a Watcher,
+        units: &'a FakeUnits,
+        log: &'a mut Vec<u8>,
+    ) -> (Engine<'a>, GuardClock) {
+        let start = Instant::now();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(start));
+        let clock_held = held.clone();
+        let probe_held = held.clone();
+        let rolling = crate::admit::probe::RollingProbe::with_clock(
+            w.proc_root.clone(),
+            w.cg_root.clone(),
+            Box::new(move || *probe_held.lock().expect("clock")),
+        );
+        let eng = Engine::with_clock(
+            watcher,
+            units,
+            log,
+            Box::new(move || *clock_held.lock().expect("clock")),
+            rolling,
+        );
+        (eng, GuardClock { now: held })
+    }
+
+    impl GuardClock {
+        fn advance(&self, secs: u64) {
+            let mut guard = self.now.lock().expect("clock");
+            *guard += Duration::from_secs(secs);
+        }
+    }
+
+    fn pause_watcher(w: &World, dry: bool) -> Watcher {
+        let mut watcher = pressure_watcher(w, dry);
+        // Short windows/cooldown so tests advance the clock by seconds.
+        watcher.settings.guard_swapin_gate_per_s = 1000.0;
+        watcher.settings.guard_swapin_window_s = 60;
+        watcher.settings.guard_resume_swapin_per_s = 100.0;
+        watcher.settings.guard_pause_cooldown_s = 90;
+        watcher
+    }
+
+    fn snap_now(psi_full_avg10: f64) -> Snapshot {
+        Snapshot {
+            mem_available: 1024 * 1024,
+            arc_size: None,
+            arc_c_min: None,
+            psi_some_avg10: 0.0,
+            psi_some_avg60: 0.0,
+            psi_full_avg10,
+            psi_full_avg60: 0.0,
+            refaults_per_s: None,
+            refault_anon_per_s: None,
+            swapout_per_s: None,
+            swapin_per_s: None,
+            caller_current: None,
+            caller_limit: None,
+            caller_cgroup_path: None,
+        }
+    }
+
+    fn samples(start: Instant, rows: &[(u64, u64, u64)]) -> Vec<SwapSample> {
+        // (age_seconds_ago is NOT used; rows are (offset_s, pswpin, refault_anon))
+        rows.iter()
+            .map(|(off, pswpin, anon)| SwapSample {
+                at: start + Duration::from_secs(*off),
+                pswpin: Some(*pswpin),
+                refault_anon: Some(*anon),
+            })
+            .collect()
+    }
+
     #[test]
-    fn pressure_event_below_floor_stops_right_victim_only() {
-        let w = World::new("pressure-stop");
-        meminfo(&w, 512 * 1024); // below the 1024 MiB floor
-        let gib = 1024u64 * 1024; // 1 GiB in KiB (reservation fields are KiB)
-        let (cg_a, ino_a, dir_a) = w.make_scope(&"a".repeat(32), 3 * gib * 1024);
-        let (cg_b, ino_b, _dir_b) = w.make_scope(&"b".repeat(32), gib * 1024);
+    fn sustained_predicate_false_on_young_history() {
+        let w = World::new("sustained-young");
+        let watcher = pause_watcher(&w, false);
+        let start = Instant::now();
+        // Only samples younger than the 10 s young edge: no lookback pair.
+        let hist = samples(start, &[(0, 0, 0), (2, 999_999, 999_999)]);
+        assert!(!swap_actively_sustained(
+            &snap_now(9.0),
+            &hist,
+            &watcher.settings
+        ));
+        // Empty history is false too (cold start does nothing).
+        assert!(!swap_actively_sustained(
+            &snap_now(9.0),
+            &[],
+            &watcher.settings
+        ));
+        // A single sample in the band cannot span a rate.
+        let single = samples(start, &[(30, 500_000, 500_000)]);
+        assert!(!swap_actively_sustained(
+            &snap_now(9.0),
+            &single,
+            &watcher.settings
+        ));
+    }
+
+    #[test]
+    fn sustained_predicate_rate_gate_boundaries() {
+        let w = World::new("sustained-gate");
+        let watcher = pause_watcher(&w, false); // gate 1000/s over [now-60, now-10s]
+        let start = Instant::now();
+        // Band [t+0 .. t+50] relative to evaluating wake at t+60: samples at
+        // t+0 (60 s old) and t+50 (10 s old). Delta 49500 over 50 s = 990/s: below.
+        let below = samples(start, &[(0, 0, 0), (50, 49_500, 0), (60, 60_000, 0)]);
+        assert!(!swap_actively_sustained(
+            &snap_now(5.0),
+            &below,
+            &watcher.settings
+        ));
+        // Exactly at the gate: 50000 over 50 s = 1000/s with full pressure -> true.
+        let at_gate = samples(start, &[(0, 0, 0), (50, 50_000, 0), (60, 60_000, 0)]);
+        assert!(swap_actively_sustained(
+            &snap_now(5.0),
+            &at_gate,
+            &watcher.settings
+        ));
+        // Exactly at the gate but PSI full below 1.0 and anon refaults flat: false.
+        let unconfirmed = samples(start, &[(0, 0, 0), (50, 50_000, 0), (60, 60_000, 0)]);
+        assert!(!swap_actively_sustained(
+            &snap_now(0.5),
+            &unconfirmed,
+            &watcher.settings
+        ));
+        // Above the gate with anon refaults advancing (PSI full quiet): true.
+        let anon = samples(start, &[(0, 0, 0), (50, 60_000, 25), (60, 70_000, 25)]);
+        assert!(swap_actively_sustained(
+            &snap_now(0.0),
+            &anon,
+            &watcher.settings
+        ));
+        // Above the gate with PSI full at exactly 1.0: true.
+        assert!(swap_actively_sustained(
+            &snap_now(1.0),
+            &at_gate,
+            &watcher.settings
+        ));
+        // A counter reset inside the band gives no rate: false.
+        let reset = samples(start, &[(0, 50_000, 0), (50, 10, 0), (60, 20, 0)]);
+        assert!(!swap_actively_sustained(
+            &snap_now(9.0),
+            &reset,
+            &watcher.settings
+        ));
+    }
+
+    /// Two verified builder scopes; writes the quiet baseline counters.
+    fn two_builder_world(name: &str) -> (World, Reservation, Reservation) {
+        let w = World::new(name);
+        let gib = 1024u64 * 1024;
+        let (cg_a, ino_a, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let (cg_b, ino_b, _) = w.make_scope(&"b".repeat(32), gib * 1024);
         let mut ra = w.armed(
             &"a".repeat(32),
             "builder",
@@ -2059,48 +2407,18 @@ mod tests {
             "inv-b",
         );
         rb.armed_at = Some(2000);
-        rb.work_id = Some("step-pressure".to_string());
+        rb.work_id = Some("step-youngest".to_string());
         w.save(vec![ra.clone(), rb.clone()]);
-        let mut units = FakeUnits::new();
-        units.set(&ra.unit, w.facts_for(&ra));
-        units.set(&rb.unit, w.facts_for(&rb));
-        let watcher = pressure_watcher(&w, false);
-        let mut log: Vec<u8> = Vec::new();
-        let mut waiter = FakeWaiter::new();
-        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
-        let mut eng = Engine::new(&watcher, &units, &mut log);
-        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
-        assert_eq!(
-            waiter.pressure_watches,
-            vec![(
-                w.proc_root.join("pressure/memory"),
-                watcher.settings.psi_trigger_stall_us,
-                watcher.settings.psi_trigger_window_us
-            )]
-        );
-        // a exceeds its 2 GiB reservation by 1 GiB; b is under: only a stops.
-        let kills = units.kill_calls();
-        assert!(kills.iter().all(|(u, _)| u == &ra.unit), "{kills:?}");
-        assert!(kills.iter().any(|(_, s)| *s == Signal::Term));
-        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].id, ra.id);
-        assert_eq!(events[0].why.as_str(), "pressure_over_reservation");
-        assert_eq!(events[0].reserved_kib, 2 * gib);
-        assert_eq!(events[0].memory_kib, 3 * gib);
-        assert!(w.state.join("stops.log").exists());
-        // b untouched: reservation still there, no mark (it had the work-id).
-        let left = reservations::peek_reservations(&w.state, "boot-test");
-        assert_eq!(left.items.len(), 1);
-        assert_eq!(left.items[0].id, rb.id);
-        assert!(requeue::peek_requeue(&w.state).is_empty());
-        let _ = dir_a;
+        (w, ra, rb)
     }
 
     #[test]
-    fn pressure_event_above_floor_stops_nothing() {
-        let w = World::new("pressure-above");
-        meminfo(&w, 8192 * 1024); // above the floor
+    fn pressure_event_with_quiet_swap_pauses_nothing_and_writes_no_event() {
+        // The normal case, pinned: a pressure wake with quiet swap signals
+        // nothing and writes no event, even with MemAvailable far below the
+        // (deprecated) guard floor.
+        let w = World::new("quiet-normal");
+        meminfo(&w, 512 * 1024);
         let gib = 1024u64 * 1024;
         let (cg, ino, _) = w.make_scope(&"c".repeat(32), 4 * gib * 1024);
         let r = w.armed(
@@ -2113,21 +2431,138 @@ mod tests {
             "inv",
         );
         w.save(vec![r.clone()]);
+        // Quiet counters, no history yet (cold start).
+        write_swap_reading(&w, 1000, 1000, 0.0);
         let mut units = FakeUnits::new();
         units.set(&r.unit, w.facts_for(&r));
-        let watcher = pressure_watcher(&w, false);
+        let watcher = pause_watcher(&w, false);
         let mut log: Vec<u8> = Vec::new();
         let mut waiter = FakeWaiter::new();
         waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
         let mut eng = Engine::new(&watcher, &units, &mut log);
-        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        eng.run_loop_inner(&mut waiter, Some(1)).expect("loop");
         assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
-        assert!(!w.state.join("stops.jsonl").exists());
+        assert!(
+            !w.state.join("stops.jsonl").exists(),
+            "quiet swap writes no event"
+        );
+        assert!(!w.state.join("stops.log").exists());
     }
 
     #[test]
-    fn pressure_event_never_stops_non_factory_scope() {
-        let w = World::new("pressure-foreign");
+    fn sustained_active_swap_pauses_youngest_only() {
+        let (w, ra, rb) = two_builder_world("pause-youngest");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        // t=0: quiet baseline; t+=50: pswpin +60000 (1200/s over the band) with
+        // PSI full 5.0 -> sustained. Pause must hit the youngest (rb) only.
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(
+            units.kill_calls().is_empty(),
+            "cold history: {:?}",
+            units.kill_calls()
+        );
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        let calls = units.kill_calls();
+        assert_eq!(
+            calls,
+            vec![(rb.unit.clone(), Signal::Stop)],
+            "youngest paused, oldest untouched: {calls:?}"
+        );
+        assert!(eng.paused.contains_key(&rb.id));
+        assert!(!eng.paused.contains_key(&ra.id));
+        // Pause is not a stop: both reservations stay armed, no requeue mark.
+        let left = reservations::peek_reservations(&w.state, "boot-test");
+        assert_eq!(left.items.len(), 2, "paused worker keeps its reservation");
+        assert!(
+            requeue::peek_requeue(&w.state).is_empty(),
+            "no requeue mark for a pause"
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why, StopReason::PausedActiveSwap);
+        assert_eq!(events[0].id, rb.id);
+        assert_eq!(events[0].work_id.as_deref(), Some("step-youngest"));
+        assert!(!events[0].requeued && !events[0].restart_blocked);
+        assert!(
+            events[0].detail.contains("youngest worker waits"),
+            "{:?}",
+            events[0].detail
+        );
+    }
+
+    #[test]
+    fn sustained_swap_never_pauses_unverifiable_or_unstoppable_scopes() {
+        // Unstoppable (stop_kib = 0) youngest: skipped; the older stoppable one
+        // is not paused either this wake (youngest-only policy).
+        let w = World::new("pause-skip");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg_a, ino_a, _) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let (cg_b, ino_b, _) = w.make_scope(&"b".repeat(32), gib * 1024);
+        let mut ra = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_a,
+            ino_a,
+            "inv-a",
+        );
+        ra.armed_at = Some(1000);
+        let mut rb = w.armed(
+            &"b".repeat(32),
+            "builder",
+            2 * gib,
+            0,
+            &cg_b,
+            ino_b,
+            "inv-b",
+        );
+        rb.armed_at = Some(9000);
+        w.save(vec![ra.clone(), rb.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        // rb is not stoppable, so it is not a candidate; ra is older and the
+        // policy pauses the youngest candidate only — but with rb excluded,
+        // ra IS the youngest candidate. It is verified and stoppable, so it
+        // is paused. Pin that: an unstoppable scope never blocks the pause.
+        assert_eq!(
+            units.kill_calls(),
+            vec![(ra.unit.clone(), Signal::Stop)],
+            "{:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn sustained_swap_never_pauses_unverifiable_scope() {
+        let w = World::new("pause-foreign");
         meminfo(&w, 512 * 1024);
         let gib = 1024u64 * 1024;
         let mut r = w.armed(&"d".repeat(32), "builder", 2 * gib, 3 * gib, "/x", 1, "inv");
@@ -2151,19 +2586,357 @@ mod tests {
                 active_state: "active".into(),
             },
         );
-        let watcher = pressure_watcher(&w, false);
+        let watcher = pause_watcher(&w, false);
         let mut log: Vec<u8> = Vec::new();
-        let mut waiter = FakeWaiter::new();
-        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
-        let mut eng = Engine::new(&watcher, &units, &mut log);
-        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(
+            units.kill_calls().iter().all(|(_, s)| *s != Signal::Stop),
+            "an unverifiable scope is never paused: {:?}",
+            units.kill_calls()
+        );
+        assert!(!w.state.join("stops.jsonl").exists());
+    }
+
+    #[test]
+    fn pause_cooldown_suppresses_second_pause_and_paused_scope_not_repaused() {
+        let (w, ra, rb) = two_builder_world("pause-cooldown");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls(), vec![(rb.unit.clone(), Signal::Stop)]);
+        // Inside the cooldown (90 s): sustained swap continues, but no second
+        // pause — and rb (already paused) is not re-paused.
+        clock.advance(30);
+        write_swap_reading(&w, 108_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(
+            units.kill_calls(),
+            vec![(rb.unit.clone(), Signal::Stop)],
+            "cooldown suppresses a second pause: {:?}",
+            units.kill_calls()
+        );
+        let paused_after_first = eng.paused.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(paused_after_first, vec![rb.id.clone()]);
+        // After the cooldown: the next pause takes the next youngest that is
+        // not already paused (ra), never rb again. Feed the advancing counters
+        // on the way so the lookback band stays populated as the clock moves.
+        clock.advance(30);
+        write_swap_reading(&w, 142_800, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls().len(), 1, "still inside cooldown");
+        clock.advance(30);
+        write_swap_reading(&w, 180_000, 0, 5.0);
+        eng.guard_pass(&table);
+        // +150 s since the first pause at +60 s: cooldown (90 s) has passed.
+        assert_eq!(
+            units.kill_calls(),
+            vec![
+                (rb.unit.clone(), Signal::Stop),
+                (ra.unit.clone(), Signal::Stop),
+            ],
+            "after the cooldown the next youngest is paused: {:?}",
+            units.kill_calls()
+        );
+        clock.advance(30);
+        write_swap_reading(&w, 216_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(
+            eng.paused.contains_key(&ra.id),
+            "second pause lands on ra, paused keys: {:?}",
+            eng.paused.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            units.kill_calls(),
+            vec![
+                (rb.unit.clone(), Signal::Stop),
+                (ra.unit.clone(), Signal::Stop),
+            ],
+            "already-paused scope is not re-paused: {:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn resume_on_quiet_swap_sends_sigcont_and_writes_event() {
+        let (w, ra, rb) = two_builder_world("resume-quiet");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert_eq!(units.kill_calls(), vec![(rb.unit.clone(), Signal::Stop)]);
+        // Still-active snapshot: paused scope stays paused.
+        clock.advance(5);
+        write_swap_reading(&w, 84_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(
+            eng.paused.contains_key(&rb.id),
+            "still active: stays paused"
+        );
+        assert_eq!(units.kill_calls().len(), 1);
+        // Quiet snapshot: swap-in below the resume bound and PSI full < 1.0.
+        let kept_pswpin = 84_050;
+        clock.advance(50);
+        write_swap_reading(&w, kept_pswpin, 0, 0.0);
+        eng.guard_pass(&table);
+        assert!(
+            !eng.paused.contains_key(&rb.id),
+            "quiet: entry cleared: {:?}",
+            eng.paused.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            units.kill_calls(),
+            vec![
+                (rb.unit.clone(), Signal::Stop),
+                (rb.unit.clone(), Signal::Cont),
+            ],
+            "{:?}",
+            units.kill_calls()
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].why, StopReason::ResumedSwapQuiet);
+        assert_eq!(events[1].id, rb.id);
+        assert!(requeue::peek_requeue(&w.state).is_empty());
+        // Reservation still armed: a pause/resume cycle never removed it.
+        let left = reservations::peek_reservations(&w.state, "boot-test");
+        assert_eq!(left.items.len(), 2);
+    }
+
+    #[test]
+    fn vanished_paused_scope_is_dropped_without_signal() {
+        let (w, ra, rb) = two_builder_world("resume-vanished");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
+        assert!(eng.paused.contains_key(&rb.id));
+        // The paused scope's reservation is removed (scope ended on its own).
+        let mut remaining = table.clone();
+        remaining.retain(|r| r.id != rb.id);
+        clock.advance(50);
+        write_swap_reading(&w, 72_050, 0, 0.0);
+        let calls_before = units.kill_calls().len();
+        eng.guard_pass(&remaining);
+        assert!(!eng.paused.contains_key(&rb.id), "vanished entry dropped");
+        assert_eq!(
+            units.kill_calls().len(),
+            calls_before,
+            "never SIGCONT a dead unit: {:?}",
+            units.kill_calls()
+        );
+    }
+
+    #[test]
+    fn pids_ceiling_stops_at_once_even_while_another_scope_is_paused() {
+        let w = World::new("ceiling-while-paused");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg_a, ino_a, dir_a) = w.make_scope(&"a".repeat(32), gib * 1024);
+        let (cg_b, ino_b, _dir_b) = w.make_scope(&"b".repeat(32), gib * 1024);
+        std::fs::write(dir_a.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir_a.join("pids.current"), "9999\n").expect("w");
+        std::fs::write(dir_a.join("pids.max"), "2500\n").expect("w");
+        let mut ra = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_a,
+            ino_a,
+            "inv-a",
+        );
+        ra.armed_at = Some(1000);
+        ra.tasks_max = 2500;
+        let mut rb = w.armed(
+            &"b".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_b,
+            ino_b,
+            "inv-b",
+        );
+        rb.armed_at = Some(2000);
+        w.save(vec![ra.clone(), rb.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        // Pause rb (youngest) on sustained active swap first.
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.handle_pressure_event(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.handle_pressure_event(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.handle_pressure_event(&table);
+        // The fork-bomb scope ra went at once on the first pressure wake that
+        // saw it (TERM), and rb was paused on the sustained wake.
+        let calls = units.kill_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(u, s)| u == &ra.unit && *s == Signal::Term),
+            "ceiling stops at once: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(u, s)| u == &rb.unit && *s == Signal::Stop),
+            "youngest paused: {calls:?}"
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == ra.id && e.why == StopReason::PidsCeiling),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.id == rb.id && e.why == StopReason::PausedActiveSwap),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn dry_run_pressure_pass_writes_no_records_and_signals_nothing() {
+        let (w, ra, rb) = two_builder_world("dry-guard-pass");
+        meminfo(&w, 512 * 1024);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pause_watcher(&w, true);
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let table = eng.load();
+        write_swap_reading(&w, 0, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(50);
+        write_swap_reading(&w, 60_000, 0, 5.0);
+        eng.guard_pass(&table);
+        clock.advance(10);
+        write_swap_reading(&w, 72_000, 0, 5.0);
+        eng.guard_pass(&table);
         assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
         assert!(
-            String::from_utf8_lossy(&log).contains("not stopping"),
+            !w.state.join("stops.jsonl").exists(),
+            "dry-run writes no events"
+        );
+        assert!(eng.paused.is_empty(), "dry-run tracks no pause");
+        assert!(
+            String::from_utf8_lossy(&log).contains("would pause"),
             "{}",
             String::from_utf8_lossy(&log)
         );
-        assert!(!w.state.join("stops.jsonl").exists());
+    }
+
+    #[test]
+    fn pause_candidate_skips_unstoppable_pending_paused_and_empty() {
+        let w = World::new("pause-candidate-skip");
+        let mut unstoppable = w.armed(&"a".repeat(32), "builder", 1024 * 1024, 0, "/x", 1, "i");
+        unstoppable.armed_at = Some(9000);
+        let mut pending = w.armed(
+            &"b".repeat(32),
+            "builder",
+            1024 * 1024,
+            2048 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        pending.state = ResState::Pending;
+        pending.armed_at = Some(9000);
+        let mut already = w.armed(
+            &"c".repeat(32),
+            "builder",
+            1024 * 1024,
+            2048 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        already.armed_at = Some(9500);
+        let table = vec![unstoppable, pending, already.clone()];
+        let mut paused_ids = std::collections::HashSet::new();
+        paused_ids.insert(already.id.clone());
+        let none = std::collections::HashSet::new();
+        assert_eq!(
+            select_pause_candidate(&table, &paused_ids, &none),
+            None,
+            "unstoppable, pending and already-paused are all skipped"
+        );
+        assert_eq!(select_pause_candidate(&[], &none, &none), None);
+        // Youngest by armed_at, tie-break smallest id.
+        let mut older = w.armed(
+            &"d".repeat(32),
+            "builder",
+            1024 * 1024,
+            2048 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        older.armed_at = Some(2000);
+        let mut younger = older.clone();
+        younger.id = "e".repeat(32);
+        younger.armed_at = Some(3000);
+        let table2 = vec![older, younger.clone()];
+        assert_eq!(
+            select_pause_candidate(&table2, &none, &none).map(|r| r.id.as_str()),
+            Some("e".repeat(32).as_str())
+        );
     }
 
     #[test]
@@ -2251,6 +3024,9 @@ mod tests {
         waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
         let mut eng = Engine::new(&watcher, &units, &mut log);
         eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        // Dry-run: the ceiling sweep logs a would-stop and signals nothing; the
+        // guard pass (cold history, quiet swap) pauses nothing. Neither writes
+        // an event or a requeue mark.
         assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
         assert!(
             !w.state.join("stops.jsonl").exists(),

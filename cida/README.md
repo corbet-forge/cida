@@ -176,7 +176,11 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `notify_cmd` | `--notify-cmd` | `CIDA_ADMIT_NOTIFY_CMD` | none | The program run once per stop with the stop line as its single argument. Default none (no `notify-send` default any more); a failing or missing notifier is reported and never fails the stop. |
 | `class_defaults_mib` | `--class-defaults kind=mib,...` | `CIDA_ADMIT_CLASS_DEFAULTS` | empty | Declared starting peak per step kind (MiB) for a class with no measurement yet; still data (config key `class_defaults_mib`, see [`admit-config.example.json`](admit-config.example.json)). |
 | `tasks_max` | `--tasks-max` | `CIDA_ADMIT_TASKS_MAX` | 2500 | Process ceiling (`TasksMax`) set on every scope `admit run` creates; 0 = no ceiling. A scope over it is a fault (a fork bomb), stopped at once by the guard — see `guard` below. |
-| `guard_floor_mib` | `--guard-floor-mib` | `CIDA_ADMIT_GUARD_FLOOR_MIB` | 10240 | Free-memory floor (MiB) for guard pressure stops: a PSI event stops a victim only while `MemAvailable` is below this. |
+| `guard_floor_mib` | `--guard-floor-mib` | `CIDA_ADMIT_GUARD_FLOOR_MIB` | 10240 | **Deprecated**: still parsed for config compatibility and still reported by `cida status`; the guard's pressure leg no longer reads it (owner policy 2026-12-21: the guard steps in only when swap stays active, then pauses the youngest factory worker). |
+| `guard_swapin_gate_per_s` | `--guard-swapin-gate-per-s` | `CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S` | 12800 | Swap-ins (`pswpin`) per second at or above which swap counts as active for the guard's pause (50 MiB/s read back; the stopgap's start value). Admission's own quiet-swap gate is `swapin_gate_per_s`; this one is only for pausing, so it is set much higher. |
+| `guard_swapin_window_s` | `--guard-swapin-window-s` | `CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S` | 60 | Lookback the guard's pause needs: swap must stay active across a window of at least this many seconds (samples 10 s to this many seconds old) before the youngest worker is paused. |
+| `guard_resume_swapin_per_s` | `--guard-resume-swapin-per-s` | `CIDA_ADMIT_GUARD_RESUME_SWAPIN_PER_S` | 1280 | Swap-ins per second below which swap counts as quiet again (one tenth of the pause gate), together with PSI `full` `avg10` below 1.0: a paused worker is resumed then. |
+| `guard_pause_cooldown_s` | `--guard-pause-cooldown-s` | `CIDA_ADMIT_GUARD_PAUSE_COOLDOWN_S` | 90 | Minimum seconds between two pauses by the guard, so a pause that does not calm swap is not retried in a storm. |
 | `psi_trigger_stall_us` / `psi_trigger_window_us` | `--psi-trigger-stall-us` / `--psi-trigger-window-us` | `CIDA_ADMIT_PSI_TRIGGER_STALL_US` / `CIDA_ADMIT_PSI_TRIGGER_WINDOW_US` | 150000 / 2000000 | The kernel PSI trigger the guard registers on `/proc/pressure/memory`: stall bound and window in microseconds (window 0.5 s–10 s, stall at most the window). |
 | `wait_retry_ms` | `--wait-retry-ms` | `CIDA_ADMIT_WAIT_RETRY_MS` | 5000 | Bounded recheck interval for a blocking `--wait` admission: the waiter wakes at most this often even when no reservation changes (external memory recovery has no file event). |
 | `admit_cooldown_s` | `--admit-cooldown-s` | `CIDA_ADMIT_COOLDOWN_S` | 0 | Minimum seconds between consecutive admissions under `reservations.lock`; 0 disables. A start inside the cooldown is refused with the `cooldown` reason (transient for `--wait`, never floored). |
@@ -428,12 +432,21 @@ watches the state directory and, per armed scope, both `<cgroup>/memory.events`
 (`memory.high` crossings) and `<cgroup>/pids.events` (process-ceiling hits), and blocks in
 `poll` until the next real deadline (grace, confirm re-check, pending expiry).
 
-On a **PSI pressure event** while free memory is below the guard floor (`guard_floor_mib`) it
-first sweeps process ceilings (below), then picks one victim — the same protected scopes the
-watcher may stop, identity re-verified before any signal: the stoppable scope most over its
-own reservation (`committed − peak`, largest excess), or when none is over, the youngest
-stoppable scope. One victim per pressure event. `--once` evaluates every armed scope once
-(`--confirm-now` takes the confirm samples back to back) and exits.
+On a **PSI pressure event** it first sweeps process ceilings (below), then looks at swap:
+the guard does nothing in the normal case, and steps in only when swap stays active —
+`pswpin` at or above `guard_swapin_gate_per_s` over a lookback of at least
+`guard_swapin_window_s` seconds, confirmed by PSI `full` `avg10` at or above 1.0 or by
+anonymous refaults over the same window. Then it **pauses the youngest** verified factory
+scope (`SIGSTOP` through `systemctl`, never a kill): older workers are left alone to finish,
+the paused worker keeps its reservation, and no requeue mark is written. A pause and the
+matching resume each append one `stops.jsonl` record (`paused_active_swap` /
+`resumed_swap_quiet`). When swap-in falls below `guard_resume_swapin_per_s` and PSI `full`
+`avg10` below 1.0, the scope is resumed (`SIGCONT`); a paused scope that vanishes is
+dropped without a signal. At most one pause per `guard_pause_cooldown_s`. `--once` runs one
+evaluation pass (ceilings, predicate, pause, resume) and exits; `--dry-run` logs/plans
+without signalling and writes no events; `--confirm-now` keeps its meaning for the
+over-reservation watcher leg. Swap fullness is never read; the kernel's out-of-memory
+handling stays the final anchor.
 
 The **process ceiling** is immediate, not sampled: `admit run` sets `TasksMax` (`tasks_max`)
 on the scope it creates, and the guard stops a scope in a single sample when `pids.events`
@@ -443,7 +456,8 @@ load, so it never waits for `stop_samples`.
 Every stop the watcher or the guard sends appends a structured record to `stops.jsonl`
 (`stops_events_file` setting, default `<state_dir>/stops.jsonl`): timestamp (UTC ISO-8601),
 id, unit, class, repo, work-id, the reason (`over_reservation`, `pressure_over_reservation`,
-`pressure_youngest`, `pids_ceiling`), a detail line, committed/current/peak KiB, the
+`pressure_youngest`, `pids_ceiling`, `paused_active_swap`, `resumed_swap_quiet`; the two
+`pressure_*` reasons are legacy and are no longer produced), a detail line, committed/current/peak KiB, the
 reservation, pids current/max, and whether the work was requeued or restart-blocked. When the
 stopped scope carried a `--work-id`, the stop also writes the **requeue-once** mark in
 `requeue.json`: the work goes back into its queue exactly once (`requeued`). A blind
@@ -466,7 +480,8 @@ reservation directly. It reports:
   (`anon + shmem + swap`) / peak memory, and pids current against its ceiling (`pids.max`,
   falling back to the reservation's `tasks_max`);
 - system memory: `MemAvailable`, ARC available/reclaimable/credit, total reserved
-  now, the budget (available + credited ARC − reserved, no reserve subtracted), the guard floor, and PSI `some` avg10/avg60;
+  now, the budget (available + credited ARC − reserved, no reserve subtracted), the guard floor (deprecated, still reported), and PSI
+`some` avg10/avg60;
 - stops today: the count and the structured events from `stops.jsonl` whose timestamp starts
   with today's UTC date;
 - the requeued/blocked work waiting in `requeue.json` (sorted by work-id).

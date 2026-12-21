@@ -25,14 +25,23 @@ pub enum StopReason {
     /// Committed memory stayed over the stop threshold for `stop_samples` evaluations.
     OverReservation,
     /// A PSI pressure event fired below the guard floor and this scope exceeded its
-    /// reservation (committed − peak) by the most.
+    /// reservation (committed − peak) by the most. Legacy: no longer produced (the
+    /// guard pauses on sustained active swap instead), kept so old `stops.jsonl`
+    /// lines still parse.
     PressureOverReservation,
     /// A PSI pressure event fired below the guard floor, no scope exceeded its reservation,
-    /// and this was the youngest stoppable scope.
+    /// and this was the youngest stoppable scope. Legacy: no longer produced, kept
+    /// so old `stops.jsonl` lines still parse.
     PressureYoungest,
     /// The scope hit its process ceiling (`pids.events` max counter, or `pids.current`
     /// over `tasks_max`): stopped at once, in a single sample.
     PidsCeiling,
+    /// Swap stayed active for over the guard window: the youngest factory scope was
+    /// paused (SIGSTOP), not stopped — no requeue mark, the reservation stays armed.
+    PausedActiveSwap,
+    /// Swap went quiet again: a scope paused for sustained active swap was resumed
+    /// (SIGCONT).
+    ResumedSwapQuiet,
 }
 
 impl StopReason {
@@ -42,6 +51,8 @@ impl StopReason {
             StopReason::PressureOverReservation => "pressure_over_reservation",
             StopReason::PressureYoungest => "pressure_youngest",
             StopReason::PidsCeiling => "pids_ceiling",
+            StopReason::PausedActiveSwap => "paused_active_swap",
+            StopReason::ResumedSwapQuiet => "resumed_swap_quiet",
         }
     }
 
@@ -51,6 +62,8 @@ impl StopReason {
             "pressure_over_reservation" => Some(StopReason::PressureOverReservation),
             "pressure_youngest" => Some(StopReason::PressureYoungest),
             "pids_ceiling" => Some(StopReason::PidsCeiling),
+            "paused_active_swap" => Some(StopReason::PausedActiveSwap),
+            "resumed_swap_quiet" => Some(StopReason::ResumedSwapQuiet),
             _ => None,
         }
     }
@@ -553,6 +566,25 @@ mod tests {
             StopReason::from_wire("pressure_over_reservation"),
             Some(StopReason::PressureOverReservation)
         );
+        // The guard's pause/resume reasons round-trip; the legacy pressure
+        // strings still parse so an old stops.jsonl stays readable.
+        assert_eq!(StopReason::PausedActiveSwap.as_str(), "paused_active_swap");
+        assert_eq!(
+            StopReason::from_wire("paused_active_swap"),
+            Some(StopReason::PausedActiveSwap)
+        );
+        assert_eq!(StopReason::ResumedSwapQuiet.as_str(), "resumed_swap_quiet");
+        assert_eq!(
+            StopReason::from_wire("resumed_swap_quiet"),
+            Some(StopReason::ResumedSwapQuiet)
+        );
+        assert_eq!(
+            StopReason::from_wire("pressure_youngest"),
+            Some(StopReason::PressureYoungest)
+        );
+        let legacy = r#"{"ts":"2026-01-01T00:00:00Z","id":"abc","unit":"cida-admit-abc.scope","class":"builder","repo":null,"work_id":null,"why":"pressure_youngest","detail":"old","memory_kib":4096,"reserved_kib":2048}"#;
+        let parsed = StopEvent::parse(legacy).expect("old line parses");
+        assert_eq!(parsed.why, StopReason::PressureYoungest);
         assert_eq!(StopReason::from_wire("nonsense"), None);
         assert_eq!(StopEvent::parse("{}"), None);
         assert_eq!(StopEvent::parse("not json"), None);
