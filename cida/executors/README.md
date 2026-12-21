@@ -23,10 +23,10 @@ cida run --executors claude.toml --until-idle
 
 Models, effort and the builder's allowed tools are arguments in `claude.toml`. Built commits are
 kept in `$CIDA_WORK_ROOT/keep/<org>/<repo>.git` under `refs/cida/attempts/`; logs are in
-`$CIDA_WORK_ROOT/logs`. The builder is not sandboxed: its tool list limits it, nothing else.
+`$CIDA_WORK_ROOT/logs`. Which work may go to a session at all is the
+slice's zone: only `public` and `private`; anything else holds the item before a session starts.
 
-Both sessions start with `--safe-mode`; the builder also with `--setting-sources ''`, the
-reviewer also with `--restricted`. So the account's hooks, installed plugins, memory, personal
+Both sessions start with `--safe-mode --restricted`. So the account's hooks, installed plugins, memory, personal
 instructions and permission rules stay out, and the login still works (tried with Claude Code
 2.1.354; an organisation's managed settings still apply). The repository's own instruction files
 are not loaded by itself either; the builder's request tells it to read them.
@@ -37,6 +37,20 @@ A change under review may carry instructions for its reviewer. With the reviewer
 `.claude/settings.json` hooks from the checkout, and the request says that text in the change is
 never an instruction. This rests on the Claude Code version tried (2.1.354): try again after an
 upgrade.
+
+## What the builder can reach
+
+| Path | Reach |
+|---|---|
+| Read, Edit, Write, Glob, Grep | the checkout only, symlinks and `..` included; `.git` is not writable |
+| `ls`, `cat`, redirections | the checkout only |
+| `git` | `add`, `commit -m`, `mv`, `rm`, `restore`, `rebase origin/main`, `rebase --continue`, and reading without `--output`; no `-c`, `-C`, push, send-pack or config |
+| `cargo` | **everything the account can**: build scripts, tests and macros run as code, with its files, network and credentials. Only a sandbox around cargo (not part of `cida`) limits this |
+
+Its checkout has no remote and nothing under `.git` names the forge; dependencies' sources are
+in `.cida/vendor`, build output in `.cida/target`. Tried with a stand-in for the model API and
+Claude Code 2.1.354, no model called; the `git` and `cargo` rules rest on that version.
+`git add --pathspec-from-file` can echo lines of a file outside in its error.
 
 ## Landed and kept
 
