@@ -916,3 +916,296 @@ fn cli_run_tasksmax_repo_and_list_metrics() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Slice 03: `cida guard` requeue-once marks end to end (binary, fakes only).
+/// A stopped `--work-id` is refused blindly by `admit` and `admit run` (even
+/// with `--wait`); `--from-requeue` consumes the single retry, whose clean exit
+/// clears the mark; a second stop blocks the work until `guard clear`.
+/// `guard requeued --json` lists the marks; `guard --once --no-psi` runs a
+/// single evaluation pass without touching PSI.
+#[test]
+fn cli_guard_requeue_marks_end_to_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static CLI_NEXT5: AtomicUsize = AtomicUsize::new(0);
+    let n = CLI_NEXT5.fetch_add(1, AtomicOrdering::SeqCst);
+    let root = std::env::temp_dir().join(format!("cida-admit-cli-s03-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let cgroup = root.join("cgroup");
+    let state = root.join("state");
+    std::fs::create_dir_all(proc.join("pressure")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("self")).expect("mkdir");
+    std::fs::create_dir_all(proc.join("sys/kernel/random")).expect("mkdir");
+    std::fs::create_dir_all(cgroup.join("worker1")).expect("mkdir");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-s03-test\n").expect("w");
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal: 65536000 kB\nMemAvailable: 56623104 kB\n",
+    )
+    .expect("w");
+    std::fs::write(
+        proc.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.08 avg300=0.00 total=1\n",
+    )
+    .expect("w");
+    std::fs::write(proc.join("vmstat"), "workingset_refault_file 100\n").expect("w");
+    std::fs::write(proc.join("self/cgroup"), "0::/worker1\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.current"), "1288192\n").expect("w");
+    std::fs::write(cgroup.join("worker1/memory.max"), "max\n").expect("w");
+
+    // Fake systemd-run / systemctl, as in the slice-02 CLI test.
+    let systemd_run = root.join("systemd-run-fake.sh");
+    std::fs::write(
+        &systemd_run,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$REC_LOG\"\nunit=\"\"\nfor a in \"$@\"; do case \"$a\" in --unit=*) unit=${a#--unit=};; esac; done\ncg=\"/user.slice/user-1000.slice/$unit\"\ndir=\"$FAKE_CG_ROOT$cg\"\nmkdir -p \"$dir\"\nprintf 'anon 1048576\\nshmem 0\\n' > \"$dir/memory.stat\"\nprintf '1048576\\n' > \"$dir/memory.current\"\nprintf '2097152\\n' > \"$dir/memory.peak\"\nprintf '2500\\n' > \"$dir/pids.max\"\nprintf '3\\n' > \"$dir/pids.current\"\nprintf 'max 0\\n' > \"$dir/pids.events\"\n: > \"$dir/memory.events\"\nprintf '0::%s\\n' \"$cg\" > \"$FAKE_PROC_ROOT/self/cgroup\"\nwhile [ $# -gt 0 ]; do case \"$1\" in -*=*) shift;; -*p) shift 2;; --unit=*) shift;; --description=*) shift;; -p) shift 2;; --*) shift;; *) break;; esac; done\nexec \"$@\"\n",
+    )
+    .expect("w");
+    let systemctl = root.join("systemctl-fake.sh");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"kill\" ]; then exit 0; fi; done\nprop=\"\"; unit=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-p\" ]; then prop=\"$a\"; fi; case \"$a\" in cida-admit-*.scope) unit=\"$a\";; esac; prev=\"$a\"; done\nid=${unit#cida-admit-}; id=${id%.scope}\ncase \"$prop\" in\nInvocationID) echo inv-fake-1;;\nControlGroup) echo \"/user.slice/user-1000.slice/$unit\";;\nDescription) echo \"cida admit $id (builder)\";;\nActiveState) echo active;;\nesac\n",
+    )
+    .expect("w");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&systemd_run, &systemctl] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+    let rec_log = root.join("systemd-run.log");
+
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let run_bin = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args)
+            .arg("--proc-root")
+            .arg(&proc)
+            .arg("--cgroup-root")
+            .arg(&cgroup)
+            .arg("--state-dir")
+            .arg(&state);
+        cmd.output().expect("run cida")
+    };
+    let admit_run = |extra: &[&str], command: &[&str]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args([
+            "admit",
+            "run",
+            "--class",
+            "builder",
+            "--peak-mib",
+            "2048",
+            "--refault-window-ms",
+            "0",
+        ])
+        .args(extra)
+        .arg("--proc-root")
+        .arg(&proc)
+        .arg("--cgroup-root")
+        .arg(&cgroup)
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--systemd-run")
+        .arg(&systemd_run)
+        .arg("--systemctl")
+        .arg(&systemctl)
+        .arg("--")
+        .args(command)
+        .env("REC_LOG", &rec_log)
+        .env("FAKE_CG_ROOT", &cgroup)
+        .env("FAKE_PROC_ROOT", &proc);
+        cmd.output().expect("run cida admit run")
+    };
+    let seed_mark = |status: &str, stop_count: u64| {
+        let doc = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "work_id": "step-9", "class": "builder", "repo": serde_json::Value::Null,
+                "status": status, "stop_count": stop_count,
+                "last_why": "pids_ceiling", "last_detail": "pids.events max 1",
+                "last_stopped_at": "2026-12-21T00:00:00Z", "last_memory_kib": 4096,
+                "last_pids_current": 999
+            }]
+        });
+        std::fs::write(state.join("requeue.json"), format!("{doc}\n")).expect("seed mark");
+    };
+    let mark_status = |work_id: &str| -> Option<String> {
+        let text = std::fs::read_to_string(state.join("requeue.json")).ok()?;
+        let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+        doc["entries"]
+            .as_array()?
+            .iter()
+            .find(|e| e["work_id"] == serde_json::json!(work_id))
+            .map(|e| e["status"].as_str().unwrap_or_default().to_string())
+    };
+
+    // Stop #1 mark (requeued): blind admit and admit run refuse at once.
+    seed_mark("requeued", 1);
+    let _ = std::fs::remove_file(&rec_log);
+    let out = run_bin(&[
+        "admit",
+        "--class",
+        "builder",
+        "--peak-mib",
+        "2048",
+        "--work-id",
+        "step-9",
+        "--refault-window-ms",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["reasons"], serde_json::json!(["stop-marked"]), "{doc}");
+    // --wait must not block on a stop-mark: still an immediate refusal.
+    let started = std::time::Instant::now();
+    let out = run_bin(&[
+        "admit",
+        "--class",
+        "builder",
+        "--peak-mib",
+        "2048",
+        "--work-id",
+        "step-9",
+        "--refault-window-ms",
+        "50",
+        "--reserve-mib",
+        "0",
+        "--wait",
+        "--wait-timeout-s",
+        "30",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "stop-marked must refuse at once, never wait: {:?}",
+        started.elapsed()
+    );
+    // admit run blind: exit 3, systemd-run never called.
+    let out = admit_run(&["--work-id", "step-9"], &["/bin/true"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("stop-marked")
+            || String::from_utf8_lossy(&out.stderr).contains("stop-marked"),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !rec_log.exists(),
+        "a stop-marked start must not call systemd-run"
+    );
+
+    // guard requeued lists the mark.
+    let out = run_bin(&["guard", "requeued", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["entries"][0]["work_id"], serde_json::json!("step-9"));
+    assert_eq!(doc["entries"][0]["status"], serde_json::json!("requeued"));
+    assert_eq!(doc["entries"][0]["stop_count"], serde_json::json!(1));
+
+    // --from-requeue consumes the single retry; clean exit 0 clears the mark.
+    let out = admit_run(
+        &["--work-id", "step-9", "--from-requeue"],
+        &["/bin/sh", "-c", "exit 0"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(rec_log.exists(), "the retry must start its scope");
+    assert_eq!(mark_status("step-9"), None, "clean exit clears the mark");
+    // And the work-id is admitted blindly again.
+    let out = run_bin(&[
+        "admit",
+        "--class",
+        "builder",
+        "--peak-mib",
+        "2048",
+        "--work-id",
+        "step-9",
+        "--refault-window-ms",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Consume without clean exit: status retrying (mid-run observable via list of marks).
+    // Seed requeued again, run --from-requeue with exit 7: mark stays retrying.
+    seed_mark("requeued", 1);
+    let out = admit_run(
+        &["--work-id", "step-9", "--from-requeue"],
+        &["/bin/sh", "-c", "exit 7"],
+    );
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(mark_status("step-9").as_deref(), Some("retrying"));
+
+    // Stop #2 blocks: refused even with --from-requeue, until guard clear.
+    seed_mark("blocked", 2);
+    let out = admit_run(&["--work-id", "step-9", "--from-requeue"], &["/bin/true"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run_bin(&["guard", "clear", "step-9"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(mark_status("step-9"), None);
+    let out = run_bin(&["guard", "clear", "step-9"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "clearing an absent mark exits 1"
+    );
+    let out = run_bin(&["guard", "clear"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "clear without a work-id is usage"
+    );
+    let out = run_bin(&["guard", "requeued", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["entries"], serde_json::json!([]));
+
+    // guard --once --no-psi: one evaluation pass, exit 0, no PSI touched.
+    let out = run_bin(&["guard", "--once", "--no-psi", "--dry-run"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

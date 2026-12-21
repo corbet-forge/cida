@@ -19,6 +19,7 @@
 pub mod events;
 pub mod peaks;
 pub mod probe;
+pub mod requeue;
 pub mod reservations;
 pub mod run;
 pub mod units;
@@ -1288,7 +1289,47 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --systemd-run <path> --systemctl <path>)";
+
+const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]";
+
+fn guard_usage_err(msg: &str) -> i32 {
+    eprintln!("cida guard: {msg}");
+    eprintln!("{GUARD_USAGE}");
+    2
+}
+
+/// The stop-mark refusal for `admit` (exit 1) and `admit run` (exit 3): printed in the
+/// caller's mode, never floored, never waited on.
+fn stop_marked_refusal(parsed: &Parsed, class: &str, json: bool, peak: &PeakSource) -> i32 {
+    if json {
+        let doc = serde_json::json!({
+            "verdict": "refuse", "granted": 0, "want": parsed.want.max(1), "floored": false,
+            "reasons": ["stop-marked"], "class": class,
+            "repo": match &parsed.repo { Some(r) => serde_json::json!(r), None => serde_json::Value::Null },
+            "work_id": match &parsed.work_id { Some(w) => serde_json::json!(w), None => serde_json::Value::Null },
+            "peak_source": peak.kind(), "peak_runs": serde_json::Value::Null, "peak_kib": peak.kib(),
+            "mem_available_kib": serde_json::Value::Null, "arc_available": false,
+            "arc_size_kib": serde_json::Value::Null, "arc_c_min_kib": serde_json::Value::Null,
+            "arc_reclaimable_kib": 0, "arc_credit_kib": 0,
+            "reserve_kib": parsed.settings.reserve_kib(), "budget_kib": serde_json::Value::Null,
+            "slots": 0, "psi_some_avg10": serde_json::Value::Null,
+            "psi_some_avg60": serde_json::Value::Null, "refaults_per_s": serde_json::Value::Null,
+            "swapout_per_s": serde_json::Value::Null,
+            "caller_cgroup_path": serde_json::Value::Null, "caller_current_kib": serde_json::Value::Null,
+            "caller_limit_kib": serde_json::Value::Null, "caller_room_kib": serde_json::Value::Null,
+            "caller_slots": serde_json::Value::Null, "reserved_kib": 0,
+            "settings": settings_value(&parsed.settings),
+        });
+        print_line(&doc.to_string());
+    } else {
+        print_line(&format!(
+            "refuse (stop-marked) (class {class}, peak {}): this work was stopped by the guard; retry once with --from-requeue or clear it with `cida guard clear <work-id>`",
+            peak.describe()
+        ));
+    }
+    1
+}
 
 fn usage_err(msg: &str) -> i32 {
     eprintln!("cida admit: {msg}");
@@ -1334,6 +1375,10 @@ struct Parsed {
     log_path: Option<PathBuf>,
     repo: Option<String>,
     work_id: Option<String>,
+    /// `--from-requeue`: consume the single requeue of a stop-marked `--work-id`.
+    from_requeue: bool,
+    /// `--no-psi` (guard): do not register the kernel PSI trigger.
+    no_psi: bool,
     wait: bool,
     wait_timeout_s: Option<u64>,
     config_path: Option<PathBuf>,
@@ -1385,6 +1430,8 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
         log_path: None,
         repo: None,
         work_id: None,
+        from_requeue: false,
+        no_psi: false,
         wait: false,
         wait_timeout_s: None,
         config_path: None,
@@ -1444,10 +1491,14 @@ fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
             "--cgroup-root" => p.cgroup_root = Some(PathBuf::from(value(&mut i)?)),
             "--systemd-run" => p.systemd_run = Some(value(&mut i)?),
             "--systemctl" => p.systemctl = Some(value(&mut i)?),
-            "--confirm-now" if mode == "watch" => p.confirm_now = true,
-            "--dry-run" if mode == "watch" => p.dry_run = true,
-            "--once" if mode == "watch" => p.once = true,
-            "--log" if mode == "watch" => p.log_path = Some(PathBuf::from(value(&mut i)?)),
+            "--confirm-now" if mode == "watch" || mode == "guard" => p.confirm_now = true,
+            "--dry-run" if mode == "watch" || mode == "guard" => p.dry_run = true,
+            "--once" if mode == "watch" || mode == "guard" => p.once = true,
+            "--no-psi" if mode == "guard" => p.no_psi = true,
+            "--log" if mode == "watch" || mode == "guard" => {
+                p.log_path = Some(PathBuf::from(value(&mut i)?))
+            }
+            "--from-requeue" if !record => p.from_requeue = true,
             "--reserve-mib" => {
                 let v = value(&mut i)?;
                 settings.reserve_mib = v
@@ -1997,6 +2048,28 @@ pub fn admit_main(args: &[String]) -> i32 {
     }
     let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    // Stop-mark first, before any decision (and before --wait can block on it):
+    // a stopped work-id is refused at once, never floored, never waited on.
+    if let Some(work_id) = parsed.work_id.as_deref() {
+        if requeue::check_admission(&state_dir, work_id, parsed.from_requeue).is_err() {
+            let request0 = Request {
+                class: class.clone(),
+                peak_mib: parsed.peak_mib,
+                want: parsed.want,
+                floor_slots: parsed.floor_slots,
+                running_slots: parsed.running_slots,
+                cgroup: parsed.cgroup.clone(),
+                state_dir: state_dir.clone(),
+                json: parsed.json,
+                repo: parsed.repo.clone(),
+                work_id: parsed.work_id.clone(),
+                reserved_kib: 0,
+            };
+            let state = peaks::load(&state_dir);
+            let peak = resolve_peak(&request0, &settings, &state);
+            return stop_marked_refusal(&parsed, &class, parsed.json, &peak);
+        }
+    }
     let current_boot = reservations::current_boot_id(&proc_root_of(&parsed));
     let peeked = reservations::peek_reservations(&state_dir, &current_boot);
     let reserved_kib = reserved_now_count_parsed(&state_dir, &settings, &parsed);
@@ -2161,6 +2234,35 @@ fn run_main(args: &[String]) -> i32 {
     }
     let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    // Stop-mark first, before the gate (and before --wait can block on it):
+    // refused at once with exit 3, never floored, never waited on.
+    let mut from_requeue = parsed.from_requeue;
+    if let Some(work_id) = parsed.work_id.as_deref() {
+        if requeue::check_admission(&state_dir, work_id, parsed.from_requeue).is_err() {
+            let request0 = Request {
+                class: class.clone(),
+                peak_mib: parsed.peak_mib,
+                want: 1,
+                floor_slots: parsed.floor_slots,
+                running_slots: parsed.running_slots,
+                cgroup: parsed.cgroup.clone(),
+                state_dir: state_dir.clone(),
+                json: parsed.json,
+                repo: parsed.repo.clone(),
+                work_id: parsed.work_id.clone(),
+                reserved_kib: 0,
+            };
+            let state = peaks::load(&state_dir);
+            let peak = resolve_peak(&request0, &settings, &state);
+            let code = stop_marked_refusal(&parsed, &class, parsed.json, &peak);
+            return if parsed.json { code } else { 3 };
+        }
+        if parsed.from_requeue {
+            // The single requeue is consumed here (before the scope spawns);
+            // see run_scope_with_waiter / run_scope_attempt.
+            from_requeue = true;
+        }
+    }
     let request = Request {
         class,
         peak_mib: parsed.peak_mib,
@@ -2208,6 +2310,7 @@ fn run_main(args: &[String]) -> i32 {
         enter_extra,
         wait: parsed.wait,
         wait_timeout_s: parsed.wait_timeout_s,
+        from_requeue,
     };
     let mut id_out: Option<String> = None;
     run::run_scope(&settings, &request, &probe_impl, &opts, &mut id_out)
@@ -2460,6 +2563,7 @@ fn watch_main(args: &[String]) -> i32 {
         boot_id: reservations::current_boot_id(&proc_root),
         dry_run: parsed.dry_run,
         extra_log: parsed.log_path.clone(),
+        enable_psi: false,
     };
     let units = units::SystemctlUnits::new(
         parsed
@@ -2484,6 +2588,171 @@ fn watch_main(args: &[String]) -> i32 {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("cida admit watch: {e}");
+                1
+            }
+        }
+    }
+}
+
+/// `cida guard requeued [--json] [--state-dir <dir>]`: list the requeue marks.
+/// Lock-free: `requeue.json` is replaced by atomic rename, so this never blocks
+/// behind a writer. Exit 0 (an empty list is a success), 2 on usage.
+fn guard_requeued_main(args: &[String]) -> i32 {
+    let expanded = expand_equals(args);
+    let mut json = false;
+    let mut state_flag: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < expanded.len() {
+        match expanded[i].as_str() {
+            "--json" => json = true,
+            "--state-dir" => match expanded.get(i + 1) {
+                Some(v) => {
+                    state_flag = Some(PathBuf::from(v));
+                    i += 1;
+                }
+                None => return guard_usage_err("--state-dir needs a value"),
+            },
+            // Hidden roots ride along on tests that share one invocation shape;
+            // listing marks needs neither root, so they are accepted and ignored.
+            "--proc-root" | "--cgroup-root" => match expanded.get(i + 1) {
+                Some(_) => i += 1,
+                None => return guard_usage_err(&format!("{} needs a value", expanded[i].clone())),
+            },
+            other => return guard_usage_err(&format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+    let state_dir = state_dir_from(state_flag.as_ref());
+    let entries = requeue::peek_requeue(&state_dir);
+    if json {
+        let rows: Vec<serde_json::Value> = entries
+            .iter()
+            .map(requeue::RequeueEntry::to_value)
+            .collect();
+        print_line(&serde_json::json!({ "entries": rows }).to_string());
+    } else if entries.is_empty() {
+        print_line("no requeued work");
+    } else {
+        for e in &entries {
+            print_line(&format!(
+                "{} {} stop_count {} last {} {}",
+                e.work_id,
+                e.status.as_str(),
+                e.stop_count,
+                e.last_why.as_str(),
+                e.last_detail
+            ));
+        }
+    }
+    0
+}
+
+/// `cida guard clear <work-id> [--state-dir <dir>]`: remove one requeue mark.
+/// Exit 0 when a mark was removed, 1 when none was found, 2 on usage.
+fn guard_clear_main(args: &[String]) -> i32 {
+    let expanded = expand_equals(args);
+    let mut work_id: Option<String> = None;
+    let mut state_flag: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < expanded.len() {
+        match expanded[i].as_str() {
+            "--state-dir" => match expanded.get(i + 1) {
+                Some(v) => {
+                    state_flag = Some(PathBuf::from(v));
+                    i += 1;
+                }
+                None => return guard_usage_err("--state-dir needs a value"),
+            },
+            // Hidden roots ride along on tests that share one invocation shape;
+            // clearing a mark needs neither root, so they are accepted and ignored.
+            "--proc-root" | "--cgroup-root" => match expanded.get(i + 1) {
+                Some(_) => i += 1,
+                None => return guard_usage_err(&format!("{} needs a value", expanded[i].clone())),
+            },
+            "--json" => {}
+            other if other.starts_with("--") => {
+                return guard_usage_err(&format!("unknown argument '{other}'"))
+            }
+            other if work_id.is_none() => work_id = Some(other.to_string()),
+            other => return guard_usage_err(&format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(work_id) = work_id.filter(|w| !w.trim().is_empty()) else {
+        return guard_usage_err("clear needs a <work-id>");
+    };
+    let state_dir = state_dir_from(state_flag.as_ref());
+    match requeue::clear_mark(&state_dir, &work_id) {
+        Ok(true) => {
+            print_line(&format!("cleared {work_id}"));
+            0
+        }
+        Ok(false) => {
+            eprintln!("cida guard: no requeue mark for {work_id}");
+            1
+        }
+        Err(e) => {
+            eprintln!("cida guard: {e}");
+            1
+        }
+    }
+}
+
+/// `cida guard ...`: the event-driven guard (PSI trigger + cgroup events, pressure
+/// victim selection, process-ceiling stops, structured stop records, requeue-once
+/// marks). Without a subcommand it runs the engine forever (the systemd user unit
+/// restarts it); `--once` evaluates every armed scope once (with `--confirm-now`,
+/// back to back) and exits, with PSI automatically disabled so `--once` never
+/// opens the pressure file write-only.
+pub fn guard_main(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("requeued") => return guard_requeued_main(&args[1..]),
+        Some("clear") => return guard_clear_main(&args[1..]),
+        _ => {}
+    }
+    let parsed = match parse_args(args, "guard") {
+        Ok(p) => p,
+        Err(e) => return guard_usage_err(&e),
+    };
+    let settings = parsed.settings.clone();
+    if let Err(e) = settings.validate() {
+        return guard_usage_err(&e);
+    }
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let proc_root = proc_root_of(&parsed);
+    let watcher = watch::Watcher {
+        settings: settings.clone(),
+        state_dir: state_dir.clone(),
+        cgroup_root: cgroup_root_of(&parsed),
+        proc_root: proc_root.clone(),
+        boot_id: reservations::current_boot_id(&proc_root),
+        dry_run: parsed.dry_run,
+        extra_log: parsed.log_path.clone(),
+        enable_psi: !parsed.no_psi && !parsed.once,
+    };
+    let units = units::SystemctlUnits::new(
+        parsed
+            .systemctl
+            .clone()
+            .unwrap_or_else(|| "systemctl".to_string()),
+    );
+    let mut waiter = match events::InotifyWaiter::new() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cida guard: {e}");
+            return 1;
+        }
+    };
+    let mut out = std::io::stderr();
+    let mut engine = watch::Engine::new(&watcher, &units, &mut out);
+    if parsed.once {
+        engine.run_once(&mut waiter, parsed.confirm_now);
+        0
+    } else {
+        match engine.run_loop_inner(&mut waiter, None) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("cida guard: {e}");
                 1
             }
         }
@@ -3911,6 +4180,7 @@ mod tests {
             moved_to: true,
             delete: false,
             close_write: true,
+            pressure: false,
         }]);
         let now_fn = || reservations::now_epoch();
         let out = wait_until_admitted(

@@ -14,6 +14,7 @@
 
 use crate::admit::events::{Event, Waiter};
 use crate::admit::peaks;
+use crate::admit::requeue::{self, StopReason};
 use crate::admit::reservations::{self, ResState, Reservation};
 use crate::admit::units::{Signal, Units};
 use crate::admit::Settings;
@@ -33,6 +34,10 @@ pub struct Watcher {
     pub dry_run: bool,
     /// Extra log file (`--log`), appended one line per stop like the stops file.
     pub extra_log: Option<PathBuf>,
+    /// Register the kernel PSI trigger (`/proc/pressure/memory`, `POLLPRI`): `true`
+    /// for `cida guard`, `false` for legacy `admit watch` (whose fake proc roots
+    /// hold regular files that cannot take a trigger) and with `--no-psi`.
+    pub enable_psi: bool,
 }
 
 /// The stops file: the `stops_file` setting, else `<state_dir>/stops.log`.
@@ -45,6 +50,107 @@ pub fn stops_path(settings: &Settings, state_dir: &Path) -> PathBuf {
 
 fn gib1(kib: u64) -> String {
     format!("{:.1} GiB", kib as f64 / 1048576.0)
+}
+
+/// One pressure-victim candidate: a verified stoppable scope and what it has committed.
+#[derive(Debug, Clone)]
+pub struct VictimCandidate<'a> {
+    pub res: &'a Reservation,
+    pub committed_kib: u64,
+}
+
+/// The scope a PSI pressure event below the guard floor stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PressureChoice {
+    OverReservation {
+        id: String,
+        excess_kib: u64,
+        committed_kib: u64,
+    },
+    Youngest {
+        id: String,
+        committed_kib: u64,
+    },
+}
+
+/// Pick the victim for a memory-pressure stop. Only armed, stoppable (`stop_kib > 0`)
+/// scopes are considered. A scope over its own reservation (`committed_kib > peak_kib`)
+/// wins by the largest excess (tie-break: youngest armed, then smallest id); when none
+/// exceeds its reservation, the youngest stoppable scope goes (tie-break: latest
+/// `granted_at`, then smallest id).
+pub fn select_pressure_victim(candidates: &[VictimCandidate<'_>]) -> Option<PressureChoice> {
+    let stoppable: Vec<&VictimCandidate<'_>> = candidates
+        .iter()
+        .filter(|c| c.res.state == ResState::Armed && c.res.stop_kib > 0)
+        .collect();
+    if stoppable.is_empty() {
+        return None;
+    }
+    let over: Vec<&&VictimCandidate<'_>> = stoppable
+        .iter()
+        .filter(|c| c.committed_kib > c.res.peak_kib)
+        .collect();
+    if !over.is_empty() {
+        let best = over
+            .iter()
+            .max_by(|a, b| {
+                let excess_a = a.committed_kib - a.res.peak_kib;
+                let excess_b = b.committed_kib - b.res.peak_kib;
+                excess_a
+                    .cmp(&excess_b)
+                    .then_with(|| {
+                        a.res
+                            .armed_at
+                            .unwrap_or(a.res.granted_at)
+                            .cmp(&b.res.armed_at.unwrap_or(b.res.granted_at))
+                    })
+                    .then_with(|| b.res.id.cmp(&a.res.id))
+            })
+            .expect("non-empty over list");
+        return Some(PressureChoice::OverReservation {
+            id: best.res.id.clone(),
+            excess_kib: best.committed_kib - best.res.peak_kib,
+            committed_kib: best.committed_kib,
+        });
+    }
+    let youngest = stoppable
+        .iter()
+        .max_by(|a, b| {
+            a.res
+                .armed_at
+                .unwrap_or(a.res.granted_at)
+                .cmp(&b.res.armed_at.unwrap_or(b.res.granted_at))
+                .then_with(|| a.res.granted_at.cmp(&b.res.granted_at))
+                .then_with(|| b.res.id.cmp(&a.res.id))
+        })
+        .expect("non-empty stoppable list");
+    Some(PressureChoice::Youngest {
+        id: youngest.res.id.clone(),
+        committed_kib: youngest.committed_kib,
+    })
+}
+
+/// The ordinary over-threshold stop item: why `over_reservation`, one shared detail.
+fn over_item(res: Reservation, usage_kib: u64, samples: u32) -> StopItem {
+    StopItem {
+        res,
+        usage_kib,
+        samples,
+        why: StopReason::OverReservation,
+        detail: "over its stop threshold".to_string(),
+    }
+}
+
+/// `MemAvailable` in KiB from `<proc_root>/meminfo`; `None` when unreadable.
+fn mem_available_kib(proc_root: &Path) -> Option<u64> {
+    let content = std::fs::read_to_string(proc_root.join("meminfo")).ok()?;
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("MemAvailable:") {
+            return fields.next()?.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 /// The stop line (and, dry, the would-stop line): one line per stopped scope.
@@ -145,6 +251,15 @@ struct PendingKill {
     deadline: Instant,
 }
 
+/// One scope TERM-stopped by [`Engine::stop_group_term`], with why it was stopped.
+struct StopItem {
+    res: Reservation,
+    usage_kib: u64,
+    samples: u32,
+    why: StopReason,
+    detail: String,
+}
+
 pub struct Engine<'a> {
     pub watcher: &'a Watcher,
     pub units: &'a dyn Units,
@@ -153,7 +268,9 @@ pub struct Engine<'a> {
     over: HashMap<String, u32>,
     confirm_at: HashMap<String, Instant>,
     pending_kills: Vec<PendingKill>,
-    watch_wd: HashMap<String, i32>,
+    /// Per reservation id, the watch descriptors of its `memory.events` and
+    /// `pids.events` files (either may be absent when that watch failed).
+    watch_wd: HashMap<String, (Option<i32>, Option<i32>)>,
     /// Reservations whose `memory.events` watch failed (already logged + evaluated once).
     watch_failed: std::collections::HashSet<String>,
 }
@@ -226,6 +343,13 @@ impl<'a> Engine<'a> {
                 self.watcher.state_dir.display()
             )
         })?;
+        if self.watcher.enable_psi {
+            waiter.watch_pressure(
+                &self.watcher.proc_root.join("pressure/memory"),
+                self.watcher.settings.psi_trigger_stall_us,
+                self.watcher.settings.psi_trigger_window_us,
+            )?;
+        }
         Ok(())
     }
 
@@ -305,7 +429,17 @@ impl<'a> Engine<'a> {
     /// the event loop instead (`stop_group_term` + `fire_due_kills`); in `--once` this waits
     /// the grace through the waiter once.
     fn stop_group(&mut self, group: Vec<(Reservation, u64, u32)>, waiter: &mut dyn Waiter) {
-        let termed = self.stop_group_term(group);
+        let items: Vec<StopItem> = group
+            .into_iter()
+            .map(|(res, usage, samples)| StopItem {
+                res,
+                usage_kib: usage,
+                samples,
+                why: StopReason::OverReservation,
+                detail: "over its stop threshold".to_string(),
+            })
+            .collect();
+        let termed = self.stop_group_term(items);
         if termed.is_empty() {
             return;
         }
@@ -320,16 +454,27 @@ impl<'a> Engine<'a> {
     }
 
     /// TERM phase of a stop group; returns the scopes now inside their grace period.
-    /// Dry-run prints `would stop` lines and sends nothing.
-    fn stop_group_term(&mut self, group: Vec<(Reservation, u64, u32)>) -> Vec<PendingKill> {
+    /// Dry-run prints `would stop` lines and sends nothing, and writes neither
+    /// `stops.jsonl` nor `requeue.json`. Every real stop appends one structured
+    /// [`requeue::StopEvent`] to `stops.jsonl`, records the observed peak under the
+    /// scope's (class, repo), and — for a `--work-id` scope — writes the
+    /// requeue-once mark whose outcome lands in the event.
+    fn stop_group_term(&mut self, group: Vec<StopItem>) -> Vec<PendingKill> {
         let settings = &self.watcher.settings;
         let mut pending: Vec<PendingKill> = Vec::new();
-        for (res, usage, samples) in group {
+        for item in group {
+            let StopItem {
+                res,
+                usage_kib: usage,
+                samples,
+                why,
+                detail,
+            } = item;
             // Re-verify identity immediately before the signal.
             match self.verify(&res) {
                 Ok(()) => {}
-                Err(why) => {
-                    self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+                Err(msg) => {
+                    self.log_line(&format!("cida-admit: not stopping {}: {msg}", res.id));
                     if self.units.show(&res.unit).is_err() {
                         self.remove(&res.id);
                     }
@@ -417,11 +562,57 @@ impl<'a> Engine<'a> {
                 }
             }
             if let Some(peak) = peak_kib {
-                if let Err(e) =
-                    peaks::record_and_save(&self.watcher.state_dir, &res.class, peak, settings)
-                {
+                if let Err(e) = peaks::record_and_save_for(
+                    &self.watcher.state_dir,
+                    &res.class,
+                    res.repo.as_deref(),
+                    peak,
+                    settings,
+                ) {
                     let _ = writeln!(self.log, "cida admit: recording peak failed: {e}");
                 }
+            }
+            // Structured stop record + requeue-once mark (never in dry-run: handled
+            // above). The mark is written first so its outcome lands in the record.
+            let cg_dir = res
+                .cgroup
+                .as_deref()
+                .map(|cg| reservations::cgroup_dir(&self.watcher.cgroup_root, cg));
+            let mut event = requeue::new_event(
+                &res.id,
+                &res.unit,
+                &res.class,
+                res.repo.clone(),
+                res.work_id.clone(),
+                why,
+                detail.clone(),
+                usage,
+                res.peak_kib,
+            );
+            if let Some(dir) = &cg_dir {
+                event.memory_current_kib = reservations::memory_current_kib(dir);
+                event.memory_peak_kib = reservations::memory_peak_kib(dir);
+                event.pids_current = reservations::pids_current(dir);
+                event.pids_max = reservations::pids_max(dir).unwrap_or(0);
+            }
+            if let Some(work_id) = res.work_id.as_deref() {
+                match requeue::record_stop_mark(&self.watcher.state_dir, work_id, &event) {
+                    Ok((requeued, restart_blocked)) => {
+                        event.requeued = requeued;
+                        event.restart_blocked = restart_blocked;
+                    }
+                    Err(e) => {
+                        let _ = writeln!(self.log, "cida admit: requeue mark failed: {e}");
+                    }
+                }
+            }
+            let events_path = requeue::stops_events_path(settings, &self.watcher.state_dir);
+            if let Err(e) = requeue::append_stop_event(&events_path, &event) {
+                let _ = writeln!(
+                    self.log,
+                    "cida admit: cannot append to {}: {e}",
+                    events_path.display()
+                );
             }
             self.remove(&res.id);
             self.forget(&res.id);
@@ -501,6 +692,163 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The process-ceiling check for one armed reservation, in one sample: hit when
+    /// `pids.events` shows the `max` counter above zero, or `pids.current` exceeds the
+    /// reservation's `tasks_max`. Identity is re-verified first (a mismatch logs
+    /// `not stopping` and never signals). Returns `(pids_events_max, pids_current)`
+    /// readings for the stop record when hit. No `stop_samples` confirmation: a fork
+    /// bomb does not wait.
+    fn evaluate_pids_ceiling(&mut self, res: &Reservation) -> Option<(u64, Option<u64>)> {
+        if res.state != ResState::Armed || res.tasks_max == 0 {
+            return None;
+        }
+        if self.pending_kills.iter().any(|p| p.res.id == res.id) {
+            return None;
+        }
+        let cgroup = res.cgroup.as_deref()?;
+        let dir = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup);
+        let events_max = reservations::pids_events_max(&dir);
+        let current = reservations::pids_current(&dir);
+        let hit =
+            events_max.is_some_and(|n| n > 0) || current.is_some_and(|cur| cur > res.tasks_max);
+        if !hit {
+            return None;
+        }
+        if let Err(why) = self.verify(res) {
+            self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+            return None;
+        }
+        Some((events_max.unwrap_or(0), current))
+    }
+
+    /// Stop every armed scope currently over its process ceiling (the PSI-event sweep,
+    /// and the `pids.events` wake). Returns how many were stopped.
+    fn sweep_pids_ceilings(&mut self, table: &[Reservation]) -> usize {
+        let mut items: Vec<StopItem> = Vec::new();
+        let mut stopped_ids: Vec<String> = Vec::new();
+        for res in table {
+            let Some((events_max, current)) = self.evaluate_pids_ceiling(res) else {
+                continue;
+            };
+            let detail = match current {
+                Some(cur) => format!(
+                    "pids.current {cur} over tasks_max {}; pids.events max {events_max}",
+                    res.tasks_max
+                ),
+                None => format!(
+                    "pids.events max {events_max} over tasks_max {}",
+                    res.tasks_max
+                ),
+            };
+            let usage = res.cgroup.as_deref().map_or(0, |cg| {
+                reservations::committed_kib(&reservations::cgroup_dir(
+                    &self.watcher.cgroup_root,
+                    cg,
+                ))
+                .unwrap_or(0)
+            });
+            items.push(StopItem {
+                res: res.clone(),
+                usage_kib: usage,
+                samples: 1,
+                why: StopReason::PidsCeiling,
+                detail,
+            });
+            stopped_ids.push(res.id.clone());
+        }
+        if items.is_empty() {
+            return 0;
+        }
+        let termed = self.stop_group_term(items);
+        let count = termed.len();
+        self.pending_kills.extend(termed);
+        let _ = stopped_ids;
+        count
+    }
+
+    /// Handle one PSI pressure event: sweep process ceilings first (a fork bomb under
+    /// pressure goes at once), then — when `MemAvailable` is below the guard floor —
+    /// stop the one verified victim [`select_pressure_victim`] chooses.
+    fn handle_pressure_event(&mut self, table: &[Reservation]) {
+        self.sweep_pids_ceilings(table);
+        let floor_kib = self.watcher.settings.guard_floor_mib.saturating_mul(1024);
+        let Some(available) = mem_available_kib(&self.watcher.proc_root) else {
+            return;
+        };
+        if available >= floor_kib {
+            return;
+        }
+        // Collect verified stoppable candidates; identity failures are logged, never stopped.
+        let mut owned: Vec<(Reservation, u64)> = Vec::new();
+        for res in table {
+            if res.state != ResState::Armed || res.stop_kib == 0 {
+                continue;
+            }
+            if self.pending_kills.iter().any(|p| p.res.id == res.id) {
+                continue;
+            }
+            let Some(cgroup) = res.cgroup.as_deref() else {
+                continue;
+            };
+            let dir = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup);
+            if !dir.exists() {
+                continue;
+            }
+            if let Err(why) = self.verify(res) {
+                self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+                continue;
+            }
+            let committed = reservations::committed_kib(&dir).unwrap_or(0);
+            owned.push((res.clone(), committed));
+        }
+        let candidates: Vec<VictimCandidate<'_>> = owned
+            .iter()
+            .map(|(res, committed)| VictimCandidate {
+                res,
+                committed_kib: *committed,
+            })
+            .collect();
+        let Some(choice) = select_pressure_victim(&candidates) else {
+            self.log_line(
+                "cida-guard: memory pressure below floor but no stoppable factory scope is running",
+            );
+            return;
+        };
+        let (id, why, detail, committed) = match &choice {
+            PressureChoice::OverReservation {
+                id,
+                excess_kib,
+                committed_kib,
+            } => (
+                id.clone(),
+                StopReason::PressureOverReservation,
+                format!(
+                    "memory pressure below guard floor; committed {committed_kib} KiB exceeds its reservation by {excess_kib} KiB"
+                ),
+                *committed_kib,
+            ),
+            PressureChoice::Youngest { id, committed_kib } => (
+                id.clone(),
+                StopReason::PressureYoungest,
+                format!(
+                    "memory pressure below guard floor; youngest stoppable scope at {committed_kib} KiB committed"
+                ),
+                *committed_kib,
+            ),
+        };
+        let Some((victim, _)) = owned.iter().find(|(res, _)| res.id == id).cloned() else {
+            return;
+        };
+        let termed = self.stop_group_term(vec![StopItem {
+            res: victim,
+            usage_kib: committed,
+            samples: 1,
+            why,
+            detail,
+        }]);
+        self.pending_kills.extend(termed);
+    }
+
     /// The next real deadline: pending expiry, confirm re-check, or grace expiry.
     fn next_deadline(&self, table: &[Reservation]) -> Option<Instant> {
         let now = Instant::now();
@@ -569,7 +917,8 @@ impl<'a> Engine<'a> {
                     self.confirm_at.remove(id);
                     let (hit, _gone) = self.evaluate_one(&res);
                     if let Some((usage, samples)) = hit {
-                        let termed = self.stop_group_term(vec![(res.clone(), usage, samples)]);
+                        let termed =
+                            self.stop_group_term(vec![over_item(res.clone(), usage, samples)]);
                         self.pending_kills.extend(termed);
                     }
                     fired = true;
@@ -609,8 +958,13 @@ impl<'a> Engine<'a> {
             .cloned()
             .collect();
         for id in stale {
-            if let Some(wd) = self.watch_wd.remove(&id) {
-                waiter.remove_watch(wd);
+            if let Some((memory_wd, pids_wd)) = self.watch_wd.remove(&id) {
+                if let Some(wd) = memory_wd {
+                    waiter.remove_watch(wd);
+                }
+                if let Some(wd) = pids_wd {
+                    waiter.remove_watch(wd);
+                }
             }
             self.watch_failed.remove(&id);
             self.forget(&id);
@@ -626,11 +980,15 @@ impl<'a> Engine<'a> {
             let Some(cgroup) = r.cgroup.as_deref() else {
                 continue;
             };
-            let events_file =
-                reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup).join("memory.events");
-            match waiter.add_watch(&events_file) {
+            let dir = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup);
+            let events_file = dir.join("memory.events");
+            // Watch BOTH event files: memory.high crossings wake on memory.events,
+            // process-ceiling hits on pids.events.
+            let memory_wd = waiter.add_watch(&events_file);
+            let pids_wd = waiter.add_watch(&dir.join("pids.events"));
+            match memory_wd {
                 Some(wd) => {
-                    self.watch_wd.insert(r.id.clone(), wd);
+                    self.watch_wd.insert(r.id.clone(), (Some(wd), pids_wd));
                 }
                 // Not fatal: the scope may have just ended. Log one line, evaluate this
                 // reservation once immediately (drops it if its cgroup is gone).
@@ -707,7 +1065,13 @@ impl<'a> Engine<'a> {
             }
             let mut state_changed = false;
             let mut touched: Vec<String> = Vec::new();
+            let mut ceiling_touched: Vec<String> = Vec::new();
+            let mut pressure_fired = false;
             for ev in &events {
+                if ev.pressure {
+                    pressure_fired = true;
+                    continue;
+                }
                 if ev.path == self.watcher.state_dir
                     || ev.path.parent() == Some(self.watcher.state_dir.as_path())
                 {
@@ -720,12 +1084,8 @@ impl<'a> Engine<'a> {
                     }
                     continue;
                 }
-                // A memory.events wake for one armed scope.
-                for (id, wd) in self.watch_wd.clone() {
-                    let _ = wd;
-                    let _ = id;
-                }
-                // match by the watched path stored for this reservation
+                // A memory.events / pids.events wake for one armed scope: match by
+                // the watched path stored for this reservation.
                 for r in table.clone() {
                     if r.state != ResState::Armed {
                         continue;
@@ -733,13 +1093,32 @@ impl<'a> Engine<'a> {
                     let Some(cgroup) = r.cgroup.as_deref() else {
                         continue;
                     };
-                    let events_file = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup)
-                        .join("memory.events");
-                    if ev.path == events_file {
+                    let dir = reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup);
+                    if ev.path == dir.join("memory.events") {
                         touched.push(r.id.clone());
+                    }
+                    if ev.path == dir.join("pids.events") {
+                        ceiling_touched.push(r.id.clone());
                     }
                     if ev.ignored && r.id.len() == 32 && ev.path.to_string_lossy().contains(&r.id) {
                         touched.push(r.id.clone());
+                    }
+                }
+            }
+            if pressure_fired {
+                // PSI trigger: process ceilings first, then the floor victim.
+                self.handle_pressure_event(&table);
+                table = self.load();
+                self.sync_watches(waiter, &table);
+            }
+            if ceiling_touched.is_empty() && !pressure_fired {
+                // (the pressure sweep above already covered ceilings this wake)
+            }
+            for id in &ceiling_touched {
+                if let Some(res) = table.iter().find(|r| &r.id == id).cloned() {
+                    // One sample, no confirmation delay: a ceiling hit stops at once.
+                    if self.evaluate_pids_ceiling(&res).is_some() {
+                        let _ = self.sweep_pids_ceilings(&[res]);
                     }
                 }
             }
@@ -753,11 +1132,14 @@ impl<'a> Engine<'a> {
                 self.sync_watches(waiter, &table);
                 continue;
             }
+            touched.sort();
+            touched.dedup();
             for id in touched {
                 if let Some(res) = table.iter().find(|r| r.id == id).cloned() {
                     let (hit, _gone) = self.evaluate_one(&res);
                     if let Some((usage, samples)) = hit {
-                        let termed = self.stop_group_term(vec![(res.clone(), usage, samples)]);
+                        let termed =
+                            self.stop_group_term(vec![over_item(res.clone(), usage, samples)]);
                         self.pending_kills.extend(termed);
                     }
                 }
@@ -932,6 +1314,7 @@ mod tests {
                 boot_id: "boot-test".to_string(),
                 dry_run: dry,
                 extra_log: None,
+                enable_psi: false,
             }
         }
         fn snapshot_tree(&self) -> Vec<(String, Vec<u8>)> {
@@ -1363,6 +1746,7 @@ mod tests {
             boot_id: "boot-test".to_string(),
             dry_run: false,
             extra_log: None,
+            enable_psi: false,
         };
         let units = FakeUnits::new();
         let mut log: Vec<u8> = Vec::new();
@@ -1427,6 +1811,7 @@ mod tests {
             boot_id: "boot-test".to_string(),
             dry_run: true,
             extra_log: None,
+            enable_psi: false,
         };
         let units = FakeUnits::new();
         let mut log: Vec<u8> = Vec::new();
@@ -1453,5 +1838,384 @@ mod tests {
         let mut eng = two_sample_engine(&watcher, &units, &mut log);
         eng.run_once(&mut waiter, true);
         assert!(units.kill_calls().is_empty());
+    }
+
+    #[test]
+    fn pressure_victim_picks_largest_excess_over_reservation() {
+        let w = World::new("victim-excess");
+        let mib = 1024u64;
+        let big = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * 1024 * mib,
+            3 * 1024 * mib,
+            "/x",
+            1,
+            "i",
+        );
+        let small_over = w.armed(
+            &"b".repeat(32),
+            "builder",
+            2 * 1024 * mib,
+            3 * 1024 * mib,
+            "/x",
+            1,
+            "i",
+        );
+        let under = w.armed(
+            &"c".repeat(32),
+            "builder",
+            2 * 1024 * mib,
+            3 * 1024 * mib,
+            "/x",
+            1,
+            "i",
+        );
+        let cands = vec![
+            VictimCandidate {
+                res: Box::leak(Box::new(under)),
+                committed_kib: 1024 * mib,
+            },
+            VictimCandidate {
+                res: Box::leak(Box::new(small_over)),
+                committed_kib: 2 * 1024 * mib + 500 * mib,
+            },
+            VictimCandidate {
+                res: Box::leak(Box::new(big)),
+                committed_kib: 2 * 1024 * mib + 2 * 1024 * mib,
+            },
+        ];
+        assert_eq!(
+            select_pressure_victim(&cands),
+            Some(PressureChoice::OverReservation {
+                id: "a".repeat(32),
+                excess_kib: 2 * 1024 * mib,
+                committed_kib: 4 * 1024 * mib,
+            })
+        );
+    }
+
+    #[test]
+    fn pressure_victim_picks_youngest_when_none_over() {
+        let w = World::new("victim-youngest");
+        let mut old = w.armed(
+            &"a".repeat(32),
+            "builder",
+            4096 * 1024,
+            6144 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        old.armed_at = Some(1000);
+        let mut young = w.armed(
+            &"b".repeat(32),
+            "builder",
+            4096 * 1024,
+            6144 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        young.armed_at = Some(3000);
+        young.granted_at = 2900;
+        let cands = vec![
+            VictimCandidate {
+                res: Box::leak(Box::new(old)),
+                committed_kib: 1024 * 1024,
+            },
+            VictimCandidate {
+                res: Box::leak(Box::new(young)),
+                committed_kib: 1024 * 1024,
+            },
+        ];
+        assert_eq!(
+            select_pressure_victim(&cands),
+            Some(PressureChoice::Youngest {
+                id: "b".repeat(32),
+                committed_kib: 1024 * 1024,
+            })
+        );
+    }
+
+    #[test]
+    fn pressure_victim_skips_unstoppable_pending_and_empty() {
+        let w = World::new("victim-skip");
+        let mut unstoppable = w.armed(&"a".repeat(32), "builder", 1024 * 1024, 0, "/x", 1, "i");
+        unstoppable.armed_at = Some(9000);
+        let mut pending = w.armed(
+            &"b".repeat(32),
+            "builder",
+            1024 * 1024,
+            2048 * 1024,
+            "/x",
+            1,
+            "i",
+        );
+        pending.state = ResState::Pending;
+        let cands = vec![
+            VictimCandidate {
+                res: Box::leak(Box::new(unstoppable)),
+                committed_kib: 8 * 1024 * 1024,
+            },
+            VictimCandidate {
+                res: Box::leak(Box::new(pending)),
+                committed_kib: 8 * 1024 * 1024,
+            },
+        ];
+        assert_eq!(select_pressure_victim(&cands), None);
+        assert_eq!(select_pressure_victim(&[]), None);
+    }
+
+    fn meminfo(w: &World, available_kib: u64) {
+        std::fs::create_dir_all(w.proc_root.join("pressure")).expect("mkdir");
+        std::fs::write(
+            w.proc_root.join("meminfo"),
+            format!("MemAvailable: {available_kib} kB\n"),
+        )
+        .expect("meminfo");
+    }
+
+    fn pressure_watcher(w: &World, dry: bool) -> Watcher {
+        let mut watcher = w.watcher(dry);
+        watcher.enable_psi = true;
+        watcher.settings.guard_floor_mib = 1024;
+        watcher.settings.stop_samples = 5;
+        watcher
+    }
+
+    #[test]
+    fn pressure_event_below_floor_stops_right_victim_only() {
+        let w = World::new("pressure-stop");
+        meminfo(&w, 512 * 1024); // below the 1024 MiB floor
+        let gib = 1024u64 * 1024; // 1 GiB in KiB (reservation fields are KiB)
+        let (cg_a, ino_a, dir_a) = w.make_scope(&"a".repeat(32), 3 * gib * 1024);
+        let (cg_b, ino_b, _dir_b) = w.make_scope(&"b".repeat(32), gib * 1024);
+        let mut ra = w.armed(
+            &"a".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_a,
+            ino_a,
+            "inv-a",
+        );
+        ra.armed_at = Some(1000);
+        let mut rb = w.armed(
+            &"b".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg_b,
+            ino_b,
+            "inv-b",
+        );
+        rb.armed_at = Some(2000);
+        rb.work_id = Some("step-pressure".to_string());
+        w.save(vec![ra.clone(), rb.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&ra.unit, w.facts_for(&ra));
+        units.set(&rb.unit, w.facts_for(&rb));
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        assert_eq!(
+            waiter.pressure_watches,
+            vec![(
+                w.proc_root.join("pressure/memory"),
+                watcher.settings.psi_trigger_stall_us,
+                watcher.settings.psi_trigger_window_us
+            )]
+        );
+        // a exceeds its 2 GiB reservation by 1 GiB; b is under: only a stops.
+        let kills = units.kill_calls();
+        assert!(kills.iter().all(|(u, _)| u == &ra.unit), "{kills:?}");
+        assert!(kills.iter().any(|(_, s)| *s == Signal::Term));
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].id, ra.id);
+        assert_eq!(events[0].why.as_str(), "pressure_over_reservation");
+        assert_eq!(events[0].reserved_kib, 2 * gib);
+        assert_eq!(events[0].memory_kib, 3 * gib);
+        assert!(w.state.join("stops.log").exists());
+        // b untouched: reservation still there, no mark (it had the work-id).
+        let left = reservations::peek_reservations(&w.state, "boot-test");
+        assert_eq!(left.items.len(), 1);
+        assert_eq!(left.items[0].id, rb.id);
+        assert!(requeue::peek_requeue(&w.state).is_empty());
+        let _ = dir_a;
+    }
+
+    #[test]
+    fn pressure_event_above_floor_stops_nothing() {
+        let w = World::new("pressure-above");
+        meminfo(&w, 8192 * 1024); // above the floor
+        let gib = 1024u64 * 1024;
+        let (cg, ino, _) = w.make_scope(&"c".repeat(32), 4 * gib * 1024);
+        let r = w.armed(
+            &"c".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert!(!w.state.join("stops.jsonl").exists());
+    }
+
+    #[test]
+    fn pressure_event_never_stops_non_factory_scope() {
+        let w = World::new("pressure-foreign");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let mut r = w.armed(&"d".repeat(32), "builder", 2 * gib, 3 * gib, "/x", 1, "inv");
+        r.unit = "session-c1.scope".to_string();
+        r.cgroup = Some("/user.slice/user-1000.slice/session-c1.scope".to_string());
+        let dir = w.cgroup_dir("/user.slice/user-1000.slice/session-c1.scope");
+        std::fs::write(
+            dir.join("memory.stat"),
+            format!("anon {}\nshmem 0\n", 8 * gib * 1024),
+        )
+        .expect("w");
+        std::fs::write(dir.join("memory.events"), "").expect("w");
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(
+            "session-c1.scope",
+            UnitFacts {
+                invocation_id: "inv".into(),
+                control_group: "/user.slice/user-1000.slice/session-c1.scope".into(),
+                description: "x".into(),
+                active_state: "active".into(),
+            },
+        );
+        let watcher = pressure_watcher(&w, false);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert!(
+            String::from_utf8_lossy(&log).contains("not stopping"),
+            "{}",
+            String::from_utf8_lossy(&log)
+        );
+        assert!(!w.state.join("stops.jsonl").exists());
+    }
+
+    #[test]
+    fn pids_ceiling_stops_at_once_in_one_sample() {
+        let w = World::new("pids-ceiling");
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"e".repeat(32), gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 1\n").expect("w");
+        std::fs::write(dir.join("pids.current"), "999\n").expect("w");
+        let mut r = w.armed(
+            &"e".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-fork".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pressure_watcher(&w, false); // stop_samples = 5
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        let pids_file = dir.join("pids.events");
+        waiter.push(vec![Event {
+            path: pids_file,
+            modify: true,
+            ignored: false,
+            create: false,
+            moved_to: false,
+            delete: false,
+            close_write: false,
+            pressure: false,
+        }]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        let kills = units.kill_calls();
+        assert!(
+            kills
+                .iter()
+                .any(|(u, s)| u == &r.unit && *s == Signal::Term),
+            "{kills:?}"
+        );
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why.as_str(), "pids_ceiling");
+        assert_eq!(events[0].pids_current, Some(999));
+        assert!(
+            events[0].requeued && !events[0].restart_blocked,
+            "{events:?}"
+        );
+        let marks = requeue::peek_requeue(&w.state);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].work_id, "step-fork");
+        assert_eq!(marks[0].status.as_str(), "requeued");
+    }
+
+    #[test]
+    fn dry_run_pressure_stop_writes_no_records() {
+        let w = World::new("dry-pressure");
+        meminfo(&w, 512 * 1024);
+        let gib = 1024u64 * 1024;
+        let (cg, ino, dir) = w.make_scope(&"f".repeat(32), 4 * gib * 1024);
+        std::fs::write(dir.join("pids.events"), "max 3\n").expect("w");
+        let mut r = w.armed(
+            &"f".repeat(32),
+            "builder",
+            2 * gib,
+            3 * gib,
+            &cg,
+            ino,
+            "inv",
+        );
+        r.tasks_max = 2500;
+        r.work_id = Some("step-dry".to_string());
+        w.save(vec![r.clone()]);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        let watcher = pressure_watcher(&w, true);
+        let mut log: Vec<u8> = Vec::new();
+        let mut waiter = FakeWaiter::new();
+        waiter.push(vec![Event::pressure(w.proc_root.join("pressure/memory"))]);
+        let mut eng = Engine::new(&watcher, &units, &mut log);
+        eng.run_loop_inner(&mut waiter, Some(2)).expect("loop");
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert!(
+            !w.state.join("stops.jsonl").exists(),
+            "dry-run writes no stops.jsonl"
+        );
+        assert!(
+            !w.state.join("requeue.json").exists(),
+            "dry-run writes no requeue.json"
+        );
+        assert!(
+            String::from_utf8_lossy(&log).contains("would stop"),
+            "{}",
+            String::from_utf8_lossy(&log)
+        );
     }
 }

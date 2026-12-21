@@ -72,6 +72,9 @@ pub struct RunToEnter {
     pub wait: bool,
     /// Optional bound, in seconds, on the blocking wait.
     pub wait_timeout_s: Option<u64>,
+    /// `--from-requeue`: this admitted start consumes the single requeue of its
+    /// `--work-id` (mark `Requeued` → `Retrying`) before the scope is spawned.
+    pub from_requeue: bool,
 }
 
 /// The gate + scope start of `cida admit run`. `on_pending` prints the verdict line; the
@@ -275,6 +278,14 @@ fn run_scope_attempt(
     let Some(id) = id_out.clone() else {
         return AttemptOutcome::Done(1);
     };
+    // Admitted start of a requeued `--work-id`: consume the single requeue
+    // (mark Requeued → Retrying) before spawning the scope. A clean exit of
+    // the retry clears the mark in `enter_scope`.
+    if opts.from_requeue {
+        if let Some(work_id) = request.work_id.as_deref() {
+            let _ = crate::admit::requeue::consume_requeue(state_dir, work_id);
+        }
+    }
     let unit = reservations::unit_for(&id);
     let exe = opts.current_exe.clone();
     let mut cmd = Command::new(&opts.systemd_run);
@@ -551,6 +562,18 @@ pub fn enter_scope(
                 peaks::record_and_save_for(state_dir, &class, repo.as_deref(), peak_kib, settings);
         }
     }
+    // A clean exit clears the requeue mark of this scope's `--work-id`: the
+    // successful retry is done, and the work may be admitted blindly again.
+    if code == 0 {
+        let work_id = reservations::with_reservations(state_dir, &boot_id, |res| {
+            res.find(id).and_then(|r| r.work_id.clone())
+        })
+        .ok()
+        .flatten();
+        if let Some(work_id) = work_id {
+            let _ = crate::admit::requeue::clear_mark(state_dir, &work_id);
+        }
+    }
     let _ = reservations::remove_id(state_dir, &boot_id, id);
     code
 }
@@ -647,6 +670,7 @@ mod tests {
                 enter_extra: Vec::new(),
                 wait: false,
                 wait_timeout_s: None,
+                from_requeue: false,
             }
         }
     }
@@ -761,6 +785,7 @@ mod tests {
             moved_to: true,
             delete: false,
             close_write: true,
+            pressure: false,
         }]);
         let mut id_out: Option<String> = None;
         let code = run_scope_with_waiter(&settings, &req, &probe, &opts, &mut id_out, &mut waiter);

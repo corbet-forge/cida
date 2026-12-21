@@ -1,0 +1,13 @@
+[Unit]
+Description=cida guard (event-driven memory and process-ceiling guard for factory scopes)
+After=default.target
+
+[Service]
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/env cida guard
+Restart=always
+RestartSec=2
+Nice=10
+
+[Install]
+WantedBy=default.target
