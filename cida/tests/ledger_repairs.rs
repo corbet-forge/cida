@@ -1,7 +1,8 @@
 //! Ledger defects found by an independent read of the engine's core. Each test states the wanted
 //! behaviour and failed before its repair.
 
-use cida::ledger::store::load_store;
+use cida::ledger::model::*;
+use cida::ledger::store::{load_store, log_path, seq_path};
 use cida::ledger::Ledger;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +17,46 @@ fn dir(label: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).expect("temp dir");
     d
+}
+
+fn slice(l: &Ledger, repo: &str, after: &[String], base: Option<&str>) -> WorkItem {
+    l.add_slice(repo, "t", None, None, after, base, None, 1)
+        .expect("slice")
+}
+
+fn passed(commit: &str) -> Outcome {
+    Outcome::Passed {
+        commit_id: commit.into(),
+        commit_ref: String::new(),
+        base_commit: None,
+        builder: None,
+        builder_maker: Some("a".into()),
+        builder_session: None,
+        peak_kib: None,
+    }
+}
+
+fn land(base: &str, tip: &str) -> Outcome {
+    Outcome::Land {
+        reviewer: "r".into(),
+        reviewer_maker: "b".into(),
+        reviewed_base: base.into(),
+        reviewed_tip: tip.into(),
+        reviewer_session: None,
+    }
+}
+
+/// Record `outcome` and give the successor it created.
+fn next(l: &Ledger, id: &str, outcome: Outcome) -> WorkItem {
+    l.record_outcome(id, outcome, 2).expect("outcome").created[0].clone()
+}
+
+/// Build, review and check a slice; returns the landing.
+fn to_landing(l: &Ledger, slice: &str, base: &str, tip: &str) -> WorkItem {
+    let attempt = l.commission_attempt(slice, 2).expect("attempt");
+    let review = next(l, &attempt.id, passed(tip));
+    let check = next(l, &review.id, land(base, tip));
+    next(l, &check.id, Outcome::Green)
 }
 
 #[test]
@@ -89,4 +130,55 @@ fn concurrent_writers_lose_no_update() {
         w.join().unwrap();
     }
     assert_eq!(Ledger::open(&d).snapshot().unwrap().items.len(), 200);
+}
+
+#[test]
+fn records_cut_off_at_a_record_boundary_are_noticed() {
+    let d = dir("lost-records");
+    let l = Ledger::open(&d);
+    l.add_order("o/r", "t", None, 1).unwrap();
+    let kept = fs::metadata(log_path(&d)).unwrap().len();
+    let s = slice(&l, "o/r", &[], None);
+    let log = fs::OpenOptions::new()
+        .write(true)
+        .open(log_path(&d))
+        .unwrap();
+    log.set_len(kept).unwrap();
+
+    let read = l.get(&s.id);
+    assert!(read.is_err(), "an fsynced item vanished silently: {read:?}");
+    let again = l.add_slice("o/other", "t", None, None, &[], None, None, 1);
+    assert!(
+        again.is_err(),
+        "its id must not be given out again: {again:?}"
+    );
+}
+
+#[test]
+fn cut_at_every_byte_keeps_a_prefix() {
+    let d = dir("cut-every-byte");
+    let l = Ledger::open(&d);
+    let s = slice(&l, "o/r", &[], Some("b"));
+    to_landing(&l, &s.id, "b", "c");
+    let raw = fs::read(log_path(&d)).unwrap();
+    for n in 0..=raw.len() {
+        // A crash while writing: the counter is only as far as the records that are whole.
+        let whole = raw[..n].iter().filter(|&&b| b == b'\n').count();
+        fs::write(log_path(&d), &raw[..n]).unwrap();
+        fs::write(seq_path(&d), format!("{whole}\n")).unwrap();
+        let state = load_store(&d).unwrap().state;
+        for item in state.items.values() {
+            if item.state == ItemState::Terminal {
+                assert!(!item.successor_ids.is_empty(), "cut at {n}: {item:?}");
+                assert!(item
+                    .successor_ids
+                    .iter()
+                    .all(|id| state.items.contains_key(id)));
+            }
+        }
+        if n % 97 == 0 {
+            l.add_order("o/r", "t", None, 1).unwrap();
+            load_store(&d).unwrap();
+        }
+    }
 }

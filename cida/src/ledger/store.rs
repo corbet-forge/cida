@@ -5,6 +5,9 @@
 //! `fsync` + `rename`) and replay trailing `ledger.log` records with `seq > snap.seq`, safely
 //! ignoring a truncated partial trailing line left by a mid-write crash. A compaction between
 //! those two reads is noticed by the snapshot having been replaced, and the read is repeated.
+//!
+//! `ledger.seq` holds the sequence number of the last durable record. Finding less than that in
+//! snapshot and log means records were lost or cut off, which no crash of ours does.
 
 use crate::ledger::model::{LedgerError, WorkItem};
 use serde::{Deserialize, Serialize};
@@ -79,6 +82,10 @@ pub fn log_path(dir: &Path) -> PathBuf {
     dir.join("ledger.log")
 }
 
+pub fn seq_path(dir: &Path) -> PathBuf {
+    dir.join("ledger.seq")
+}
+
 /// Acquire the exclusive writer lock on `<dir>/ledger.lock`.
 pub fn acquire_write_lock(dir: &Path) -> Result<File, LedgerError> {
     fs::create_dir_all(dir)
@@ -131,9 +138,12 @@ pub fn load_store(dir: &Path) -> Result<LoadedStore, LedgerError> {
     // gets there: nobody else can compact meanwhile.
     let mut readers_lock = None;
     loop {
+        // Read before the records it counts, so that it can only lag behind them.
+        let recorded = read_recorded_seq(dir);
         // Kept open until the log has been read, so that its inode cannot be given to a new one.
         let snapshot = open_snapshot(dir)?;
-        let result = read_store(dir, snapshot.as_ref());
+        let result = recorded
+            .and_then(|r| read_store(dir, snapshot.as_ref()).and_then(|s| nothing_lost(dir, r, s)));
         if !is_current_snapshot(dir, snapshot.as_ref()) {
             replaced += 1;
             if replaced >= UNLOCKED_READS && readers_lock.is_none() {
@@ -147,6 +157,44 @@ pub fn load_store(dir: &Path) -> Result<LoadedStore, LedgerError> {
         }
         return result;
     }
+}
+
+fn read_recorded_seq(dir: &Path) -> Result<Option<u64>, LedgerError> {
+    let path = seq_path(dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(LedgerError::Io(format!("read {}: {e}", path.display()))),
+    };
+    raw.trim()
+        .parse()
+        .map(Some)
+        .map_err(|e| LedgerError::Corrupt(format!("parse {}: {e}", path.display())))
+}
+
+fn nothing_lost(
+    dir: &Path,
+    recorded: Option<u64>,
+    store: LoadedStore,
+) -> Result<LoadedStore, LedgerError> {
+    match recorded {
+        Some(last) if store.state.seq < last => Err(LedgerError::Corrupt(format!(
+            "records lost: {} says {last} were written, snapshot and log hold {} (restore them, or remove {} to accept the loss)",
+            seq_path(dir).display(),
+            store.state.seq,
+            seq_path(dir).display()
+        ))),
+        _ => Ok(store),
+    }
+}
+
+/// Note the last durable sequence number. Caller MUST hold `ledger.lock`.
+fn record_seq(dir: &Path, seq: u64) -> std::io::Result<()> {
+    let tmp = dir.join(format!("ledger.seq.tmp.{}", std::process::id()));
+    let mut file = File::create(&tmp)?;
+    writeln!(file, "{seq}")?;
+    file.sync_all()?;
+    fs::rename(&tmp, seq_path(dir))
 }
 
 fn open_snapshot(dir: &Path) -> Result<Option<File>, LedgerError> {
@@ -331,6 +379,11 @@ pub fn append_patch_locked(
         .map_err(|e| LedgerError::Io(format!("write log {}: {e}", path.display())))?;
     file.sync_all()
         .map_err(|e| LedgerError::Io(format!("fsync log {}: {e}", path.display())))?;
+    // The record is durable from here on: a counter that cannot be written is not the write's
+    // failure (it only lags, which the next write repairs).
+    if let Err(e) = record_seq(dir, seq) {
+        eprintln!("cida ledger: cannot write {}: {e}", seq_path(dir).display());
+    }
     sync_dir(dir)?;
     Ok(())
 }
