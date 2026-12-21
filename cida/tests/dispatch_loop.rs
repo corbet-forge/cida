@@ -1525,3 +1525,119 @@ fn stale_result_file_is_not_read_as_a_new_jobs_verdict() {
         done.outcome
     );
 }
+
+fn marking_attempt(h: &Harness) -> (ExecutorConfig, PathBuf, String) {
+    let marker = h.root.join("ran");
+    let script = h.write_script(
+        "mark.sh",
+        &format!(
+            "#!/usr/bin/env bash\ntouch '{}'\necho '{{\"outcome\":\"failed\",\"class\":\"build\",\"reason\":\"x\"}}' > \"$CIDA_RESULT_FILE\"\n",
+            marker.display()
+        ),
+    );
+    let cfg = ExecutorConfig::from_toml_str(&format!(
+        "[defaults]\nrepair_rounds_max = 1\n[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\n",
+        script.display()
+    ))
+    .expect("config");
+    let slice = h
+        .ledger()
+        .add_slice("org/repo", "s", None, None, &[], None, None, CLASS, 1000)
+        .expect("slice");
+    (cfg, marker, slice.id)
+}
+
+#[test]
+fn an_unreadable_pressure_counter_starts_nothing_until_it_can_be_read() {
+    let h = Harness::new("unknown-pressure");
+    let (cfg, marker, _) = marking_attempt(&h);
+    for (file, content) in [
+        ("vmstat", "pswpin 0\n"),
+        (
+            "pressure/memory",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        ),
+    ] {
+        fs::write(h.proc_root.join(file), content).expect("break");
+        let mut opts = h.base_opts(cfg.clone());
+        opts.max_ticks = Some(4);
+        Dispatcher::new(opts).run().expect("run");
+        assert!(!marker.exists(), "{file}: started blind");
+        h.set_vmstat(0, 0);
+        h.set_pressure(0.0, 0.0, 0);
+    }
+    Dispatcher::new(h.base_opts(cfg)).run().expect("run");
+    assert!(marker.exists());
+}
+
+#[test]
+fn a_lease_the_dispatcher_runs_nothing_for_does_not_stay() {
+    let h = Harness::new("lost-lease");
+    let (cfg, marker, slice) = marking_attempt(&h);
+    let ledger = h.ledger();
+    let attempt = ledger.commission_attempt(&slice, 1001).expect("attempt");
+    let now = cida::admit::reservations::now_epoch();
+    ledger
+        .acquire_lease(
+            &attempt.id,
+            "test-dispatch:99",
+            std::process::id(),
+            3600,
+            now,
+        )
+        .expect("lease");
+    let mut opts = h.base_opts(cfg);
+    opts.max_ticks = Some(100);
+    Dispatcher::new(opts).run().expect("run");
+    let after = ledger.get(&attempt.id).expect("get").expect("attempt");
+    assert_ne!(after.state, ItemState::Running, "{after:?}");
+    // The lost run used the one repair round there is, or the item was run again.
+    assert!(
+        marker.exists() || after.state != ItemState::Ready,
+        "{after:?}"
+    );
+}
+
+#[test]
+fn a_kept_question_without_an_answer_is_asked_again_and_drops_nothing() {
+    let h = Harness::new("kept-unknown");
+    let runs = h.root.join("runs");
+    let asked = h.root.join("asked");
+    let attempt = h.write_script(
+        "pass.sh",
+        &format!(
+            "#!/usr/bin/env bash\necho x >> '{}'\necho '{{\"outcome\":\"passed\",\"commit_id\":\"c1\",\"commit_ref\":\"refs/c1\",\"builder\":\"sh\",\"builder_maker\":\"m\"}}' > \"$CIDA_RESULT_FILE\"\n",
+            runs.display()
+        ),
+    );
+    // No answer twice, then yes.
+    let kept = h.write_script(
+        "kept.sh",
+        &format!(
+            "#!/usr/bin/env bash\necho x >> '{a}'\n[ \"$(wc -l < '{a}')\" -gt 2 ] || exit 2\n",
+            a = asked.display()
+        ),
+    );
+    let cfg = ExecutorConfig::from_toml_str(&format!(
+        "[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\nkept = [\"{}\"]\n",
+        attempt.display(),
+        kept.display()
+    ))
+    .expect("config");
+    h.ledger()
+        .add_slice("org/repo", "s", None, None, &[], None, None, CLASS, 1000)
+        .expect("slice");
+    let mut opts = h.base_opts(cfg);
+    opts.max_ticks = Some(40);
+    Dispatcher::new(opts).run().expect("run");
+    assert_eq!(fs::read_to_string(&runs).expect("runs"), "x\n");
+    assert_eq!(fs::read_to_string(&asked).expect("asked"), "x\nx\nx\n");
+    let attempts = h
+        .ledger()
+        .list(None, Some(ItemKind::Attempt), None, None)
+        .expect("list");
+    assert!(
+        matches!(attempts[0].outcome, Some(Outcome::Passed { .. })),
+        "{attempts:?}"
+    );
+}

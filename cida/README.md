@@ -70,7 +70,7 @@ cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log 
 cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]
 cida guard requeued [--json] [--state-dir <dir>]
 cida guard clear <work-id> [--state-dir <dir>]
-cida status [--json] [--state-dir <dir>] [--config <path>]   (also: cida guard status ...)
+cida status [--json | --textfile <file>] [--state-dir <dir>] [--config <path>]   (also: cida guard status ...)
 (internal) cida admit enter --id <id> --state-dir <dir> -- <command...>
 ```
 
@@ -566,6 +566,15 @@ readable, 1 when it is unreadable (the report is still printed, `memory.unreadab
 the bar sees the error), 2 on usage error. The usual settings flags apply (ARC
 credit, guard floor, …); `--proc-root`/`--cgroup-root` are the hidden test roots, and
 `--now-epoch <secs>` pins “today” for deterministic tests.
+
+`cida status --textfile <file>` writes two gauges for a metrics collector's textfile directory
+instead, from the ledger alone, so it keeps working when the dispatcher does not:
+`cida_status_timestamp_seconds`, the time of the reading, and
+`cida_work_waiting_since_timestamp_seconds`, 0 while nothing waits or a job holds a live lease,
+else the later of the last end of a job and the oldest change of a waiting item. Waiting are: a
+ready slice or job, an order without slices, a running item whose lease ran out, and the engine's
+own holds; a hold a person put is not. A missing or unreadable ledger leaves the old file in place
+and exits 1.
 
 ## order
 

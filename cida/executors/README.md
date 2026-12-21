@@ -67,8 +67,15 @@ not recorded as passed. No script waits before reporting a failure: the engine s
 A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. A landing publishes exactly the checked commit, and only while main's
-own CI is not red (no status counts as not red); otherwise it waits and, after the repair bound,
-is held. What it publishes is the reviewed range and nothing below it: main must hold the range's
+own CI is not red (no status counts as not red); otherwise it waits: it is asked again without
+end, with growing waits, and lands once main is green. `CIDA_FORGE_TOKEN` stays in the
+dispatcher: no job inherits it, a landing gets it on its stdin for that question, and `cida run`
+closes its own `/proc` entry to the jobs. Give it to that one process only
+(`CIDA_FORGE_TOKEN=... exec cida run ...`), not to a shell that lives on. This keeps it out of
+every environment; it is no wall against code the builder runs, which can use whatever else the
+account can read.
+
+What it publishes is the reviewed range and nothing below it: main must hold the range's
 base already.
 
 When main moved and no longer is part of the checked commit, `landing.sh` publishes nothing. For
@@ -107,3 +114,6 @@ The dispatcher writes `heartbeat.json` in its state directory about once a secon
 The builder runs restricted, without a push address. That does not hold what it runs: a build
 script or a git alias reaches what the account reaches. Only a sandbox around the whole session
 would, and there is none yet.
+
+After the session no git runs inside the builder's checkout: the commit is fetched by its id into
+a repository of the engine's own, where ancestry, signatures and the state of the files are read.

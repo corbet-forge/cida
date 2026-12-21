@@ -1128,7 +1128,7 @@ impl StatusReport {
     }
 }
 
-const STATUS_USAGE: &str = "usage: cida status [--json] [--state-dir <dir>] [--ledger-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--ledger-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
+const STATUS_USAGE: &str = "usage: cida status [--json | --textfile <file>] [--state-dir <dir>] [--ledger-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--ledger-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
 fn status_usage_err(msg: &str) -> i32 {
     eprintln!("cida status: {msg}");
@@ -1160,6 +1160,30 @@ fn resolve_status_ledger_dir(
     Some(crate::ledger::default_ledger_dir())
 }
 
+/// `cida status --textfile <file>`: the two gauges the factory's alert rules read, for a metrics
+/// collector's textfile directory. Only the ledger is read. A ledger that is missing or unreadable
+/// leaves the old file as it is, so its time stamp ages and the lost reading is noticed.
+fn write_textfile(file: &Path, ledger_dir: Option<&Path>, now: i64) -> Result<(), String> {
+    let dir = ledger_dir
+        .filter(|d| d.join("ledger.log").exists() || d.join("ledger.snap.json").exists())
+        .ok_or("no ledger to read")?;
+    let state = load_store(dir).map_err(|e| e.to_string())?.state;
+    let since = crate::ledger::waiting_since(&state, now);
+    let text = format!(
+        "# HELP cida_status_timestamp_seconds When the ledger was last read.\n\
+         # TYPE cida_status_timestamp_seconds gauge\n\
+         cida_status_timestamp_seconds {now}\n\
+         # HELP cida_work_waiting_since_timestamp_seconds Since when work waits and nothing starts, lands or fails; 0 when none does.\n\
+         # TYPE cida_work_waiting_since_timestamp_seconds gauge\n\
+         cida_work_waiting_since_timestamp_seconds {since}\n"
+    );
+    // Renamed into place; the name of the unfinished file is not one the collector reads.
+    let unfinished = file.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&unfinished, text)
+        .and_then(|()| std::fs::rename(&unfinished, file))
+        .map_err(|e| format!("write {}: {e}", file.display()))
+}
+
 /// `cida status [--json]` (also `cida guard status [--json]`): one fast,
 /// lock-free reading of the memory gate and dispatcher engine state. Exit 0 when
 /// the memory reading is readable, 1 when it is unreadable (the report is still
@@ -1181,6 +1205,15 @@ pub fn status_main(args: &[String]) -> i32 {
     let proc_root = crate::admit::proc_root_of(&parsed);
     let cgroup_root = crate::admit::cgroup_root_of(&parsed);
     let now = parsed.now_epoch.unwrap_or_else(reservations::now_epoch);
+    if let Some(file) = &parsed.textfile {
+        return match write_textfile(file, ledger_dir.as_deref(), now) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("cida status: {e}");
+                1
+            }
+        };
+    }
     let report = collect_status_with_ledger(
         &settings,
         &state_dir,

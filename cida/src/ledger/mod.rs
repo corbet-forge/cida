@@ -12,6 +12,7 @@ mod graph;
 pub mod model;
 mod orders;
 pub mod rules;
+mod stall;
 pub mod store;
 
 use crate::admit::reservations::{current_boot_id, now_epoch};
@@ -25,6 +26,7 @@ use rules::{
     build_single_successor, classify_outcome, lookup_rule, unproven_maker, SuccessorAction,
     SUCCESSOR_TABLE,
 };
+pub use stall::waiting_since;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use store::{

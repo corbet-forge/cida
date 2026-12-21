@@ -122,7 +122,8 @@ export CARGO_TARGET_DIR=$clone/.cida/target
 # file tools cannot leave the checkout. Bash stays, because --tools names it.
 args=(--safe-mode --restricted --tools "Read,Edit,Write,Glob,Grep,Bash" --model "$model" --effort "$effort" --permission-mode acceptEdits)
 [ -n "$allowed_tools" ] && args+=(--allowedTools "$allowed_tools")
-args+=(--disallowedTools "Bash(git push:*)")
+# --pathspec-from-file prints the first line of any file it is given.
+args+=(--disallowedTools "Bash(git push:*)" "Bash(git * --pathspec-from-file*)" "Bash(git * --pathspec-from-file=*)")
 
 session=$LOGS/$(basename "$dir").session.json
 errlog=$LOGS/$(basename "$dir").session.err
@@ -145,31 +146,46 @@ if [ "$rc" -ne 0 ] || [ "$is_error" = true ]; then
   build_failure "session failed (exit $rc): $words"
 fi
 
-head=$(git -C "$clone" rev-parse -q --verify HEAD || true)
+# From here on no git runs inside the builder's checkout: its hooks, configuration and filters are
+# the builder's to write. The commit is fetched by its id into a repository of the engine's own,
+# and everything is read from that.
+own=$dir/own
+head=$(git ls-remote "$clone" HEAD 2> "$dir/own.err" | cut -f1 || true)
 [ -n "$head" ] || build_failure "no commit: $words"
+git init -q "$own"
+git -C "$own" fetch -q --no-tags "$KEEP" '+refs/cida/*:refs/cida/*'
+git -C "$own" fetch -q --no-tags "$url" '+refs/heads/*:refs/remotes/origin/*' 2>> "$dir/own.err" ||
+  transport "clone failed: $(tail -n 5 "$dir/own.err")"
+git -C "$own" fetch -q --no-tags "$clone" "$head" 2>> "$dir/own.err" ||
+  build_failure "cannot read commit $head from the checkout: $(tail -n 5 "$dir/own.err")"
 if [ -n "$start" ]; then
-  new=$(git -C "$clone" rev-list --count "$start..$head")
+  new=$(git -C "$own" rev-list --count "$start..$head")
   [ "$new" -gt 0 ] || build_failure "no commit: $words"
 fi
 range=$head
 if [ -n "$base" ]; then
-  git -C "$clone" merge-base --is-ancestor "$base" "$head" || build_failure "work does not descend from $base: $words"
+  git -C "$own" merge-base --is-ancestor "$base" "$head" || build_failure "work does not descend from $base: $words"
   range=$base..$head
 fi
-dirty=$(git -C "$clone" status --porcelain | head -n 10 || true)
+# What the files of the checkout differ in from the commit, seen with the engine's own settings.
+printf '/.cida/\n/.cargo-home/\n' >> "$own/.git/info/exclude"
+git -C "$own" update-ref HEAD "$head"
+git -C "$own" read-tree "$head"
+dirty=$(git --git-dir="$own/.git" --work-tree="$clone" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+  status --porcelain --ignore-submodules=all | head -n 10 || true)
 [ -z "$dirty" ] || build_failure "working tree not clean: $dirty"
-for c in $(git -C "$clone" rev-list "$range"); do
-  header=$(git -C "$clone" cat-file commit "$c")
+for c in $(git -C "$own" rev-list "$range"); do
+  header=$(git -C "$own" cat-file commit "$c")
   case ${header%%$'\n\n'*} in
     *$'\ngpgsig'*) ;;
     *) build_failure "commit $c is not signed" ;;
   esac
-  [ "$(git -C "$clone" log -1 --format=%G? "$c" 2>/dev/null)" != B ] || build_failure "commit $c has a bad signature"
+  [ "$(git -C "$own" log -1 --format=%G? "$c" 2>/dev/null)" != B ] || build_failure "commit $c has a bad signature"
 done
 
 # A new name for every attempt and commit: nothing kept is ever overwritten.
 ref=refs/cida/attempts/$ID-${head:0:16}
-git -C "$clone" push -q "$KEEP" "$head:$ref" || build_failure "could not keep commit $head"
+git -C "$own" push -q "$KEEP" "$head:$ref" || build_failure "could not keep commit $head"
 remove_tree "$dir"
 result outcome passed commit_id "$head" commit_ref "$ref" base_commit "${base:-EMPTY}" \
   builder "$model" builder_maker anthropic \

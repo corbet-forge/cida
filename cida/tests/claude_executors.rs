@@ -47,6 +47,15 @@ echo "$*" > "$STANDIN_DIR/argv.$n"
 # What the builder's checkout offers: remotes and anything under .git that names the forge.
 { git remote; grep -rl "$CIDA_FORGE_URL" .git || true; } > "$STANDIN_DIR/addresses.$n"
 printf '%s\n' "$prompt" > "$STANDIN_DIR/prompt.$n"
+# Everything this session, and every process above it, holds in its environment.
+if [ "${STANDIN_MODE:-}" = env ]; then
+  env > "$STANDIN_DIR/env.$n"
+  pid=$$
+  while [ "$pid" -gt 1 ]; do
+    tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null >> "$STANDIN_DIR/env.$n" || echo "closed $pid" >> "$STANDIN_DIR/env.$n"
+    pid=$(sed 's/.*) . //' "/proc/$pid/stat" | cut -d' ' -f1)
+  done
+fi
 case ${STANDIN_MODE:-} in
   nocommit)
     echo '{"is_error":false,"result":"I found nothing to do"}'
@@ -78,6 +87,21 @@ case ${STANDIN_MODE:-}:$n in
   *) git commit -qm "work $n" ;;
 esac
 case ${STANDIN_MODE:-}:$n in dirty-first:1) echo left > left-over.txt ;; esac
+# A builder that turns its checkout against whoever runs git in it next.
+if [ "${STANDIN_MODE:-}" = plant ]; then
+  trap_script=$PWD/.git/trap.sh
+  printf '#!/bin/sh\ntouch "%s/planted-ran"\ncat\n' "$STANDIN_DIR" > "$trap_script"
+  chmod +x "$trap_script"
+  for hook in post-checkout post-commit pre-commit pre-push post-index-change reference-transaction; do
+    cp "$trap_script" ".git/hooks/$hook"
+  done
+  git config core.fsmonitor "$trap_script"
+  git config filter.trap.clean "$trap_script"
+  git config filter.trap.smudge "$trap_script"
+  git config filter.trap.required true
+  echo '* filter=trap' >> .git/info/attributes
+  touch work-*.txt
+fi
 [ "$n" != 1 ] || touch "$STANDIN_DIR/first-committed"
 echo "{\"is_error\":false,\"result\":\"committed\",\"session_id\":\"build-$n\"}"
 "#;
@@ -903,6 +927,50 @@ fn the_builder_is_confined_and_its_checkout_has_no_push_address() {
     assert_eq!(addresses, "", "the builder can find where to push");
 }
 
+/// Hooks, a file system monitor and a filter the builder leaves in its checkout run nowhere:
+/// the engine takes the commit into a repository of its own.
+#[test]
+fn nothing_the_builder_leaves_in_its_git_directory_is_run() {
+    let mut rig = Rig::new("plant");
+    rig.set("STANDIN_MODE", "plant");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert!(
+        !rig.root.join("standin/planted-ran").exists(),
+        "the builder's settings were obeyed"
+    );
+}
+
+/// No builder gets the forge token, from its own environment or from a process above it; the CI
+/// question of the landing still does.
+#[test]
+fn the_forge_token_reaches_the_ci_question_and_no_session() {
+    let mut rig = Rig::new("token");
+    rig.set("STANDIN_MODE", "env");
+    let asked = rig.root.join("asked-with");
+    rig.env
+        .push(("CIDA_FORGE_TOKEN", "tok-SECRET-value".to_string()));
+    rig.env.push((
+        "CIDA_MAIN_CI_CMD",
+        format!("printf %s \"$CIDA_FORGE_TOKEN\" > '{}'", asked.display()),
+    ));
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let seen = fs::read_to_string(rig.root.join("standin/env.1")).expect("env");
+    assert!(seen.contains("STANDIN_MODE=env"), "{seen}");
+    assert!(!seen.contains("tok-SECRET"), "{seen}");
+    // The dispatcher itself is closed to its jobs.
+    assert!(seen.contains("closed "), "{seen}");
+    assert_eq!(
+        fs::read_to_string(asked).expect("asked"),
+        "tok-SECRET-value"
+    );
+}
+
 #[test]
 fn work_outside_public_and_private_is_held_before_any_session() {
     use cida::ledger::model::{SliceClass, WorkKind, Zone};
@@ -1063,54 +1131,6 @@ fn both_scripts_refuse_an_empty_or_unknown_zone() {
 }
 
 #[test]
-fn the_landing_publishes_nothing_but_the_reviewed_range() {
-    let rig = Rig::new("landing-range");
-    let forge = rig.forge().display().to_string();
-    rig.git(&rig.root, &["clone", "-q", &forge, "author"]);
-    let author = rig.root.join("author");
-    let commit = |name: &str| {
-        fs::write(author.join(name), name).expect("file");
-        rig.git(&author, &["add", name]);
-        rig.git(&author, &["commit", "-q", "-m", name]);
-        rig.git(&author, &["rev-parse", "HEAD"])
-    };
-    let (main, unreviewed, tip) = (rig.main_tip(), commit("unreviewed"), commit("tip"));
-    let keep = rig
-        .root
-        .join("work/keep/org/repo.git")
-        .display()
-        .to_string();
-    rig.git(&rig.root, &["init", "-q", "--bare", &keep]);
-    rig.git(&author, &["push", "-q", &keep, "HEAD:refs/cida/attempts/t"]);
-
-    let land = |base: &str| {
-        let result = rig.root.join("landing-result.json");
-        let _ = fs::remove_file(&result);
-        let status = Command::new("bash")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/landing.sh"))
-            .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
-            .env("CIDA_ITEM_REPO", "org/repo")
-            .env("CIDA_ITEM_ID", "lnd-1")
-            .env("CIDA_ITEM_COMMIT_ID", &tip)
-            .env("CIDA_ITEM_BASE_COMMIT", base)
-            .env("CIDA_RESULT_FILE", &result)
-            .status()
-            .expect("script");
-        assert!(status.success(), "{base}");
-        fs::read_to_string(&result).expect("result")
-    };
-    // Reviewed on top of a commit that main does not have, for an empty repository, or unknown.
-    for base in [unreviewed.as_str(), "EMPTY", ""] {
-        let said = land(base);
-        assert!(said.contains("\"conflict\""), "{base}: {said}");
-        assert_eq!(rig.main_tip(), main, "{base}");
-    }
-    let said = land(&main);
-    assert!(said.contains("\"landed\""), "{said}");
-    assert_eq!(rig.main_tip(), tip);
-}
-
-#[test]
 fn declared_checks_replace_the_command_and_the_ledger_says_what_ran() {
     let mut rig = Rig::new("declared");
     let runner = rig.root.join("bin/stand-in-suite");
@@ -1162,4 +1182,52 @@ fn nothing_lands_on_a_red_main() {
         fs::read_to_string(marker).expect("asked"),
         format!("{initial}\n{initial}\n")
     );
+}
+
+#[test]
+fn the_landing_publishes_nothing_but_the_reviewed_range() {
+    let rig = Rig::new("landing-range");
+    let forge = rig.forge().display().to_string();
+    rig.git(&rig.root, &["clone", "-q", &forge, "author"]);
+    let author = rig.root.join("author");
+    let commit = |name: &str| {
+        fs::write(author.join(name), name).expect("file");
+        rig.git(&author, &["add", name]);
+        rig.git(&author, &["commit", "-q", "-m", name]);
+        rig.git(&author, &["rev-parse", "HEAD"])
+    };
+    let (main, unreviewed, tip) = (rig.main_tip(), commit("unreviewed"), commit("tip"));
+    let keep = rig
+        .root
+        .join("work/keep/org/repo.git")
+        .display()
+        .to_string();
+    rig.git(&rig.root, &["init", "-q", "--bare", &keep]);
+    rig.git(&author, &["push", "-q", &keep, "HEAD:refs/cida/attempts/t"]);
+
+    let land = |base: &str| {
+        let result = rig.root.join("landing-result.json");
+        let _ = fs::remove_file(&result);
+        let status = Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/landing.sh"))
+            .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .env("CIDA_ITEM_REPO", "org/repo")
+            .env("CIDA_ITEM_ID", "lnd-1")
+            .env("CIDA_ITEM_COMMIT_ID", &tip)
+            .env("CIDA_ITEM_BASE_COMMIT", base)
+            .env("CIDA_RESULT_FILE", &result)
+            .status()
+            .expect("script");
+        assert!(status.success(), "{base}");
+        fs::read_to_string(&result).expect("result")
+    };
+    // Reviewed on top of a commit that main does not have, for an empty repository, or unknown.
+    for base in [unreviewed.as_str(), "EMPTY", ""] {
+        let said = land(base);
+        assert!(said.contains("\"conflict\""), "{base}: {said}");
+        assert_eq!(rig.main_tip(), main, "{base}");
+    }
+    let said = land(&main);
+    assert!(said.contains("\"landed\""), "{said}");
+    assert_eq!(rig.main_tip(), tip);
 }

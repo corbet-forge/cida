@@ -6,6 +6,15 @@
 #
 # No script waits before reporting a failure: the engine spaces the retries.
 
+# The forge token is for reading main's CI status and nothing else: it leaves the environment here,
+# so no session, check or publishing command started by these scripts inherits it.
+# The dispatcher hands a landing the token on stdin, so that no environment on the way holds it.
+forge_token=${CIDA_FORGE_TOKEN:-}
+if [ "${CIDA_FORGE_TOKEN_STDIN:-}" = 1 ]; then
+  IFS= read -r forge_token || true
+fi
+unset CIDA_FORGE_TOKEN CIDA_FORGE_TOKEN_STDIN
+
 WORK_ROOT=${CIDA_WORK_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/cida/work}
 REPO=${CIDA_ITEM_REPO:?}
 ID=${CIDA_ITEM_ID:?}
@@ -100,7 +109,7 @@ contained() {
 main_ci() {
   local rc=0 out
   if [ -n "${CIDA_MAIN_CI_CMD:-}" ]; then
-    CIDA_MAIN_COMMIT=$1 bash -c "$CIDA_MAIN_CI_CMD" < /dev/null || rc=$?
+    CIDA_MAIN_COMMIT=$1 CIDA_FORGE_TOKEN=$forge_token bash -c "$CIDA_MAIN_CI_CMD" < /dev/null || rc=$?
     [ "$rc" -le 1 ] || rc=2
     return "$rc"
   fi
@@ -109,7 +118,7 @@ main_ci() {
     *) return 0 ;;
   esac
   # The token goes in on stdin, never on a command line.
-  out=$(if [ -n "${CIDA_FORGE_TOKEN:-}" ]; then printf 'header = "Authorization: token %s"\n' "$CIDA_FORGE_TOKEN"; fi |
+  out=$(if [ -n "$forge_token" ]; then printf 'header = "Authorization: token %s"\n' "$forge_token"; fi |
     curl -q --config - -fsS -m 30 "${CIDA_FORGE_URL%/}/api/v1/repos/$REPO/commits/$1/status") || return 2
   case $(jq -r '.state // ""' <<< "$out") in
     failure | error) return 1 ;;

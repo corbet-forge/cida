@@ -14,7 +14,7 @@ use crate::ledger::model::{
 };
 use std::fs;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The outcome could not be stored; try again later.
 pub(super) struct NotStored;
@@ -43,7 +43,8 @@ impl Dispatcher {
     /// Record again what the ledger could not take.
     pub(super) fn retry_unfinished(&mut self) {
         for (job, done) in std::mem::take(&mut self.unfinished) {
-            if self.finish(&job, &done).is_err() {
+            let wait = job.ask_again_at.get().is_some_and(|at| Instant::now() < at);
+            if wait || self.finish(&job, &done).is_err() {
                 self.unfinished.push((job, done));
             }
         }
@@ -202,7 +203,10 @@ impl Dispatcher {
             self.release(job);
             return Ok(());
         };
-        let outcome = self.verified(&item, &exec, outcome);
+        // No answer to "is the commit kept?" drops nothing: the question is asked again.
+        let Some(outcome) = self.verified(job, &item, &exec, outcome) else {
+            return Err(NotStored);
+        };
         // What our builder made from the target's main is ours to replay when main moves. A
         // repair keeps what its slice already says: it starts from commits that were there.
         if let (ItemDetails::Attempt(attempt), Outcome::Passed { .. }, Some(slice_id)) =
@@ -301,7 +305,13 @@ impl Dispatcher {
     }
 
     /// What a job claims, checked against the world before it is believed.
-    fn verified(&self, item: &WorkItem, exec: &KindExecutor, outcome: Outcome) -> Outcome {
+    fn verified(
+        &self,
+        job: &RunningJob,
+        item: &WorkItem,
+        exec: &KindExecutor,
+        outcome: Outcome,
+    ) -> Option<Outcome> {
         let slice = item
             .slice_id
             .as_deref()
@@ -312,20 +322,20 @@ impl Dispatcher {
         );
         match (&item.details, outcome) {
             (ItemDetails::Landing(_), Outcome::Replayed { .. }) if !may_rewrite => {
-                Outcome::Refused {
+                Some(Outcome::Refused {
                     reason: RefusalReason::Conflict,
                     log: "main moved, and these commits are not ours to rewrite".to_string(),
-                }
+                })
             }
             (ItemDetails::Landing(landing), outcome) => {
                 let Some(landed) = &exec.landed else {
-                    return outcome;
+                    return Some(outcome);
                 };
                 if matches!(outcome, Outcome::Queued { .. } | Outcome::Abandoned { .. }) {
-                    return outcome;
+                    return Some(outcome);
                 }
                 // The truth about a landing is the target branch, whatever the job said.
-                match self.ask(landed, item, &[]) {
+                Some(match self.ask(landed, item, &[]) {
                     Answer::Yes => Outcome::Landed {
                         commit_id: landing.commit_id.clone(),
                     },
@@ -335,7 +345,7 @@ impl Dispatcher {
                             .to_string(),
                     },
                     Answer::No | Answer::Unknown => outcome,
-                }
+                })
             }
             (
                 ItemDetails::Attempt(_),
@@ -354,14 +364,29 @@ impl Dispatcher {
                         ("CIDA_ITEM_COMMIT_ID", commit_id.as_str()),
                         ("CIDA_ITEM_COMMIT_REF", commit_ref.as_str()),
                     ];
-                    if self.ask(kept, item, &extra) != Answer::Yes {
-                        return Outcome::Failed {
+                    let answer = self.ask(kept, item, &extra);
+                    if answer == Answer::Unknown {
+                        // Asked for as long as it takes: a built commit is never dropped unheard.
+                        let asked = job.kept_unknown.get().saturating_add(1);
+                        job.kept_unknown.set(asked);
+                        let wait = self.opts.tick_duration() * (1 << asked.min(6));
+                        job.ask_again_at.set(Some(Instant::now() + wait));
+                        if asked == self.opts.config.defaults.check_transport_limit {
+                            eprintln!(
+                                "cida run: ENGINE FAULT [kept_unanswered] item={}: {asked} times no answer whether {commit_id} is kept; still asking",
+                                item.id
+                            );
+                        }
+                        return None;
+                    }
+                    if answer != Answer::Yes {
+                        return Some(Outcome::Failed {
                             class: FailureClass::Transport,
                             reason: format!("no ref keeps commit {commit_id}"),
-                        };
+                        });
                     }
                 }
-                Outcome::Passed {
+                Some(Outcome::Passed {
                     commit_id,
                     commit_ref,
                     base_commit,
@@ -369,9 +394,9 @@ impl Dispatcher {
                     builder_maker,
                     builder_session,
                     peak_kib,
-                }
+                })
             }
-            (_, outcome) => outcome,
+            (_, outcome) => Some(outcome),
         }
     }
 
