@@ -648,3 +648,202 @@ fn attempts_carry_no_old_base_and_name_what_it_must_contain() {
     let repair = next(&l, &review.id, fix());
     assert_eq!(attempt_base(&repair), (None, vec!["NEW".to_string()]));
 }
+
+fn build_failed() -> Outcome {
+    Outcome::Failed {
+        class: FailureClass::Build,
+        reason: "does not compile".into(),
+    }
+}
+
+/// Fail a slice's attempts until the ledger asks for a replan; returns that order.
+fn replan_of(l: &Ledger, slice_id: &str) -> WorkItem {
+    let mut current = l.commission_attempt(slice_id, 2).unwrap();
+    for _ in 0..3 {
+        current = next(l, &current.id, build_failed());
+    }
+    assert_eq!(current.kind, ItemKind::Order, "{current:?}");
+    current
+}
+
+fn run(args: &[&str]) -> i32 {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    cida::ledger::cli::ledger_main(&args)
+}
+
+fn land_slice(l: &Ledger, slice_id: &str, tip: &str) {
+    let landing = to_landing(l, slice_id, "EMPTY", tip);
+    l.record_outcome(
+        &landing.id,
+        Outcome::Landed {
+            commit_id: tip.into(),
+        },
+        9,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_replan_is_left_by_superseding_the_slice() {
+    let state_dir = dir("replan-exit");
+    let l = Ledger::open(state_dir.clone());
+    let order = l.add_order("o/lib", "the order", None, 1).unwrap();
+    let first = slice(&l, "o/lib", &[], None);
+    let big = l
+        .add_slice(
+            "o/lib",
+            "big",
+            Some(&order.id),
+            None,
+            std::slice::from_ref(&first.id),
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+    land_slice(&l, &first.id, "f1");
+    l.reconcile(3).unwrap();
+    let replan = replan_of(&l, &big.id);
+    l.set_order_plan_empty(&order.id, true, 3).unwrap();
+
+    // The planner (or a person) adds the smaller slices to the replan order and names them.
+    let small = |title: &str| {
+        l.add_slice("o/lib", title, Some(&replan.id), None, &[], None, None, 4)
+            .unwrap()
+    };
+    let (one, two) = (small("one"), small("two"));
+    let ledger_dir = state_dir.to_str().unwrap();
+    assert_eq!(
+        run(&[
+            "supersede",
+            &big.id,
+            "--by",
+            &one.id,
+            &two.id,
+            "--state-dir",
+            ledger_dir
+        ]),
+        0
+    );
+
+    let after = |id: &str| l.get(id).unwrap().unwrap();
+    assert_eq!(
+        after(&big.id).outcome,
+        Some(Outcome::Superseded {
+            by: vec![one.id.clone(), two.id.clone()]
+        })
+    );
+    assert_eq!(
+        after(&replan.id).outcome,
+        Some(Outcome::Done),
+        "it was answered"
+    );
+    assert_eq!(
+        after(&one.id).prerequisites,
+        vec![first.id.clone()],
+        "a replacement waits for what the old slice waited for"
+    );
+
+    // The order is done when the replacements have landed, not before.
+    assert_eq!(after(&order.id).state, ItemState::Ready);
+    land_slice(&l, &one.id, "c1");
+    assert_eq!(after(&order.id).state, ItemState::Ready);
+    land_slice(&l, &two.id, "c2");
+    assert_eq!(after(&order.id).outcome, Some(Outcome::Done));
+}
+
+#[test]
+fn supersede_needs_a_replacement_that_exists() {
+    let state_dir = dir("supersede-missing");
+    let l = Ledger::open(state_dir.clone());
+    let s = slice(&l, "o/lib", &[], None);
+    let ledger_dir = state_dir.to_str().unwrap();
+    assert_eq!(run(&["supersede", &s.id, "--state-dir", ledger_dir]), 2);
+    assert_eq!(
+        run(&[
+            "supersede",
+            &s.id,
+            "--by",
+            "slc-none",
+            "--state-dir",
+            ledger_dir
+        ]),
+        1
+    );
+    assert_eq!(
+        run(&["supersede", &s.id, "--by", &s.id, "--state-dir", ledger_dir]),
+        1
+    );
+    assert_eq!(l.get(&s.id).unwrap().unwrap().state, ItemState::Ready);
+}
+
+#[test]
+fn an_order_closes_itself_when_its_plan_is_complete_and_all_has_landed() {
+    let l = Ledger::open(dir("order-closes"));
+    let order = |title: &str| l.add_order("o/lib", title, None, 1).unwrap();
+    let under = |o: &WorkItem| {
+        l.add_slice("o/lib", "s", Some(&o.id), None, &[], None, None, 1)
+            .unwrap()
+    };
+    let outcome = |id: &str| l.get(id).unwrap().unwrap().outcome;
+
+    // Landed first, plan completed afterwards.
+    let late = order("late");
+    let s = under(&late);
+    land_slice(&l, &s.id, "a1");
+    assert_eq!(outcome(&late.id), None, "the plan may still grow");
+    let closed = l.set_order_plan_empty(&late.id, true, 10).unwrap();
+    assert_eq!(closed.outcome, Some(Outcome::Done));
+
+    // Nothing was ever planned: not done.
+    let empty = order("empty");
+    l.set_order_plan_empty(&empty.id, true, 10).unwrap();
+    l.reconcile(11).unwrap();
+    assert_eq!(outcome(&empty.id), None);
+
+    // An abandoned slice is for whoever gave the order to judge.
+    let dropped = order("dropped");
+    let (landed, gone) = (under(&dropped), under(&dropped));
+    l.set_order_plan_empty(&dropped.id, true, 10).unwrap();
+    l.record_outcome(&gone.id, abandoned(), 11).unwrap();
+    land_slice(&l, &landed.id, "a2");
+    assert_eq!(outcome(&dropped.id), None);
+
+    // A held order stays until it is released.
+    let held = order("held");
+    let s = under(&held);
+    l.set_order_plan_empty(&held.id, true, 10).unwrap();
+    l.hold(&held.id, "look first", None, None, 11).unwrap();
+    land_slice(&l, &s.id, "a3");
+    assert_eq!(outcome(&held.id), None);
+    assert_eq!(l.unhold(&held.id, 12).unwrap().outcome, Some(Outcome::Done));
+}
+
+#[test]
+fn a_replan_nobody_works_on_shows_as_waiting_for_a_person() {
+    let state_dir = dir("replan-status");
+    let l = Ledger::open(state_dir.clone());
+    let s = slice(&l, "o/lib", &[], None);
+    let replan = replan_of(&l, &s.id);
+    let why = l.why(&replan.id, 5).unwrap();
+    assert!(
+        why.summary.contains("cida ledger supersede"),
+        "{}",
+        why.summary
+    );
+
+    let elsewhere = dir("replan-status-host");
+    let status = cida::admit::status::collect_status_with_ledger(
+        &Default::default(),
+        &elsewhere,
+        Some(&state_dir),
+        &elsewhere,
+        &elsewhere,
+        100,
+    );
+    assert_eq!(
+        status.engine.unfinished_by_reason.get("waiting:person"),
+        Some(&1)
+    );
+    assert_eq!(status.engine.oldest_hold.unwrap().item, replan.id);
+}

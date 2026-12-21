@@ -25,6 +25,7 @@ usage: cida ledger <subcommand> [options]
   hold <item-id> --reason <text> [--owner <name>] [--detail <text>] [--state-dir <dir>] [--json]
   unhold <item-id> [--state-dir <dir>] [--json]
   plan-empty <order-id> [--value true|false] [--state-dir <dir>] [--json]
+  supersede <slice-id> --by <slice-id>... [--state-dir <dir>] [--json]
   outcome <item-id> --outcome <kind> [outcome flags] [--state-dir <dir>] [--json]";
 
 pub fn ledger_main(args: &[String]) -> i32 {
@@ -53,6 +54,7 @@ pub fn ledger_main(args: &[String]) -> i32 {
         "unhold" => cmd_unhold(rest),
         "plan-empty" => cmd_plan_empty(rest),
         "outcome" => cmd_outcome(rest),
+        "supersede" => cmd_supersede(rest),
         other => {
             eprintln!("cida ledger: unknown subcommand '{other}'\n{USAGE}");
             2
@@ -1022,6 +1024,65 @@ fn cmd_plan_empty(args: &[String]) -> i32 {
                 print_json(&item)
             } else {
                 println!("{} plan_empty={val}", item.id);
+                0
+            }
+        }
+        Err(e) => report_err(e),
+    }
+}
+
+/// Replace a slice by slices that exist already, for example ones added to its replan order.
+fn cmd_supersede(args: &[String]) -> i32 {
+    let mut slice_id = None;
+    let mut by: Vec<String> = Vec::new();
+    let mut after_by = false;
+    let mut state_dir = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--by" => match next_val(args, &mut i, "--by") {
+                Ok(v) => {
+                    by.push(v);
+                    after_by = true;
+                }
+                Err(c) => return c,
+            },
+            "--state-dir" | "--ledger-dir" => match next_val(args, &mut i, "--state-dir") {
+                Ok(v) => state_dir = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                eprintln!("cida ledger supersede: unknown flag '{other}'");
+                return 2;
+            }
+            pos if after_by => by.push(pos.to_string()),
+            pos if slice_id.is_none() => slice_id = Some(pos.to_string()),
+            pos => {
+                eprintln!("cida ledger supersede: unexpected extra argument '{pos}'");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(id) = slice_id.filter(|_| !by.is_empty()) else {
+        eprintln!("cida ledger supersede: <slice-id> and --by <slice-id>... are required");
+        return 2;
+    };
+    let ledger = open_ledger(state_dir);
+    match ledger.record_outcome(&id, Outcome::Superseded { by }, current_epoch()) {
+        Ok(res) => {
+            if json {
+                print_json(&res.item)
+            } else {
+                println!(
+                    "superseded {} by {}",
+                    res.item.id,
+                    res.item.successor_ids.join(", ")
+                );
                 0
             }
         }

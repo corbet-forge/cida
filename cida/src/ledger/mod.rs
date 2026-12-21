@@ -9,6 +9,7 @@ mod chain;
 pub mod cli;
 mod graph;
 pub mod model;
+mod orders;
 pub mod rules;
 pub mod store;
 
@@ -269,7 +270,17 @@ impl Ledger {
                 } else {
                     None
                 };
+                let replanned = orders::replan_target(item)
+                    .filter(|id| state.items.get(*id).is_some_and(|s| s.outcome.is_none()));
                 let summary = match &order_blockers {
+                    _ if replanned.is_some() => {
+                        let target = replanned.unwrap_or_default();
+                        format!(
+                            "ready: replan of slice {target} waits for a person or a planner (add \
+                             smaller slices to this order, then `cida ledger supersede {target} \
+                             --by <slice>...`)"
+                        )
+                    }
                     Some(b) if !b.plan_empty || !b.unlanded_slices.is_empty() => format!(
                         "ready (order open: plan_empty={}, unlanded slices: {})",
                         b.plan_empty,
@@ -502,10 +513,15 @@ impl Ledger {
                 od.plan_empty = plan_empty;
             }
             item.updated_at = now;
+            let mut simulated = state.clone();
+            let mut upserts = BTreeMap::new();
+            chain::store(&mut simulated, &mut upserts, item);
+            orders::close_finished(&mut simulated, &mut upserts, now);
+            let item = simulated.items[order_id].clone();
             Ok((
                 StatePatch {
                     next_id: state.next_id,
-                    upserts: vec![item.clone()],
+                    upserts: upserts.into_values().collect(),
                 },
                 item,
             ))
@@ -895,6 +911,8 @@ impl Ledger {
             if item.kind == ItemKind::Slice {
                 chain::unhold_chain(state, &mut upserts, id, now);
             }
+            orders::close_finished(state, &mut upserts, now);
+            let item = state.items[id].clone();
             Ok((
                 StatePatch {
                     next_id: state.next_id,
@@ -1069,9 +1087,12 @@ impl Ledger {
                 sd.superseded_by = created_ids;
             }
             chain::store(&mut simulated, &mut upserts, slice.clone());
+            let by = slice.successor_ids.clone();
+            orders::take_over(&mut simulated, &mut upserts, &slice, &by, now)?;
             chain::drop_chain(&mut simulated, &mut upserts, slice_id, now);
             graph::settle_dependents(&mut simulated, &mut upserts, now);
             graph::no_cycle(&simulated)?;
+            orders::close_finished(&mut simulated, &mut upserts, now);
 
             state.next_id = simulated.next_id;
             Ok((
@@ -1326,7 +1347,10 @@ impl Ledger {
         // 4b: Nothing waits for what was abandoned or replaced.
         graph::settle_dependents(&mut state, &mut upserts, now);
 
-        // 4c: A slice must not wait on work that ended without a successor.
+        // 4c: An order with a complete plan and nothing left to land is done.
+        orders::close_finished(&mut state, &mut upserts, now);
+
+        // 4d: A slice must not wait on work that ended without a successor.
         let slice_ids: Vec<String> = state
             .items
             .values()
@@ -1707,12 +1731,16 @@ fn apply_outcome_atomic(
     upserts.insert(item.id.clone(), item.clone());
     if item.kind == ItemKind::Slice {
         simulated.items.insert(item.id.clone(), item.clone());
+        if let Outcome::Superseded { by } = &outcome {
+            orders::take_over(&mut simulated, &mut upserts, &item, by, now)?;
+        }
         chain::drop_chain(&mut simulated, &mut upserts, &item.id, now);
     }
     if item.kind == ItemKind::Slice || landed_slice.is_some() {
         simulated.items.insert(item.id.clone(), item.clone());
         graph::settle_dependents(&mut simulated, &mut upserts, now);
         graph::no_cycle(&simulated)?;
+        orders::close_finished(&mut simulated, &mut upserts, now);
     }
     if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {
         if let Some(sid) = &item.slice_id {
@@ -2050,62 +2078,30 @@ fn restored_non_held_state(state: &LedgerState, item: &WorkItem) -> ItemState {
 /// An order can finish only when its plan is empty AND every slice it ever commissioned
 /// (transitively across supersessions) is either `Landed` or explicitly `Abandoned`.
 pub fn compute_order_blockers(state: &LedgerState, order: &WorkItem) -> OrderBlockers {
-    let (plan_empty, commissioned) = match &order.details {
-        ItemDetails::Order(od) => (od.plan_empty, od.commissioned_slices.clone()),
-        _ => (false, Vec::new()),
+    let plan_empty = matches!(&order.details, ItemDetails::Order(od) if od.plan_empty);
+    // A replan order is for splitting or dropping its slice: done only once that happened, and
+    // then the replacements count for the order the old slice belonged to.
+    let target = orders::replan_target(order).and_then(|id| state.items.get(id));
+    let unlanded_slices = match target {
+        Some(t) if t.state == ItemState::Terminal => Vec::new(),
+        _ => {
+            let mut unlanded: BTreeSet<String> = orders::slices_of(state, order)
+                .into_iter()
+                .filter(|id| {
+                    !matches!(
+                        state.items.get(id).and_then(|i| i.outcome.as_ref()),
+                        Some(Outcome::Landed { .. }) | Some(Outcome::Abandoned { .. })
+                    )
+                })
+                .collect();
+            unlanded.extend(target.map(|t| t.id.clone()));
+            unlanded.into_iter().collect()
+        }
     };
-
-    let mut to_check: Vec<String> = commissioned;
-    // Also include any slice whose `order_id` points to this order.
-    for it in state.items.values() {
-        if it.kind == ItemKind::Slice
-            && it.order_id.as_deref() == Some(order.id.as_str())
-            && !to_check.contains(&it.id)
-        {
-            to_check.push(it.id.clone());
-        }
-    }
-
-    let mut visited = BTreeSet::new();
-    let mut unlanded = BTreeSet::new();
-    while let Some(sid) = to_check.pop() {
-        if !visited.insert(sid.clone()) {
-            continue;
-        }
-        match state.items.get(&sid) {
-            None => {
-                unlanded.insert(sid);
-            }
-            Some(slice) => match &slice.outcome {
-                Some(Outcome::Landed { .. }) | Some(Outcome::Abandoned { .. }) => {}
-                Some(Outcome::Superseded { by }) if !by.is_empty() => {
-                    for rep in by {
-                        to_check.push(rep.clone());
-                    }
-                }
-                _ => {
-                    unlanded.insert(sid);
-                }
-            },
-        }
-    }
-
-    // A replan order is for splitting or dropping its slice: done only once that happened.
-    if let ItemDetails::Order(od) = &order.details {
-        if let Some(target) = &od.replan_of {
-            if state
-                .items
-                .get(target)
-                .is_some_and(|s| s.state != ItemState::Terminal)
-            {
-                unlanded.insert(target.clone());
-            }
-        }
-    }
 
     OrderBlockers {
         plan_empty,
-        unlanded_slices: unlanded.into_iter().collect(),
+        unlanded_slices,
     }
 }
 

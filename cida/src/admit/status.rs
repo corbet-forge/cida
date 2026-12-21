@@ -603,10 +603,35 @@ fn collect_engine_status(
                                     "waiting:other".to_string()
                                 }
                             }
-                            ItemState::Ready => match hold_by_item.get(item.id.as_str()) {
-                                Some(h) => format!("ready:{}", h.reason),
-                                None => "ready:eligible".to_string(),
-                            },
+                            ItemState::Ready => {
+                                let held_back = hold_by_item.get(item.id.as_str());
+                                // A replan order no planner can or will take up again.
+                                let unattended = matches!(
+                                    &item.details,
+                                    ItemDetails::Order(od) if od.replan_of.is_some()
+                                ) && held_back.is_none_or(|h| {
+                                    matches!(h.reason.as_str(), "no_executor" | "order_unchanged")
+                                });
+                                if unattended {
+                                    consider_hold(OldestHoldSummary {
+                                        item: item.id.clone(),
+                                        kind: item.kind.as_str().to_string(),
+                                        repo: item.repo.clone(),
+                                        reason: "replan waits for a person".to_string(),
+                                        since: item.created_at,
+                                        age_secs: now_epoch.saturating_sub(item.created_at).max(0),
+                                        waiting_on: "person".to_string(),
+                                        free_bytes: None,
+                                        reservations_bytes: None,
+                                    });
+                                    "waiting:person".to_string()
+                                } else {
+                                    match held_back {
+                                        Some(h) => format!("ready:{}", h.reason),
+                                        None => "ready:eligible".to_string(),
+                                    }
+                                }
+                            }
                             ItemState::Terminal => unreachable!(),
                         };
                         *unfinished_by_reason.entry(reason_key).or_insert(0) += 1;
