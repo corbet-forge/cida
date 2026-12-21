@@ -52,6 +52,37 @@ pub fn release_ended_work(
     true
 }
 
+/// Whether two sets of paths touch: the same file, or one inside a directory of the other.
+pub fn paths_overlap(a: &[String], b: &[String]) -> bool {
+    let within = |path: &str, dir: &str| {
+        dir.is_empty()
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    a.iter()
+        .any(|x| b.iter().any(|y| within(x, y) || within(y, x)))
+}
+
+/// The slice of the same repository that is being worked on paths this one names, if there is
+/// one. This one is started from the main that holds that one. A slice whose work is held is not
+/// being worked: it keeps nobody waiting.
+pub fn path_holder<'a>(state: &'a LedgerState, slice: &WorkItem) -> Option<&'a WorkItem> {
+    let ItemDetails::Slice(mine) = &slice.details else {
+        return None;
+    };
+    state.items.values().find(|other| {
+        other.id != slice.id
+            && other.repo == slice.repo
+            && other.state != ItemState::Terminal
+            && matches!(&other.details, ItemDetails::Slice(sd)
+            if paths_overlap(&mine.paths, &sd.paths)
+                && sd.active_work_id.as_ref().and_then(|id| state.items.get(id)).is_some_and(
+                    |work| !matches!(work.state, ItemState::Held | ItemState::Terminal),
+                ))
+    })
+}
+
 /// The slice a chain item (attempt, review, check, landing, replan order) works for.
 pub fn owning_slice<'a>(state: &'a LedgerState, item: &WorkItem) -> Option<&'a WorkItem> {
     if item.kind == ItemKind::Slice {

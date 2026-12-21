@@ -1254,6 +1254,9 @@ fn a_damaged_complete_last_line_is_not_dropped() {
         let read = l.get(&s.id).map_err(|e| e.to_string());
         let message = read.expect_err("the event must not vanish");
         assert!(message.contains("line 2"), "{counted}: {message}");
+        assert!(message.contains(&format!("(byte {kept})")), "{message}");
+        let show = format!("sed -n 2p '{}'", log_path(&d).display());
+        assert!(message.contains(&show), "{counted}: {message}");
         assert!(l.add_order("o/r", "t", None, 2).is_err(), "{counted}");
         assert_eq!(fs::read(log_path(&d)).unwrap(), raw, "{counted}: untouched");
         let aside = d.join(format!("ledger.damaged.{kept}"));
@@ -1389,4 +1392,113 @@ fn a_lease_is_handed_over_only_from_a_holder_that_is_gone_and_never_for_a_droppe
         matches!(dropped, Err(LedgerError::InvalidTransition(_))),
         "{dropped:?}"
     );
+}
+
+/// Land `outcome` on the landing of a freshly built, reviewed and checked slice.
+fn replayed(identical: bool) -> Outcome {
+    Outcome::Replayed {
+        base_commit: "m1".into(),
+        commit_id: "c2".into(),
+        identical,
+    }
+}
+
+#[test]
+fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
+    let l = Ledger::open(dir("replay"));
+    let theirs = slice(&l, "o/r", &[], Some("b0"));
+    let landing = to_landing(&l, &theirs.id, "b0", "c1");
+    let refused = l.record_outcome(&landing.id, replayed(true), 3);
+    assert!(
+        matches!(refused, Err(LedgerError::InvalidTransition(_))),
+        "{refused:?}"
+    );
+
+    l.allow_rewrite(&theirs.id, 3).unwrap();
+    let check = next(&l, &landing.id, replayed(true));
+    let ItemDetails::Check(details) = &check.details else {
+        panic!("{check:?}");
+    };
+    assert_eq!(
+        (details.base_commit.as_deref(), details.commit_id.as_str()),
+        (Some("m1"), "c2")
+    );
+    let was = details.replayed_from.as_ref().unwrap();
+    assert_eq!(
+        (was.base_commit.as_str(), was.tip_commit.as_str()),
+        ("b0", "c1")
+    );
+
+    let ours = slice(&l, "o/other", &[], Some("b0"));
+    let attempt = l.commission_attempt(&ours.id, 2).unwrap();
+    let mut built = passed("c1");
+    if let Outcome::Passed {
+        builder_session, ..
+    } = &mut built
+    {
+        *builder_session = Some("build-9".into());
+    }
+    let review = next(&l, &attempt.id, built);
+    let check = next(&l, &review.id, land("b0", "c1"));
+    let landing = next(&l, &check.id, Outcome::Green);
+    l.allow_rewrite(&ours.id, 3).unwrap();
+    let again = next(&l, &landing.id, replayed(false));
+    let ItemDetails::Review(details) = &again.details else {
+        panic!("{again:?}");
+    };
+    assert_eq!(
+        (details.base_commit.as_str(), details.tip_commit.as_str()),
+        ("m1", "c2")
+    );
+    assert_eq!(details.builder_session.as_deref(), Some("build-9"));
+    assert_eq!(details.builder_maker.as_deref(), Some("a"));
+}
+
+#[test]
+fn slices_on_the_same_paths_are_not_built_side_by_side() {
+    let l = Ledger::open(dir("paths"));
+    let on = |path: &str| {
+        l.add_slice_on(
+            "o/r",
+            "t",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            &[path.to_string()],
+            1,
+        )
+        .unwrap()
+    };
+    let (dir_, file, other, unnamed) = (
+        on("src/"),
+        on("./src/a.rs"),
+        on("src-b"),
+        slice(&l, "o/r", &[], None),
+    );
+    l.commission_attempt(&dir_.id, 2).unwrap();
+    let waits = l.commission_attempt(&file.id, 2);
+    assert!(
+        matches!(&waits, Err(LedgerError::InvalidTransition(why)) if why.contains(&dir_.id)),
+        "{waits:?}"
+    );
+    l.commission_attempt(&other.id, 2).unwrap();
+    l.commission_attempt(&unnamed.id, 2).unwrap();
+    l.record_outcome(
+        &dir_.id,
+        Outcome::Abandoned {
+            reason: "no".into(),
+            by: "owner".into(),
+        },
+        3,
+    )
+    .unwrap();
+    l.commission_attempt(&file.id, 4).unwrap();
+    // A held slice is not being worked: it keeps nobody waiting.
+    let next = on("src/a.rs");
+    assert!(l.commission_attempt(&next.id, 5).is_err());
+    l.hold(&file.id, "look first", None, None, 5).unwrap();
+    l.commission_attempt(&next.id, 6).unwrap();
 }

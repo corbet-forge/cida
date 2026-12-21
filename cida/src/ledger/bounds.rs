@@ -44,6 +44,7 @@ impl SuccessorAction {
                 | SuccessorAction::RepairAttemptWithLog
                 | SuccessorAction::WatchQueuedLanding
                 | SuccessorAction::SeedEmptyRepoAttempt
+                | SuccessorAction::ReviewReplayed
         )
     }
 }

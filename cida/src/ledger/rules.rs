@@ -4,9 +4,9 @@
 //! There is no outcome without a successor except `landed` / `done` and `abandoned(reason, by)`.
 
 use crate::ledger::model::{
-    AttemptDetails, CheckDetails, FailureClass, ItemDetails, ItemKind, ItemState, LandingDetails,
-    LedgerError, OrderDetails, Outcome, RefusalReason, ReviewDetails, SourceTier, WorkItem,
-    UNKNOWN_MAKER,
+    AttemptDetails, CheckDetails, CommitRange, FailureClass, ItemDetails, ItemKind, ItemState,
+    LandingDetails, LedgerError, OrderDetails, Outcome, RefusalReason, ReviewDetails, SourceTier,
+    WorkItem, UNKNOWN_MAKER,
 };
 
 /// Normalized trigger key indexing [`SUCCESSOR_TABLE`].
@@ -40,6 +40,8 @@ pub enum RuleTrigger {
     LandingRefusedCheckFailed,
     LandingRefusedPolicy,
     LandingRefusedEmptyRepo,
+    LandingReplayed,
+    LandingReplayedChanged,
     LandingAbandoned,
 }
 
@@ -73,6 +75,8 @@ impl RuleTrigger {
         RuleTrigger::LandingRefusedCheckFailed,
         RuleTrigger::LandingRefusedPolicy,
         RuleTrigger::LandingRefusedEmptyRepo,
+        RuleTrigger::LandingReplayed,
+        RuleTrigger::LandingReplayedChanged,
         RuleTrigger::LandingAbandoned,
     ];
 }
@@ -114,6 +118,10 @@ pub enum SuccessorAction {
     RetryLanding,
     /// Create a seed `Attempt` to commit a signed first commit on an empty repository.
     SeedEmptyRepoAttempt,
+    /// An unchanged replay keeps its verdict: `Check` the new tip.
+    CheckReplayed,
+    /// A replay that changed something is a new range: `Review` it.
+    ReviewReplayed,
 }
 
 impl SuccessorAction {
@@ -133,7 +141,9 @@ impl SuccessorAction {
             | SuccessorAction::ReleaseDependents
             | SuccessorAction::LandSliceAndReleaseDependents => None,
             SuccessorAction::SupersededByNamedSlices => Some(ItemKind::Slice),
-            SuccessorAction::CreateReview | SuccessorAction::RetryReview => Some(ItemKind::Review),
+            SuccessorAction::CreateReview
+            | SuccessorAction::RetryReview
+            | SuccessorAction::ReviewReplayed => Some(ItemKind::Review),
             SuccessorAction::RetrySameAttempt
             | SuccessorAction::RetryAttemptIncrementStreak
             | SuccessorAction::EscalateStrongerAttempt
@@ -141,7 +151,7 @@ impl SuccessorAction {
             | SuccessorAction::RepairAttemptWithLog
             | SuccessorAction::SeedEmptyRepoAttempt => Some(ItemKind::Attempt),
             SuccessorAction::ReplanSliceSmaller => Some(ItemKind::Order),
-            SuccessorAction::CreateCheck => Some(ItemKind::Check),
+            SuccessorAction::CreateCheck | SuccessorAction::CheckReplayed => Some(ItemKind::Check),
             SuccessorAction::CreateLanding
             | SuccessorAction::WatchQueuedLanding
             | SuccessorAction::RetryLanding => Some(ItemKind::Landing),
@@ -391,6 +401,22 @@ pub const SUCCESSOR_TABLE: &[SuccessorRule] = &[
         successor_label: "seed attempt for signed first commit on empty repo",
     },
     SuccessorRule {
+        id: "landing-replayed",
+        kind: ItemKind::Landing,
+        trigger: RuleTrigger::LandingReplayed,
+        outcome_label: "replayed(unchanged)",
+        action: SuccessorAction::CheckReplayed,
+        successor_label: "check of the replayed tip (the verdict carries over)",
+    },
+    SuccessorRule {
+        id: "landing-replayed-changed",
+        kind: ItemKind::Landing,
+        trigger: RuleTrigger::LandingReplayedChanged,
+        outcome_label: "replayed(changed)",
+        action: SuccessorAction::ReviewReplayed,
+        successor_label: "review of the replayed range (then check)",
+    },
+    SuccessorRule {
         id: "landing-abandoned",
         kind: ItemKind::Landing,
         trigger: RuleTrigger::LandingAbandoned,
@@ -547,6 +573,11 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             }
             Ok(RuleTrigger::LandingQueued)
         }
+        (ItemKind::Landing, Outcome::Replayed { identical, .. }) => Ok(if *identical {
+            RuleTrigger::LandingReplayed
+        } else {
+            RuleTrigger::LandingReplayedChanged
+        }),
         (ItemKind::Landing, Outcome::Refused { reason, .. }) => match reason {
             RefusalReason::Transport => Ok(RuleTrigger::LandingRefusedTransport),
             RefusalReason::Conflict => Ok(RuleTrigger::LandingRefusedConflict),
@@ -810,6 +841,7 @@ pub fn build_single_successor(
                     review_id: Some(item.id.clone()),
                     suite: "default".to_string(),
                     first_push: rev.first_push,
+                    replayed_from: None,
                 }),
             ))
         }
@@ -870,6 +902,54 @@ pub fn build_single_successor(
             ))
         }
 
+        SuccessorAction::CheckReplayed | SuccessorAction::ReviewReplayed => {
+            let prev = match &item.details {
+                ItemDetails::Landing(l) => l,
+                _ => return None,
+            };
+            let Outcome::Replayed {
+                base_commit,
+                commit_id,
+                ..
+            } = outcome
+            else {
+                return None;
+            };
+            Some(if rule.action == SuccessorAction::CheckReplayed {
+                base(
+                    ItemKind::Check,
+                    ItemDetails::Check(CheckDetails {
+                        commit_id: commit_id.clone(),
+                        commit_ref: None,
+                        base_commit: Some(base_commit.clone()),
+                        review_id: prev.review_id.clone(),
+                        suite: "default".to_string(),
+                        first_push: false,
+                        replayed_from: Some(CommitRange {
+                            base_commit: prev.base_commit.clone().unwrap_or_default(),
+                            tip_commit: prev.commit_id.clone(),
+                        }),
+                    }),
+                )
+            } else {
+                // Who built it is taken from the review of the range it replaces.
+                base(
+                    ItemKind::Review,
+                    ItemDetails::Review(ReviewDetails {
+                        base_commit: base_commit.clone(),
+                        tip_commit: commit_id.clone(),
+                        commit_ref: None,
+                        builder_maker: None,
+                        builder_session: None,
+                        reviewer: None,
+                        reviewer_maker: None,
+                        repair_round: 0,
+                        first_push: false,
+                    }),
+                )
+            })
+        }
+
         SuccessorAction::CreateLanding => {
             let chk = match &item.details {
                 ItemDetails::Check(c) => c,
@@ -886,6 +966,7 @@ pub fn build_single_successor(
                     target_branch: "main".to_string(),
                     queue_ref: None,
                     first_push: chk.first_push,
+                    replayed_from: chk.replayed_from.clone(),
                 }),
             ))
         }
@@ -942,6 +1023,7 @@ pub fn build_single_successor(
                     target_branch: prev.target_branch.clone(),
                     queue_ref: Some(queue_ref),
                     first_push: prev.first_push,
+                    replayed_from: prev.replayed_from.clone(),
                 }),
             ))
         }
@@ -962,6 +1044,7 @@ pub fn build_single_successor(
                     target_branch: prev.target_branch.clone(),
                     queue_ref: None,
                     first_push: prev.first_push,
+                    replayed_from: prev.replayed_from.clone(),
                 }),
             ))
         }

@@ -63,13 +63,19 @@ claude_session() {
 
 # The bare repository that keeps every built commit under refs/cida/ (never a forge).
 keep_repo() {
+  [ ! -d "$KEEP" ] || return 0
   mkdir -p "$(dirname "$KEEP")"
-  [ -d "$KEEP" ] || git init -q --bare "$KEEP"
+  # Made aside and moved into place: two jobs starting at once never see half a repository.
+  git init -q --bare "$KEEP.new.$$"
+  mv -T "$KEEP.new.$$" "$KEEP" 2> /dev/null || rm -rf "$KEEP.new.$$"
+  [ -d "$KEEP" ]
 }
 
 # fresh_checkout <dir> <commit>: a new clone of the kept commits, detached at exactly <commit>.
 fresh_checkout() {
   git init -q "$1" &&
+    # No collection in the background: it would still be writing when the checkout is removed.
+    git -C "$1" config gc.auto 0 && git -C "$1" config maintenance.auto false &&
     git -C "$1" fetch -q "$KEEP" '+refs/cida/*:refs/cida/*' &&
     git -C "$1" -c advice.detachedHead=false checkout -q --detach "$2" &&
     [ "$(git -C "$1" rev-parse HEAD)" = "$2" ]
@@ -156,9 +162,10 @@ main_ci() {
   return 2
 }
 
+# Cleaning up never changes a job's verdict: a failing command in an EXIT trap would.
 remove_tree() {
   chmod -R u+w "$1" 2>/dev/null || true
-  rm -rf "$1"
+  rm -rf "$1" || echo "cida: could not remove $1" >&2
 }
 
 mkdir -p "$LOGS"

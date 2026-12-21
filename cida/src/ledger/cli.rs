@@ -13,7 +13,7 @@ use std::path::PathBuf;
 const USAGE: &str = "\
 usage: cida ledger <subcommand> [options]
   add-order --repo <org/repo> [--title <text>] [--id <id>] [--require-other-maker] [--state-dir <dir>] [--json]
-  add-slice --repo <org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
+  add-slice --repo <org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--path <dir-or-file>]... [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
   show <item-id> [--state-dir <dir>] [--json]
   list [--state <waiting|ready|running|held|terminal>] [--kind <order|slice|attempt|review|check|landing>] [--repo <org/repo>] [--order <order-id>] [--state-dir <dir>] [--json]
   why <item-id> [--state-dir <dir>] [--json]
@@ -170,6 +170,7 @@ fn cmd_add_slice(args: &[String]) -> i32 {
     let mut order_id = None;
     let mut brief = None;
     let mut prereqs: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     let mut base_commit = None;
     let mut zone = None;
     let mut work_kind = None;
@@ -205,6 +206,10 @@ fn cmd_add_slice(args: &[String]) -> i32 {
                         }
                     }
                 }
+                Err(c) => return c,
+            },
+            "--path" => match next_val(args, &mut i, "--path") {
+                Ok(v) => paths.push(v),
                 Err(c) => return c,
             },
             "--base" => match next_val(args, &mut i, "--base") {
@@ -249,7 +254,7 @@ fn cmd_add_slice(args: &[String]) -> i32 {
     };
     let title = title.unwrap_or_else(|| format!("slice for {repo}"));
     let ledger = open_ledger(state_dir);
-    match ledger.add_slice(
+    match ledger.add_slice_on(
         &repo,
         &title,
         order_id.as_deref(),
@@ -258,6 +263,7 @@ fn cmd_add_slice(args: &[String]) -> i32 {
         base_commit.as_deref(),
         explicit_id.as_deref(),
         SliceClass { zone, work_kind },
+        &paths,
         current_epoch(),
     ) {
         Ok(item) => {

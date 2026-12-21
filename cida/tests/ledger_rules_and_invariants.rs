@@ -1001,6 +1001,31 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
         covered.insert(res.rule_id);
     }
 
+    // 30 and 31. landing replayed on a moved main -> check again, or review again if it changed
+    for (identical, rule, kind) in [
+        (true, "landing-replayed", ItemKind::Check),
+        (false, "landing-replayed-changed", ItemKind::Review),
+    ] {
+        let dir = temp_dir(&format!("row-{rule}"));
+        let ledger = Ledger::open(&dir);
+        let (_ord, slc, lnd) = setup_landing(&ledger, "base1", "tip1");
+        ledger.allow_rewrite(&slc, 109).unwrap();
+        let res = ledger
+            .record_outcome(
+                &lnd,
+                Outcome::Replayed {
+                    base_commit: "base2".into(),
+                    commit_id: "tip2".into(),
+                    identical,
+                },
+                110,
+            )
+            .unwrap();
+        assert_eq!(res.rule_id, rule);
+        assert_eq!(res.created[0].kind, kind);
+        covered.insert(res.rule_id);
+    }
+
     // Verify EVERY SINGLE ROW of SUCCESSOR_TABLE was executed above.
     for row in SUCCESSOR_TABLE {
         assert!(

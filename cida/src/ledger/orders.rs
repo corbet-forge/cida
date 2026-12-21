@@ -266,6 +266,13 @@ pub fn take_over(
             continue;
         };
         let before = slice.clone();
+        if let (ItemDetails::Slice(sd), ItemDetails::Slice(was)) =
+            (&mut slice.details, &old.details)
+        {
+            if sd.paths.is_empty() {
+                sd.paths = was.paths.clone();
+            }
+        }
         if let (None, Some(order_id)) = (&slice.order_id, &old.order_id) {
             slice.order_id = Some(order_id.clone());
             if let Some(mut order) = state.items.get(order_id).cloned() {

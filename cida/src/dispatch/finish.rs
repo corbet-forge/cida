@@ -157,6 +157,9 @@ impl Dispatcher {
         let peak_kib = cgroup_peak
             .or_else(|| payload.and_then(|p| p.peak_kib).filter(|&k| k > 0))
             .or_else(|| done.vm_hwm_kib.filter(|&k| k > 0));
+        // A job stopped for its size left no peak of its own: what was seen of it is the peak.
+        let stopped = job.stopped_for.as_ref().filter(|_| done.exit_code != 0);
+        let peak_kib = peak_kib.max(stopped.map(|_| job.seen_kib));
 
         // "held": the executor refuses to run this item at all. That is no attempt and no verdict.
         if let Some(refusal) =
@@ -181,6 +184,7 @@ impl Dispatcher {
             return Ok(());
         }
         let outcome = match (&done.wait_error, &payload_res) {
+            _ if stopped.is_some() => stopped.map(|why| stopped_outcome(&item, why)),
             (Some(error), _) => unjudged(&item, error, &exec),
             (None, Err(error)) => unjudged(&item, error, &exec),
             (None, Ok(_)) => match resolve_execution_outcome(
@@ -203,6 +207,17 @@ impl Dispatcher {
         let Some(outcome) = self.verified(job, &item, &exec, outcome) else {
             return Err(NotStored);
         };
+        // What our builder made from the target's main is ours to replay when main moves. A
+        // repair keeps what its slice already says: it starts from commits that were there.
+        if let (ItemDetails::Attempt(attempt), Outcome::Passed { .. }, Some(slice_id)) =
+            (&item.details, &outcome, &item.slice_id)
+        {
+            if attempt.start_commit.is_none() {
+                if let Err(e) = self.ledger.allow_rewrite(slice_id, now_epoch()) {
+                    eprintln!("cida run: cannot mark {slice_id} as ours: {e}");
+                }
+            }
+        }
         if let (ItemKind::Check, Some(suite)) = (job.kind, payload.and_then(|p| p.suite.as_ref())) {
             if let Err(e) = self.ledger.set_check_suite(&id, suite, now_epoch()) {
                 eprintln!("cida run: cannot record the suite of {id}: {e}");
@@ -297,7 +312,21 @@ impl Dispatcher {
         exec: &KindExecutor,
         outcome: Outcome,
     ) -> Option<Outcome> {
+        let slice = item
+            .slice_id
+            .as_deref()
+            .and_then(|id| self.ledger.get(id).ok().flatten());
+        let may_rewrite = matches!(
+            slice.map(|s| s.details),
+            Some(ItemDetails::Slice(sd)) if sd.may_rewrite
+        );
         match (&item.details, outcome) {
+            (ItemDetails::Landing(_), Outcome::Replayed { .. }) if !may_rewrite => {
+                Some(Outcome::Refused {
+                    reason: RefusalReason::Conflict,
+                    log: "main moved, and these commits are not ours to rewrite".to_string(),
+                })
+            }
             (ItemDetails::Landing(landing), outcome) => {
                 let Some(landed) = &exec.landed else {
                     return Some(outcome);
@@ -466,7 +495,7 @@ impl Dispatcher {
     }
 }
 
-fn event(
+pub(super) fn event(
     code: &str,
     item: &str,
     kind: ItemKind,
@@ -514,6 +543,19 @@ fn check_not_run(
             .and_then(|p| p.reason.clone())
             .unwrap_or_else(|| "transport failure".to_string())
     })
+}
+
+/// A job this engine stopped for its size was an attempt, retried as it was.
+fn stopped_outcome(item: &WorkItem, why: &str) -> Outcome {
+    let reason = why.to_string();
+    if item.kind == ItemKind::Review {
+        Outcome::Invalid { reason }
+    } else {
+        Outcome::Failed {
+            class: FailureClass::Transport,
+            reason,
+        }
+    }
 }
 
 /// The outcome of a job whose result cannot be read or understood.

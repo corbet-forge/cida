@@ -87,6 +87,11 @@ impl H {
             };
             t += &format!("[executors.{k}]\nzones = [{zones}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
             if *k == "order" {
+                // An order has no zone of its own.
+                t = t.replace(
+                    "[executors.order]\nzones = [\"private\"]",
+                    "[executors.order]\nzones = [\"unzoned\"]",
+                );
                 t += "max_slices = 3\n";
             }
         }
@@ -256,7 +261,7 @@ fn the_planner_runs_again_only_when_its_slices_change() {
         st.ticks,
         st.faults
     );
-    assert!(h.n("runs-order") <= 2);
+    assert!((1..=2).contains(&h.n("runs-order")));
 }
 #[test]
 fn an_unknown_outcome_word_is_a_failed_attempt_that_counts() {
@@ -943,4 +948,163 @@ fn an_executor_that_cannot_be_bounded_is_refused() {
         let refused = ExecutorConfig::load(&c).unwrap_err().to_string();
         assert!(refused.contains(wanted), "{kind}: {refused}");
     }
+}
+
+impl H {
+    /// Run with scopes, so that jobs are armed: a `systemd-run` that makes a fake cgroup of 1 GiB
+    /// named after the unit, says the job is in it, and runs what follows `--`.
+    fn run_scoped(&self, cfg: &Path, ticks: u64) -> DispatchStats {
+        let launcher = self.p("bin/systemd-run");
+        let script = r#"#!/usr/bin/env bash
+R=ROOT
+for a in "$@"; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+mkdir -p $R/cg/$unit
+cp $R/cg/x/memory.current $R/cg/x/memory.max $R/cg/$unit/
+printf 'anon 1073741824\nshmem 0\n' > $R/cg/$unit/memory.stat
+printf '0::/%s\n' $unit > $R/proc/self/cgroup
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"#;
+        fs::write(
+            &launcher,
+            script.replace("ROOT", &self.root.display().to_string()),
+        )
+        .unwrap();
+        test_exe::make_executable(&launcher);
+        // Enough of `systemctl` for `admit enter` to believe it: the unit has an invocation id.
+        let manager = self.p("bin/systemctl");
+        fs::write(
+            &manager,
+            "#!/usr/bin/env bash\ncase \"$2 $5\" in 'show InvocationID') echo 1 ;; 'show ControlGroup') echo \"/$3\" ;; 'show '*) echo ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        test_exe::make_executable(&manager);
+        Dispatcher::new(DispatchOptions {
+            config: ExecutorConfig::load(cfg).unwrap(),
+            ledger_dir: self.p("ledger"),
+            state_dir: self.p("state"),
+            proc_root: self.p("proc"),
+            cgroup_root: self.p("cg"),
+            systemd_run: launcher.display().to_string(),
+            systemctl: manager.display().to_string(),
+            current_exe: PathBuf::from(env!("CARGO_BIN_EXE_cida")),
+            use_systemd: true,
+            admit_settings: Settings {
+                stop_over_reservation: true,
+                ..Settings::default()
+            },
+            until_idle: true,
+            max_ticks: Some(ticks),
+            tick_override_ms: Some(50),
+            holder_prefix: "t".into(),
+            test_stall_ready: false,
+        })
+        .run()
+        .unwrap()
+    }
+    fn events(&self) -> String {
+        fs::read_to_string(self.p("state/events.jsonl")).unwrap_or_default()
+    }
+}
+
+/// Shell that reads pages back from swap, fast, for `$1` rounds of a tenth of a second.
+const SWAPPING: &str = r#"swapping() { for i in $(seq 1 $1); do printf 'pswpin %s\npswpout 0\nworkingset_refault_anon %s\n' $((i * 100000)) $i > $R/proc/v; mv $R/proc/v $R/proc/vmstat; sleep 0.1; done; }
+"#;
+
+/// Over its declared size with swap busy, but memory to spare: noted, not stopped.
+#[test]
+fn a_job_over_its_size_is_left_alone_while_memory_has_room() {
+    let h = H::new("size-room");
+    h.slice("o/r");
+    let build = format!("{SWAPPING}swapping 30\n{PASS}");
+    let c = h.cfg(
+        "pressure_window_secs = 1\npressure_windows = 1",
+        &[("attempt", &build, 30)],
+    );
+    let st = h.run_scoped(&c, 100);
+    let state = h.l().snapshot().unwrap();
+    assert!(
+        state
+            .items
+            .values()
+            .any(|i| matches!(i.outcome, Some(Outcome::Passed { .. }))),
+        "{st:?} {}",
+        h.events()
+    );
+    assert_eq!(h.events().matches("over_declared_size").count(), 1);
+    assert_eq!(h.events().matches("stopped_over_size").count(), 0);
+}
+
+/// Over its size and memory short: its scope is stopped, and it was an attempt.
+#[test]
+fn a_job_over_its_size_is_stopped_when_memory_is_short() {
+    let h = H::new("size-short");
+    let s = h.slice("o/r");
+    let build = format!(
+        "{SWAPPING}printf 'MemTotal: 67108864 kB\\nMemAvailable: 1048576 kB\\n' > $R/proc/m; mv $R/proc/m $R/proc/meminfo\nswapping 200\necho survived >> $R/survived"
+    );
+    let c = h.cfg(
+        "pressure_window_secs = 1\npressure_windows = 1\nretry_wait_secs = 600",
+        &[("attempt", &build, 30)],
+    );
+    let st = h.run_scoped(&c, 120);
+    let state = h.l().snapshot().unwrap();
+    assert!(
+        state.items.values().any(|i| matches!(
+            &i.outcome,
+            Some(Outcome::Failed { class: FailureClass::Transport, reason })
+                if reason.contains("memory was short") && reason.contains("1024 MiB")
+        )),
+        "{st:?} {}",
+        h.events()
+    );
+    assert_eq!((h.n("survived"), h.rounds(&s.id)), (0, 1));
+    assert_eq!(h.events().matches("stopped_over_size").count(), 1);
+}
+
+/// The later of two slices on the same paths starts from the main that holds the earlier one.
+#[test]
+fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {
+    let h = H::new("paths");
+    let on_src = || {
+        h.l()
+            .add_slice_on(
+                "o/r",
+                "t",
+                None,
+                None,
+                &[],
+                Some("b0"),
+                None,
+                CLASS,
+                &["src".to_string()],
+                1,
+            )
+            .unwrap()
+    };
+    let (first, second) = (on_src(), on_src());
+    let note = |what: &str| format!("echo \"$CIDA_ITEM_SLICE_ID {what}\" >> $R/order\n");
+    let build = format!("{}sleep 0.3\n{PASS}", note("build"));
+    let land = note("land");
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", &build, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", &land, 30),
+        ],
+    );
+    h.run(&c, 200);
+    let order = fs::read_to_string(h.p("order")).unwrap();
+    assert_eq!(
+        order.lines().collect::<Vec<_>>(),
+        [
+            format!("{} build", first.id),
+            format!("{} land", first.id),
+            format!("{} build", second.id),
+            format!("{} land", second.id),
+        ]
+    );
 }

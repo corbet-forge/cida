@@ -80,6 +80,17 @@ The token never is in an environment: `cida run` refuses `CIDA_FORGE_TOKEN` and 
 stdin. It is no wall against code the builder runs: that can run the same command, `git credential
 fill` and whatever else the account can.
 
+What it publishes is the reviewed range and nothing below it: main must hold the range's
+base already.
+
+When main moved and no longer is part of the checked commit, `landing.sh` publishes nothing. For
+commits of our own builder (`CIDA_ITEM_MAY_REWRITE=1`) without a merge among them it rebases them
+on the new main, keeps the result under `refs/cida/replays/`, and reports
+`outcome = "replayed"` with `base_commit` (the new main), `commit_id` and `identical`
+(`yes` when every commit's author, date, message and changed lines, context included, are what
+they were). The rebase signs as the account's git configuration says; an unsigned result is
+refused. Anything else is a `conflict`.
+
 ## Who may review
 
 Independence is judged by the session. Builder and reviewer each report a session id; a review
