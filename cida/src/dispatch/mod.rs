@@ -1483,6 +1483,12 @@ fn spawn_job_watcher(
                 let pid = child.id();
                 let mut poll_count: u32 = 0;
                 let status = loop {
+                    // Whether it has ended comes first: a job that finished is not killed.
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => {}
+                        Err(e) => break Err(e),
+                    }
                     if kill_flag.load(Ordering::Acquire) {
                         record.stop(&systemctl);
                         if let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
@@ -1497,11 +1503,7 @@ fn spawn_job_watcher(
                         }
                     }
                     poll_count = poll_count.wrapping_add(1);
-                    match child.try_wait() {
-                        Ok(Some(status)) => break Ok(status),
-                        Ok(None) => thread::sleep(Duration::from_millis(25)),
-                        Err(e) => break Err(e),
-                    }
+                    thread::sleep(Duration::from_millis(25));
                 };
                 match status {
                     Ok(status) => done.exit_code = exit_status_code(status),
@@ -1509,7 +1511,7 @@ fn spawn_job_watcher(
                 }
             }
             Watched::Adopted { record, systemctl } => loop {
-                if kill_flag.load(Ordering::Acquire) {
+                if kill_flag.load(Ordering::Acquire) && record.exit_code().is_none() {
                     record.stop(&systemctl);
                     done.exit_code = 137;
                     break;

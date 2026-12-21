@@ -1641,3 +1641,29 @@ fn a_kept_question_without_an_answer_is_asked_again_and_drops_nothing() {
         "{attempts:?}"
     );
 }
+
+#[test]
+fn a_result_written_before_the_limit_struck_counts() {
+    let h = Harness::new("late-cleanup");
+    let attempt = h.write_script(
+        "slow.sh",
+        "#!/usr/bin/env bash\necho '{\"outcome\":\"passed\",\"commit_id\":\"c1\",\"builder\":\"sh\",\"builder_maker\":\"m\"}' > \"$CIDA_RESULT_FILE\"\nsleep 6\n",
+    );
+    let cfg = ExecutorConfig::from_toml_str(&format!(
+        "[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\ntimeout_secs = 1\n",
+        attempt.display()
+    ))
+    .expect("config");
+    h.ledger()
+        .add_slice("org/repo", "s", None, None, &[], None, None, CLASS, 1000)
+        .expect("slice");
+    Dispatcher::new(h.base_opts(cfg)).run().expect("run");
+    let attempts = h
+        .ledger()
+        .list(None, Some(ItemKind::Attempt), None, None)
+        .expect("list");
+    assert!(
+        matches!(attempts[0].outcome, Some(Outcome::Passed { .. })),
+        "{attempts:?}"
+    );
+}

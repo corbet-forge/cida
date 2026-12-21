@@ -32,9 +32,9 @@ if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
   [ "$rc" -le 1 ] || transport "the declared checks could not run (exit $rc), see $log"
 else
   command=${CIDA_CHECK_CMD:-cargo test}
-  suite="nothing declared: $command"
+  suite="no CI declared; ran $command"
   export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target-check/$REPO}
-  (cd "$dir/repo" && bash -c "$command" < /dev/null) >> "$log" 2>&1 || rc=$?
+  (without_logins && cd "$dir/repo" && bash -c "$command" < /dev/null) >> "$log" 2>&1 || rc=$?
 fi
 echo "check exited $rc ($suite)" >> "$log"
 [ "$rc" -eq 0 ] && result outcome green suite "$suite"

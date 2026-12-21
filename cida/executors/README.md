@@ -68,10 +68,13 @@ not recorded as passed. No script waits before reporting a failure: the engine s
 A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. A landing publishes exactly the checked commit, and only while main's
-own CI is green at exactly main's current commit. Red, pending, no answer, a redirect, an answer
-without that commit's state, or no check reported: it waits, is asked again without end with
-growing waits, and says which of these it is. A repository with no checks declares that itself
-(`.ci/jobs.json` with `"jobs": {}`). Work marked as repairing a commit (`CIDA_ITEM_REPAIRS`) lands
+own CI lets it: red, pending, no answer, a redirect, another commit's answer, an answer without a
+state, or declared CI with no check reported all wait, are asked again without end with growing
+waits, and say which it is. Where main's commit declares no CI (no `.ci/ccid.toml` or
+`.ci/jobs.json`, or `"jobs": {}`) and none is reported, the piece's own check is enough, and the
+check's `suite` in the ledger says "no CI declared". Without a token the forge is asked
+anonymously; a private repository then waits ("main's checks cannot be read without a login").
+Work marked as repairing a commit (`CIDA_ITEM_REPAIRS`) lands
 on exactly that commit while it is red. `CIDA_FORGE_API_URL` names the forge's own address when
 `CIDA_FORGE_URL` is only a pointer to it.
 
@@ -123,3 +126,10 @@ would, and there is none yet.
 
 After the session no git runs inside the builder's checkout: the commit is fetched by its id into
 a repository of the engine's own, where ancestry, signatures and the state of the files are read.
+
+## Logins and sessions
+
+The landing pushes with the account's own git login. Sessions, and the check command, run with a
+git configuration of their own (identity and signing only): no credential helper, no prompt, no
+ssh, and the tool rules refuse `git push`. Code that a builder writes and runs can still read the
+account's files; only a sandbox around the session (lane "cids") closes that.

@@ -748,7 +748,16 @@ pub fn resolve_execution_outcome(
     measured_peak_kib: Option<u64>,
 ) -> Result<Outcome, String> {
     let mut unknown_word = None;
-    let mapped = if timed_out {
+    // A complete, valid result counts first, then the exit status, and only then the limit: a job
+    // that said what it found and was then stopped over its clean-up has still found it.
+    let said = payload
+        .and_then(|p| p.outcome.as_deref())
+        .and_then(|raw| word_outcome(exec, raw, payload))
+        .filter(|m| m.fits(item.kind));
+    let over_limit = timed_out && said.is_none() && exit_code != 0;
+    let mapped = if let (true, Some(word)) = (timed_out, said) {
+        word
+    } else if over_limit {
         match &exec.on_timeout {
             Some(spec) => MappedOutcome::parse(spec)?,
             None => default_timeout_mapping(item.kind),
@@ -795,7 +804,7 @@ pub fn resolve_execution_outcome(
     let reason_text = || -> String {
         if let Some(word) = &unknown_word {
             word.clone()
-        } else if timed_out {
+        } else if over_limit {
             format!("timed out after {}s", exec.timeout_secs)
         } else {
             payload

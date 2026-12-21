@@ -293,7 +293,7 @@ impl Dispatcher {
             return Ok(());
         }
 
-        if let Some(reason) = check_not_run(&item, done, &payload_res) {
+        if let Some(reason) = check_not_run(&item, &exec, done, &payload_res) {
             self.check_again(job, &item, &reason);
             return Ok(());
         }
@@ -642,10 +642,11 @@ pub(super) fn event(
 /// Why this check gave no verdict about the commit, if it gave none.
 fn check_not_run(
     item: &WorkItem,
+    exec: &KindExecutor,
     done: &JobCompletion,
     payload: &Result<Option<ResultPayload>, String>,
 ) -> Option<String> {
-    if item.kind != ItemKind::Check || done.timed_out {
+    if item.kind != ItemKind::Check {
         return None;
     }
     let payload = match payload {
@@ -653,6 +654,10 @@ fn check_not_run(
         Err(error) => return Some(error.clone()),
     };
     let word = payload.and_then(|p| p.outcome.as_deref());
+    // A check over its limit that said nothing judged nothing.
+    if done.timed_out && word.is_none() && done.exit_code != 0 && exec.on_timeout.is_none() {
+        return Some("over its time limit without a result".to_string());
+    }
     let transport = word == Some("failed")
         && payload.and_then(|p| p.class.as_deref()) == Some("transport")
         || word.is_none() && done.exit_code == 75;

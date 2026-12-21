@@ -48,12 +48,30 @@ zone_gate() {
   esac
 }
 
+# without_logins: for a subshell that runs a session or code a session wrote. Git there keeps the
+# identity and the signing and knows no credential helper, no prompt and no ssh, so that a push or a
+# `git credential` finds no login. It does not stop code that goes and reads the account's files.
+without_logins() {
+  local file key value
+  mkdir -p "$WORK_ROOT"
+  file=$(mktemp "$WORK_ROOT/gitconfig.XXXXXX")
+  for key in user.name user.email user.signingkey commit.gpgsign gpg.format gpg.program \
+    gpg.ssh.program gpg.ssh.allowedsignersfile; do
+    value=$(cd "$WORK_ROOT" && git config --get "$key") || continue
+    git config --file "$file" "$key" "$value"
+  done
+  export GIT_CONFIG_GLOBAL=$file GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GIT_SSH_COMMAND=/bin/false
+  unset GH_TOKEN GITHUB_TOKEN FORGEJO_TOKEN GITEA_TOKEN
+}
+
 # claude_session <dir> <prompt-file> <out.json> <err> <args...>: one new headless session in <dir>.
 # A session started from inside another Claude Code session must not inherit its identity.
 claude_session() {
   local dir=$1 prompt=$2 out=$3 err=$4
   shift 4
   (
+    without_logins
     cd "$dir"
     unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT \
       CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS CLAUDE_EFFORT
@@ -101,14 +119,15 @@ contained() {
   return 1
 }
 
-# main_ci <sha>: is main's own CI green at exactly this commit? 0 green, 1 red, 2 anything else;
-# ci_why says which. Only a clearly understood success is green.
-#   CIDA_MAIN_CI_CMD    shell command that answers it (0 green, 1 red), given CIDA_ITEM_REPO and
-#                       CIDA_MAIN_COMMIT
+# main_ci <sha> <repository holding it>: may something land on top of this commit of main? 0 yes,
+# 1 it is red, 2 wait; ci_why says which. Where the commit declares CI (.ci/ccid.toml or
+# .ci/jobs.json with jobs) only an understood success is green; where it declares none and none is
+# reported, the piece's own check is enough.
+#   CIDA_MAIN_CI_CMD    shell command that answers it instead (0 green, 1 red), given CIDA_ITEM_REPO
+#                       and CIDA_MAIN_COMMIT
 #   CIDA_FORGE_API_URL  the forge's own address for questions (default: CIDA_FORGE_URL); a redirect
-#                       is refused, the token goes to this host only
-# A repository with no checks says so in its own declaration: .ci/jobs.json with "jobs": {}.
-# A forge that is a directory has no CI.
+#                       is refused, a token goes to this host only
+# Without a token the forge is asked anonymously. A forge that is a directory has no CI.
 main_ci() {
   local rc=0 out body code moved state count api
   ci_why=
@@ -127,7 +146,7 @@ main_ci() {
     http://* | https://*) ;;
     *) ci_why="has a CI status that cannot be asked at '$api'"; return 2 ;;
   esac
-  # The token goes in on stdin, never on a command line.
+  # The token, where there is one, goes in on stdin, never on a command line.
   out=$(if [ -n "$forge_token" ]; then printf 'header = "Authorization: token %s"\n' "$forge_token"; fi |
     curl -q --config - -sS -m 30 -w '\n%{http_code} %{redirect_url}' \
       "${api%/}/api/v1/repos/$REPO/commits/$1/status") || {
@@ -139,6 +158,13 @@ main_ci() {
   case $code in
     200) ;;
     3*) ci_why="has a CI status behind a redirect to ${moved:-elsewhere}; name the forge's own address"; return 2 ;;
+    401 | 403 | 404)
+      if [ -z "$forge_token" ]; then
+        ci_why="cannot be judged: main's checks cannot be read without a login (HTTP $code)"
+      else
+        ci_why="has a CI status answered with HTTP $code"
+      fi
+      return 2 ;;
     *) ci_why="has a CI status answered with HTTP $code"; return 2 ;;
   esac
   state=$(jq -er --arg sha "$1" 'select(type == "object" and has("state") and .sha == $sha) | .state | strings' \
@@ -146,20 +172,31 @@ main_ci() {
     ci_why="has a CI status answer that is not understood"
     return 2
   }
+  count=$(jq -r '.total_count // empty' <<< "$body")
+  if [ "$count" = 0 ]; then
+    git -C "$2" cat-file -e "$1^{commit}" 2> /dev/null || {
+      ci_why="has no check reported, and its declaration cannot be read"
+      return 2
+    }
+    declares_ci "$2" "$1" || return 0
+    ci_why="declares CI and has no check reported"
+    return 2
+  fi
   case $state in
     success) return 0 ;;
     failure | error) ci_why="is red"; return 1 ;;
   esac
-  count=$(jq -r '.total_count // empty' <<< "$body")
-  if [ "$count" = 0 ]; then
-    if git -C "$KEEP" show "$1:.ci/jobs.json" 2>/dev/null | jq -e '.jobs == {}' > /dev/null 2>&1; then
-      return 0
-    fi
-    ci_why="has no check reported, and the repository does not declare that it has none"
-    return 2
-  fi
   ci_why="has CI in state '${state:-unknown}'"
   return 2
+}
+
+# declares_ci <repository> <commit>: does the commit declare CI jobs? "jobs": {} declares none.
+declares_ci() {
+  if git -C "$1" cat-file -e "$2:.ci/jobs.json" 2> /dev/null; then
+    ! git -C "$1" show "$2:.ci/jobs.json" | jq -e '.jobs == {}' > /dev/null 2>&1
+  else
+    git -C "$1" cat-file -e "$2:.ci/ccid.toml" 2> /dev/null
+  fi
 }
 
 # Cleaning up never changes a job's verdict: a failing command in an EXIT trap would.

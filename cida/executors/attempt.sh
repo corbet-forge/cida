@@ -152,13 +152,15 @@ fi
 # the builder's to write. The commit is fetched by its id into a repository of the engine's own,
 # and everything is read from that.
 own=$dir/own
-head=$(git ls-remote "$clone" HEAD 2> "$dir/own.err" | cut -f1 || true)
+# What reads it does so with an empty configuration, so that no filter, monitor or hook can be named.
+blind() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git "$@"; }
+head=$(blind ls-remote "$clone" HEAD 2> "$dir/own.err" | cut -f1 || true)
 [ -n "$head" ] || build_failure "no commit: $words"
 git init -q "$own"
 git -C "$own" fetch -q --no-tags "$KEEP" '+refs/cida/*:refs/cida/*'
 git -C "$own" fetch -q --no-tags "$url" '+refs/heads/*:refs/remotes/origin/*' 2>> "$dir/own.err" ||
   transport "clone failed: $(tail -n 5 "$dir/own.err")"
-git -C "$own" fetch -q --no-tags "$clone" "$head" 2>> "$dir/own.err" ||
+blind -C "$own" -c core.hooksPath=/dev/null fetch -q --no-tags --no-recurse-submodules "$clone" "$head" 2>> "$dir/own.err" ||
   build_failure "cannot read commit $head from the checkout: $(tail -n 5 "$dir/own.err")"
 if [ -n "$start" ]; then
   new=$(git -C "$own" rev-list --count "$start..$head")
@@ -173,7 +175,7 @@ fi
 printf '/.cida/\n/.cargo-home/\n' >> "$own/.git/info/exclude"
 git -C "$own" update-ref HEAD "$head"
 git -C "$own" read-tree "$head"
-dirty=$(git --git-dir="$own/.git" --work-tree="$clone" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+dirty=$(blind --git-dir="$own/.git" --work-tree="$clone" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
   status --porcelain --ignore-submodules=all | head -n 10 || true)
 [ -z "$dirty" ] || build_failure "working tree not clean: $dirty"
 for c in $(git -C "$own" rev-list "$range"); do
