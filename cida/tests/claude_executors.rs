@@ -56,6 +56,11 @@ if [ "${STANDIN_MODE:-}" = env ]; then
     pid=$(sed 's/.*) . //' "/proc/$pid/stat" | cut -d' ' -f1)
   done
 fi
+# What a session gets when it asks git for the account's login, and when it tries to push.
+if [ "${STANDIN_MODE:-}" = login ]; then
+  printf 'protocol=https\nhost=forge.invalid\n\n' | git credential fill > "$STANDIN_DIR/login.$n" 2>&1 || true
+  git push https://forge.invalid/org/repo.git HEAD:refs/heads/main >> "$STANDIN_DIR/login.$n" 2>&1 || true
+fi
 case ${STANDIN_MODE:-} in
   nocommit)
     echo '{"is_error":false,"result":"I found nothing to do"}'
@@ -1000,12 +1005,15 @@ class H(http.server.BaseHTTPRequestHandler):
             "other": '{"state":"success","sha":"def","total_count":1}',
             "nostate": '{"sha":"abc"}',
             "none": '{"state":"","sha":"abc","total_count":0}',
+            "private": "",
             "page": "<html>hello</html>",
             "moved": "",
             "missing": "",
         }[case]
         if case == "moved": code = 302
-        if case == "missing": code = 404
+        if case == "missing": code = 500
+        if case == "private": code = 404
+        body = body.replace("abc", self.path.split("/")[-2])
         self.send_response(code)
         if code == 302: self.send_header("location", "http://elsewhere.invalid/")
         self.end_headers()
@@ -1026,17 +1034,29 @@ s.serve_forever()
         &mut port,
     )
     .expect("port");
+    // Two commits of a repository: one declares no CI, one does.
+    let repo = rig.root.join("declarations");
+    fs::create_dir_all(&repo).expect("dir");
+    rig.git(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo.join("a"), "a\n");
+    rig.git(&repo, &["add", "-A"]);
+    rig.git(&repo, &["commit", "-qm", "bare"]);
+    let bare = rig.git(&repo, &["rev-parse", "HEAD"]);
+    write(&repo.join(".ci/ccid.toml"), "x\n");
+    rig.git(&repo, &["add", "-A"]);
+    rig.git(&repo, &["commit", "-qm", "declares"]);
+    let declaring = rig.git(&repo, &["rev-parse", "HEAD"]);
     let common = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/common.sh");
     let mut seen = Vec::new();
-    for case in [
-        "green", "red", "pending", "other", "nostate", "none", "page", "moved", "missing",
-    ] {
+    let ask = |case: &str, sha: &str| {
         let out = Command::new("bash")
             .args([
                 "-c",
-                r#". "$0"; rc=0; main_ci abc || rc=$?; echo "$rc $ci_why""#,
+                r#". "$0"; rc=0; main_ci "$1" "$2" || rc=$?; echo "$rc $ci_why""#,
             ])
             .arg(&common)
+            .arg(sha)
+            .arg(&repo)
             .env("CIDA_WORK_ROOT", rig.root.join("work"))
             .env(
                 "CIDA_FORGE_URL",
@@ -1047,11 +1067,16 @@ s.serve_forever()
             .env_remove("CIDA_MAIN_CI_CMD")
             .output()
             .expect("bash");
-        seen.push(format!(
-            "{case} {}",
-            String::from_utf8_lossy(&out.stdout).trim()
-        ));
+        format!("{case} {}", String::from_utf8_lossy(&out.stdout).trim())
+    };
+    for case in [
+        "green", "red", "pending", "other", "nostate", "none", "page", "moved", "missing",
+        "private",
+    ] {
+        seen.push(ask(case, &declaring));
     }
+    seen.push(ask("none", &bare));
+    seen.push(ask("pending", &bare));
     let _ = forge.kill();
     let _ = forge.wait();
     for (line, start) in seen.iter().zip([
@@ -1060,13 +1085,35 @@ s.serve_forever()
         "pending 2 has CI in state 'pending'",
         "other 2 has a CI status answer that is not understood",
         "nostate 2 has a CI status answer that is not understood",
-        "none 2 has no check reported",
+        "none 2 declares CI and has no check reported",
         "page 2 has a CI status answer that is not understood",
         "moved 2 has a CI status behind a redirect to http://elsewhere.invalid/",
-        "missing 2 has a CI status answered with HTTP 404",
+        "missing 2 has a CI status answered with HTTP 500",
+        "private 2 cannot be judged: main's checks cannot be read without a login",
+        "none 0",
+        "pending 2 has CI in state 'pending'",
     ]) {
         assert!(line.starts_with(start), "{seen:#?}");
     }
+}
+
+/// The account has a login for git; a session finds none.
+#[test]
+fn a_session_finds_no_git_login() {
+    let mut rig = Rig::new("login");
+    let config = rig.root.join("gitconfig");
+    let helper =
+        "\n[credential]\n\thelper = \"!f() { echo username=u; echo password=LOGIN-SECRET; }; f\"\n";
+    let text = fs::read_to_string(&config).expect("gitconfig") + helper;
+    fs::write(&config, text).expect("gitconfig");
+    rig.set("STANDIN_MODE", "login");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let seen = fs::read_to_string(rig.root.join("standin/login.1")).expect("tried");
+    assert!(!seen.contains("LOGIN-SECRET"), "a session got the login");
+    assert!(seen.contains("terminal prompts disabled"), "{seen}");
 }
 
 #[test]

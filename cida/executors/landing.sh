@@ -22,15 +22,6 @@ main_now() {
 before=$(main_now) || refused transport "cannot read main of $REPO"
 ! contained "$commit" "$url" || result outcome landed commit_id "$commit"
 
-# Lands only on a green main; a wait, not a fault of this commit. The one exception: work marked as
-# repairing a red commit lands on exactly that commit while it is red.
-if [ -n "$before" ]; then
-  ci=0
-  main_ci "$before" || ci=$?
-  [ "$ci" = 1 ] && [ "${CIDA_ITEM_REPAIRS:-}" = "$before" ] && ci=0
-  [ "$ci" = 0 ] || refused transport "main of $REPO $ci_why at $before; the queue waits"
-fi
-
 mkdir -p "$WORK_ROOT/landing"
 dir=$(mktemp -d "$WORK_ROOT/landing/$ID.XXXXXX")
 log=$LOGS/$(basename "$dir").landing.log
@@ -39,6 +30,15 @@ fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 || refused transport "cannot 
 if [ -n "$before" ]; then
   git -C "$dir/repo" fetch -q "$url" refs/heads/main >> "$log" 2>&1 || refused transport "cannot fetch main of $REPO, see $log"
 fi
+# Lands only on a green main; a wait, not a fault of this commit. The one exception: work marked as
+# repairing a red commit lands on exactly that commit while it is red.
+if [ -n "$before" ]; then
+  ci=0
+  main_ci "$before" "$dir/repo" || ci=$?
+  [ "$ci" = 1 ] && [ "${CIDA_ITEM_REPAIRS:-}" = "$before" ] && ci=0
+  [ "$ci" = 0 ] || refused transport "main of $REPO $ci_why at $before; the queue waits"
+fi
+
 # Only the reviewed range is published: main must hold its base already.
 base=${CIDA_ITEM_BASE_COMMIT:-}
 if [ "$base" = EMPTY ]; then
