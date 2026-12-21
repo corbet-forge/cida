@@ -598,18 +598,26 @@ pub fn build_single_successor(
         | SuccessorAction::SupersededByNamedSlices => None,
 
         SuccessorAction::CreateReview => {
-            let (commit_id, commit_ref, builder_maker) = match outcome {
+            let (commit_id, commit_ref, builder_maker, resolved_base) = match outcome {
                 Outcome::Passed {
                     commit_id,
                     commit_ref,
                     builder_maker,
+                    base_commit,
                     ..
-                } => (commit_id.clone(), commit_ref.clone(), builder_maker.clone()),
+                } => (
+                    commit_id.clone(),
+                    commit_ref.clone(),
+                    builder_maker.clone(),
+                    base_commit.clone(),
+                ),
                 _ => return None,
             };
             let (base_commit, inherited_maker, first_push) = match &item.details {
                 ItemDetails::Attempt(a) => (
-                    a.base_commit.clone().unwrap_or_else(|| "EMPTY".to_string()),
+                    resolved_base
+                        .or_else(|| a.base_commit.clone())
+                        .unwrap_or_else(|| "EMPTY".to_string()),
                     builder_maker.or_else(|| a.builder_maker.clone()),
                     a.seed_empty_repo,
                 ),
@@ -644,6 +652,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit: prev.base_commit.clone(),
+                    start_commit: prev.start_commit.clone(),
                     commit_id: None,
                     commit_ref: None,
                     attached_review: prev.attached_review.clone(),
@@ -668,6 +677,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit: prev.base_commit.clone(),
+                    start_commit: prev.start_commit.clone(),
                     commit_id: None,
                     commit_ref: None,
                     attached_review: prev.attached_review.clone(),
@@ -692,6 +702,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit: prev.base_commit.clone(),
+                    start_commit: prev.start_commit.clone(),
                     commit_id: None,
                     commit_ref: None,
                     attached_review: prev.attached_review.clone(),
@@ -738,9 +749,13 @@ pub fn build_single_successor(
                 Outcome::Fix { feedback, .. } => feedback.clone(),
                 _ => String::new(),
             };
-            let (base_commit, seed_empty_repo) = match &item.details {
-                ItemDetails::Review(r) => (Some(r.base_commit.clone()), r.first_push),
-                _ => (None, false),
+            let (base_commit, start_commit, seed_empty_repo) = match &item.details {
+                ItemDetails::Review(r) => (
+                    Some(r.base_commit.clone()),
+                    Some(r.tip_commit.clone()),
+                    r.first_push,
+                ),
+                _ => (None, None, false),
             };
             let attached = if feedback.is_empty() {
                 item.id.clone()
@@ -756,6 +771,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit,
+                    start_commit,
                     commit_id: None,
                     commit_ref: None,
                     attached_review: Some(attached),
@@ -812,10 +828,18 @@ pub fn build_single_successor(
                 Outcome::Refused { reason, log } => format!("{}: {log}", reason.as_str()),
                 _ => String::new(),
             };
-            let (base_commit, seed_empty_repo) = match &item.details {
-                ItemDetails::Check(c) => (c.base_commit.clone(), c.first_push),
-                ItemDetails::Landing(l) => (l.base_commit.clone(), l.first_push),
-                _ => (None, false),
+            let (base_commit, start_commit, seed_empty_repo) = match &item.details {
+                ItemDetails::Check(c) => (
+                    c.base_commit.clone(),
+                    Some(c.commit_id.clone()),
+                    c.first_push,
+                ),
+                ItemDetails::Landing(l) => (
+                    l.base_commit.clone(),
+                    Some(l.commit_id.clone()),
+                    l.first_push,
+                ),
+                _ => (None, None, false),
             };
             Some(base(
                 ItemKind::Attempt,
@@ -826,6 +850,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit,
+                    start_commit,
                     commit_id: None,
                     commit_ref: None,
                     attached_review: None,
@@ -894,6 +919,7 @@ pub fn build_single_successor(
                     builder: None,
                     builder_maker: None,
                     base_commit: None,
+                    start_commit: None,
                     commit_id: None,
                     commit_ref: None,
                     attached_review: None,

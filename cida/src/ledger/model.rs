@@ -226,6 +226,10 @@ pub enum Outcome {
     Passed {
         commit_id: String,
         commit_ref: String,
+        /// Base the builder actually worked from, when the executor resolved it (no slice base,
+        /// or a repair rebased onto a moved target branch). The review covers `base..commit_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_commit: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         builder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +365,9 @@ pub struct AttemptDetails {
     pub builder_maker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// Commit a repair attempt starts from (the reviewed or checked tip); `None` for a first build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_id: Option<String>,
     /// Immutable ref keeping `commit_id` reachable (never reset away).

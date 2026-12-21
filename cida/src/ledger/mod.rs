@@ -548,6 +548,7 @@ impl Ledger {
                     builder: None,
                     builder_maker: None,
                     base_commit,
+                    start_commit: None,
                     commit_id: None,
                     commit_ref: None,
                     attached_review: None,
@@ -1310,12 +1311,14 @@ fn apply_outcome_atomic(
         Outcome::Passed {
             commit_id,
             commit_ref,
+            base_commit,
             builder,
             builder_maker,
             peak_kib,
         } if commit_ref.trim().is_empty() => Outcome::Passed {
             commit_id,
             commit_ref: format!("refs/cida/attempts/{}", existing.id),
+            base_commit,
             builder,
             builder_maker,
             peak_kib,
@@ -1541,11 +1544,15 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
             Outcome::Passed {
                 commit_id,
                 commit_ref,
+                base_commit,
                 builder,
                 builder_maker,
                 peak_kib,
             },
         ) => {
+            if base_commit.is_some() {
+                ad.base_commit = base_commit.clone();
+            }
             ad.commit_id = Some(commit_id.clone());
             ad.commit_ref = Some(if commit_ref.trim().is_empty() {
                 format!("refs/cida/attempts/{}", item.id)
@@ -1592,12 +1599,14 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
         Outcome::Passed {
             commit_id,
             commit_ref,
+            base_commit,
             builder,
             builder_maker,
             peak_kib,
         } if commit_ref.trim().is_empty() => Outcome::Passed {
             commit_id: commit_id.clone(),
             commit_ref: format!("refs/cida/attempts/{}", item.id),
+            base_commit: base_commit.clone(),
             builder: builder.clone(),
             builder_maker: builder_maker.clone(),
             peak_kib: *peak_kib,

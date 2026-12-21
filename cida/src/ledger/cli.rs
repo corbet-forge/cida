@@ -371,6 +371,9 @@ fn print_item_human(item: &WorkItem) {
             if let Some(r) = &d.commit_ref {
                 println!("commit_ref: {r}");
             }
+            if let Some(s) = &d.start_commit {
+                println!("start_commit: {s}");
+            }
             if let Some(rev) = &d.attached_review {
                 println!("attached_review: {rev}");
             }
@@ -1126,6 +1129,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
         "passed" => Outcome::Passed {
             commit_id: commit_id.unwrap_or_default(),
             commit_ref: commit_ref.unwrap_or_default(),
+            base_commit: reviewed_base,
             builder,
             builder_maker,
             peak_kib: None,

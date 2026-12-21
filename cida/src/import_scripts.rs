@@ -1301,6 +1301,7 @@ pub fn scan_stopgap_dir(
                                 builder: None,
                                 builder_maker: None,
                                 base_commit: base_commit.clone(),
+                                start_commit: None,
                                 commit_id: None,
                                 commit_ref: None,
                                 attached_review,

@@ -82,6 +82,7 @@ fn setup_review(ledger: &Ledger, base: &str, tip: &str, maker: &str) -> (String,
         .record_outcome(
             &att,
             Outcome::Passed {
+                base_commit: None,
                 commit_id: tip.to_string(),
                 commit_ref: format!("refs/cida/attempts/{att}"),
                 builder: Some("builder-a".to_string()),
@@ -400,6 +401,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &att,
                 Outcome::Passed {
+                    base_commit: None,
                     commit_id: "tip0002".into(),
                     commit_ref: String::new(), // auto-populated immutable ref
                     builder: Some("b1".into()),
@@ -697,6 +699,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
             .record_outcome(
                 &repair_att.id,
                 Outcome::Passed {
+                    base_commit: None,
                     commit_id: "tip2".into(),
                     commit_ref: format!("refs/cida/attempts/{}", repair_att.id),
                     builder: Some("b2".into()),
@@ -1364,4 +1367,69 @@ fn compaction_and_truncated_wal_tail_recovery() {
     let reloaded = Ledger::open(&dir);
     assert!(reloaded.get(&s4.id).unwrap().is_some());
     assert!(load_store(&dir).unwrap().repair_truncate_to.is_none());
+}
+
+/// A repair attempt starts from the tip that was reviewed or checked, and a base resolved by
+/// the executor (no slice base, or a rebase onto a moved branch) is what the review covers.
+#[test]
+fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
+    let dir = temp_dir("start-commit");
+    let ledger = Ledger::open(&dir);
+    let (_, _, rev) = setup_review(&ledger, "base0", "tip1", "maker-a");
+    let res = ledger
+        .record_outcome(
+            &rev,
+            Outcome::Fix {
+                reviewer: "reviewer-b".to_string(),
+                reviewer_maker: "maker-b".to_string(),
+                feedback: "please fix".to_string(),
+            },
+            104,
+        )
+        .expect("fix");
+    let repair = res.created[0].clone();
+    let ItemDetails::Attempt(ad) = &repair.details else {
+        panic!("expected attempt");
+    };
+    assert_eq!(ad.start_commit.as_deref(), Some("tip1"));
+    assert_eq!(ad.base_commit.as_deref(), Some("base0"));
+
+    // A transport retry keeps the starting point.
+    let res = ledger
+        .record_outcome(
+            &repair.id,
+            Outcome::Failed {
+                class: FailureClass::Transport,
+                reason: "quota".to_string(),
+            },
+            105,
+        )
+        .expect("transport");
+    let retry = res.created[0].clone();
+    let ItemDetails::Attempt(ad) = &retry.details else {
+        panic!("expected attempt");
+    };
+    assert_eq!(ad.start_commit.as_deref(), Some("tip1"));
+
+    let res = ledger
+        .record_outcome(
+            &retry.id,
+            Outcome::Passed {
+                commit_id: "tip2".to_string(),
+                commit_ref: String::new(),
+                base_commit: Some("main2".to_string()),
+                builder: None,
+                builder_maker: Some("maker-a".to_string()),
+                peak_kib: None,
+            },
+            106,
+        )
+        .expect("passed");
+    let ItemDetails::Review(rd) = &res.created[0].details else {
+        panic!("expected review");
+    };
+    assert_eq!(
+        (rd.base_commit.as_str(), rd.tip_commit.as_str()),
+        ("main2", "tip2")
+    );
 }

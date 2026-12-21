@@ -39,6 +39,7 @@ fn crash_child_helper() {
     let ledger = Ledger::open(&dir);
 
     let outcome = Outcome::Passed {
+        base_commit: None,
         commit_id: "c0ffee1234".to_string(),
         commit_ref: format!("refs/cida/attempts/{item_id}"),
         builder: Some("builder-crash".to_string()),
@@ -176,6 +177,7 @@ fn crash_after_atomic_commit_and_caller_retry_keeps_exactly_one_successor() {
         .record_outcome(
             &att.id,
             Outcome::Passed {
+                base_commit: None,
                 commit_id: "c0ffee1234".to_string(),
                 commit_ref: format!("refs/cida/attempts/{}", att.id),
                 builder: Some("builder-crash".to_string()),

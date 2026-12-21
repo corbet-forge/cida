@@ -1298,6 +1298,7 @@ fn smaller_job_runs_while_large_job_is_held_and_config_validates() {
         .record_outcome(
             &att1.id,
             Outcome::Passed {
+                base_commit: None,
                 commit_id: "tip1".into(),
                 commit_ref: "refs/cida/attempts/att1".into(),
                 builder: Some("b".into()),
@@ -1384,4 +1385,59 @@ allowance_mib = 1024
     assert!(holds
         .iter()
         .any(|e| e.item == att2.id && e.reason == "memory"));
+}
+
+/// `{config_dir}` names the directory of the loaded executors file.
+#[test]
+fn executors_file_expands_config_dir() {
+    let h = Harness::new("config-dir");
+    let toml = h.root.join("executors.toml");
+    fs::write(
+        &toml,
+        "[executors.check]\ncommand = [\"bash\", \"{config_dir}/check.sh\"]\n",
+    )
+    .expect("write toml");
+    let cfg = ExecutorConfig::load(&toml).expect("load");
+    let cmd = &cfg.executor_for(ItemKind::Check).expect("check").command;
+    assert_eq!(cmd[1], format!("{}/check.sh", h.root.display()));
+}
+
+/// A verdict file left behind by an earlier dispatcher (or written late by a job it orphaned)
+/// is never read as the verdict of a new job.
+#[test]
+fn stale_result_file_is_not_read_as_a_new_jobs_verdict() {
+    let h = Harness::new("stale-result");
+    let ledger = h.ledger();
+    let slice = ledger
+        .add_slice("org/r", "s", None, None, &[], Some("b0"), None, 1000)
+        .expect("slice");
+    let att = ledger.commission_attempt(&slice.id, 1001).expect("att");
+
+    let results = h.state_dir.join("results");
+    fs::create_dir_all(&results).expect("results dir");
+    let stale = r#"{"outcome":"passed","commit_id":"stale","builder_maker":"m"}"#;
+    fs::write(results.join(format!("{}.1.json", att.id)), stale).expect("stale");
+    fs::write(
+        results.join(format!("{}.{}.1.json", att.id, std::process::id())),
+        stale,
+    )
+    .expect("stale same pid");
+
+    let script = h.write_script("silent_fail.sh", "#!/usr/bin/env bash\nexit 1\n");
+    let cfg = ExecutorConfig::from_toml_str(&format!(
+        "[executors.attempt]\ncommand = [\"{}\"]\n",
+        script.display()
+    ))
+    .expect("toml");
+    let mut opts = h.base_opts(cfg);
+    opts.until_idle = false;
+    opts.max_ticks = Some(10);
+    Dispatcher::new(opts).run().expect("run");
+
+    let done = ledger.get(&att.id).expect("get").expect("att");
+    assert!(
+        matches!(done.outcome, Some(Outcome::Failed { .. })),
+        "{:?}",
+        done.outcome
+    );
 }

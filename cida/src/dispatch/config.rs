@@ -187,10 +187,27 @@ impl ExecutorConfig {
         Ok(cfg)
     }
 
+    /// Load an executors file. `{config_dir}` in a command argument stands for the directory
+    /// holding that file, so the file can name scripts shipped beside it without machine paths.
     pub fn load(path: &Path) -> Result<ExecutorConfig, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read executors file {}: {e}", path.display()))?;
-        Self::from_toml_str(&content)
+        let mut cfg = Self::from_toml_str(&content)?;
+        let absolute = std::path::absolute(path)
+            .map_err(|e| format!("cannot resolve executors file {}: {e}", path.display()))?;
+        let dir = absolute
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .to_string_lossy()
+            .into_owned();
+        for exec in cfg.executors.values_mut() {
+            for arg in &mut exec.command {
+                if arg.contains("{config_dir}") {
+                    *arg = arg.replace("{config_dir}", &dir);
+                }
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -287,6 +304,7 @@ pub struct ResultPayload {
     pub refusal: Option<String>,
     pub commit_id: Option<String>,
     pub commit_ref: Option<String>,
+    pub base_commit: Option<String>,
     pub builder: Option<String>,
     pub builder_maker: Option<String>,
     pub reviewer: Option<String>,
@@ -312,6 +330,7 @@ pub fn template_vars(
     let mut failure_streak = String::new();
     let mut base_commit = String::new();
     let mut tip_commit = String::new();
+    let mut start_commit = String::new();
     let mut commit_id = String::new();
     let mut commit_ref = String::new();
     let mut builder_maker = String::new();
@@ -355,6 +374,7 @@ pub fn template_vars(
             if let Some(bc) = &ad.base_commit {
                 base_commit = bc.clone();
             }
+            start_commit = ad.start_commit.clone().unwrap_or_default();
             commit_id = ad.commit_id.clone().unwrap_or_default();
             commit_ref = ad.commit_ref.clone().unwrap_or_default();
             builder_maker = ad.builder_maker.clone().unwrap_or_default();
@@ -403,6 +423,7 @@ pub fn template_vars(
         ("failure_streak", failure_streak),
         ("base_commit", base_commit),
         ("tip_commit", tip_commit),
+        ("start_commit", start_commit),
         ("commit_id", commit_id),
         ("commit_ref", commit_ref),
         ("builder_maker", builder_maker),
@@ -619,6 +640,9 @@ pub fn resolve_execution_outcome(
                         .and_then(|p| p.commit_ref.clone())
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| format!("refs/cida/attempts/{}", item.id)),
+                    base_commit: payload
+                        .and_then(|p| p.base_commit.clone())
+                        .filter(|s| !s.trim().is_empty()),
                     builder: payload.and_then(|p| p.builder.clone()),
                     builder_maker: payload.and_then(|p| p.builder_maker.clone()),
                     peak_kib: measured_peak_kib.or_else(|| payload.and_then(|p| p.peak_kib)),
