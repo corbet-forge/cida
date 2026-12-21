@@ -14,17 +14,30 @@
 //! tests skip gracefully — unless `CIDA_REQUIRE_REAL_SCOPE_TESTS=1` is set,
 //! in which case they fail loudly.
 
+use cida::admit::events::FakeWaiter;
+use cida::admit::probe::RollingProbe;
+use cida::admit::units::SystemctlUnits;
+use cida::admit::watch::{Engine, Watcher};
+use cida::admit::Settings;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HELPER_ENV: &str = "CIDA_REAL_SCOPE_HELPER";
 
 /// `CIDA_ADMIT_*` variables that must not leak from the invoking environment
 /// into the `cida` processes spawned here: every setting that matters is
-/// passed explicitly instead.
+/// passed explicitly instead. The guard-swapin knobs are cleared too, so a
+/// developer environment cannot silently tighten/loosen the pause proof.
 const ADMIT_ENV_TO_CLEAR: &[&str] = &[
+    "CIDA_ADMIT_GUARD_PAUSE_COOLDOWN_S",
+    "CIDA_ADMIT_GUARD_RESUME_SWAPIN_PER_S",
+    "CIDA_ADMIT_GUARD_SWAPIN_GATE_PER_S",
+    "CIDA_ADMIT_GUARD_SWAPIN_WINDOW_S",
+    "CIDA_ADMIT_PRESSURE_FULL_GATE",
+    "CIDA_ADMIT_SWAPIN_GATE_PER_S",
     "CIDA_ADMIT_ARC_CREDIT_PERCENT",
     "CIDA_ADMIT_CLASS_DEFAULTS",
     "CIDA_ADMIT_CONFIG",
@@ -381,13 +394,15 @@ fn cida_command() -> Command {
 
 /// Threshold flags that keep unrelated host load from refusing admission,
 /// while everything exercised stays real (scope, cgroup files, guard).
-fn loose_gates(reserve_mib: u64) -> Vec<String> {
+/// Owner policy 2026-12-21: space + quiet swap decide. No `--reserve-mib` and
+/// no PSI-`some` pressure gates (deprecated, no longer gating); the swap-in
+/// gate is set huge so host background swap noise never flakes admission.
+/// `--tasks-max` stays: the process ceiling is the fault stop, unchanged.
+fn loose_gates() -> Vec<String> {
     vec![
-        "--reserve-mib".to_string(),
-        reserve_mib.to_string(),
-        "--pressure-avg60-gate".to_string(),
-        "100".to_string(),
-        "--pressure-avg10-gate".to_string(),
+        "--swapin-gate-per-s".to_string(),
+        "100000000".to_string(),
+        "--pressure-full-gate".to_string(),
         "100".to_string(),
         "--refault-window-ms".to_string(),
         "0".to_string(),
@@ -402,7 +417,6 @@ fn admit_run_command(
     class: &str,
     peak_mib: u64,
     tasks_max: u64,
-    reserve_mib: u64,
     extra: &[&str],
     command: &[String],
 ) -> Command {
@@ -411,7 +425,7 @@ fn admit_run_command(
         .arg(peak_mib.to_string())
         .args(["--tasks-max"])
         .arg(tasks_max.to_string())
-        .args(loose_gates(reserve_mib))
+        .args(loose_gates())
         .arg("--state-dir")
         .arg(state)
         .args(extra.iter().copied())
@@ -516,7 +530,6 @@ fn real_scope_status_and_repo_peak_learning() {
         "compile",
         32,
         32,
-        0,
         &["--repo", "example/real-demo", "--work-id", "demo-1"],
         &helper_invocation("helper_alloc_child"),
     );
@@ -562,6 +575,7 @@ fn real_scope_status_and_repo_peak_learning() {
         worker["pids_current"]
     );
     assert_eq!(worker["pids_max"], serde_json::json!(32));
+    assert_eq!(worker["paused"], serde_json::json!(false));
     assert!(
         last_status["memory"]["mem_available_kib"]
             .as_u64()
@@ -592,6 +606,39 @@ fn real_scope_status_and_repo_peak_learning() {
     assert!(
         class_peak >= 8192,
         "classes[compile] peak {class_peak} KiB < 8192 KiB: {peaks_text}"
+    );
+
+    // Regression pin (owner policy 2026-12-21): the learned peak is what a
+    // later `cida admit` for this class+repo resolves — PeakSource::Measured.
+    let out = cida_command()
+        .args([
+            "admit",
+            "--class",
+            "compile",
+            "--repo",
+            "example/real-demo",
+            "--work-id",
+            "demo-1",
+            "--refault-window-ms",
+            "0",
+            "--json",
+            "--state-dir",
+        ])
+        .arg(&state)
+        .output()
+        .expect("run cida admit after peak learning");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "admit after peak learning: {}",
+        output_text(&out)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(doc["peak_source"], serde_json::json!("measured"));
+    assert!(
+        doc["peak_kib"].as_u64().is_some_and(|v| v >= 8192),
+        "measured peak_kib {} below the 8 MiB floor: {doc}",
+        doc["peak_kib"]
     );
 }
 
@@ -626,7 +673,6 @@ fn real_scope_allocating_child_stopped_by_guard_and_requeued_once() {
         "builder",
         8,
         32,
-        0,
         &[
             "--repo",
             "example/alloc",
@@ -685,7 +731,6 @@ fn real_scope_allocating_child_stopped_by_guard_and_requeued_once() {
         "builder",
         8,
         32,
-        0,
         &["--work-id", "alloc-step-1"],
         &["/bin/true".to_string()],
     )
@@ -708,7 +753,6 @@ fn real_scope_allocating_child_stopped_by_guard_and_requeued_once() {
         "builder",
         8,
         32,
-        0,
         &["--work-id", "alloc-step-1", "--from-requeue"],
         &["/bin/true".to_string()],
     )
@@ -763,12 +807,41 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
             "builder",
             64,
             16,
-            0,
             &flags,
             &helper_invocation("helper_fork_child"),
         );
         GuardProcess::spawn(root.clone(), state.clone(), helper_env(cmd, None, None))
     };
+
+    // A normal sibling worker in its own scope, started before the fork child:
+    // the ceiling stop must leave it untouched (owner policy: the ceiling is a
+    // fault stop for the offending scope only). Quiet swap throughout — this
+    // pins "process ceiling stays" independently of swap state.
+    let sibling_ready = root.join("ready-fork-sibling");
+    let mut sibling_cmd = admit_run_command(
+        &state,
+        "builder",
+        32,
+        32,
+        &["--repo", "example/fork", "--work-id", "fork-sibling-1"],
+        &helper_invocation("helper_alloc_child"),
+    );
+    sibling_cmd.env("CIDA_HELPER_READY_FILE", &sibling_ready);
+    let mut sibling = GuardProcess::spawn(
+        root.clone(),
+        state.clone(),
+        helper_env(sibling_cmd, Some(12), Some(20)),
+    );
+    wait_until(Duration::from_secs(15), "fork sibling ready marker", || {
+        sibling_ready.exists()
+    });
+    let sibling_unit = {
+        let doc = status_json(&state);
+        let w = worker_by_work_id(&doc, "fork-sibling-1").expect("sibling worker in status");
+        w["unit"].as_str().expect("sibling unit").to_string()
+    };
+    let sibling_pids = scope_pids(&sibling_unit);
+    assert!(!sibling_pids.is_empty(), "sibling scope has no pids yet");
 
     let started = Instant::now();
     let mut first = run_fork(&[]);
@@ -804,6 +877,35 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
     assert_eq!(rec["requeued"], serde_json::json!(true));
     assert_eq!(rec["restart_blocked"], serde_json::json!(false));
 
+    // The sibling scope is untouched: same pids, none stopped, still armed.
+    for pid in &sibling_pids {
+        assert_eq!(
+            proc_state(*pid),
+            Some('S'),
+            "sibling pid {pid} must still be running after the ceiling stop"
+        );
+    }
+    assert!(
+        sibling.try_wait().is_none(),
+        "sibling admit run must still be running"
+    );
+    let doc = status_json(&state);
+    let sib = worker_by_work_id(&doc, "fork-sibling-1").expect("sibling still in status");
+    assert_eq!(sib["paused"], serde_json::json!(false));
+    assert!(
+        !stops(&state)
+            .iter()
+            .any(|r| r["work_id"] == serde_json::json!("fork-sibling-1")),
+        "no stop event may name the sibling: {:?}",
+        stops(&state)
+    );
+    assert_eq!(
+        sibling
+            .wait_timeout(Duration::from_secs(30), "fork sibling")
+            .code(),
+        Some(0)
+    );
+
     // The single requeue is consumed; the fork bomb is stopped again and the
     // work becomes restart-blocked.
     let mut second = run_fork(&["--from-requeue"]);
@@ -834,7 +936,6 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
         "builder",
         64,
         16,
-        0,
         &["--work-id", "fork-step-1", "--from-requeue"],
         &["/bin/true".to_string()],
     )
@@ -869,7 +970,6 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
         "builder",
         64,
         16,
-        0,
         &["--work-id", "fork-step-1"],
         &["/bin/true".to_string()],
     )
@@ -884,7 +984,552 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Blocking admit waits for the running worker to finish
+// 4. Guard does nothing on a quiet machine; pauses the youngest only on
+//    sustained active swap and resumes when quiet (real scopes, real SIGSTOP)
+// ---------------------------------------------------------------------------
+
+/// The state letter of `/proc/<pid>/stat` (`R`, `S`, `T`, …), `None` when the
+/// pid is gone or unreadable. The state field follows the parenthesised comm,
+/// which may itself contain spaces or parentheses, so parse from the last `)`.
+fn proc_state(pid: u64) -> Option<char> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = text.rfind(')')?;
+    text.get(close + 2..)?.chars().next()
+}
+
+/// Every pid in a unit's cgroup (`cgroup.procs` of its `ControlGroup`).
+fn scope_pids(unit: &str) -> Vec<u64> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show", unit, "-p", "ControlGroup", "--value"])
+        .stdin(Stdio::null())
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let cg = String::from_utf8_lossy(&out.stdout);
+    let cg = cg.trim();
+    if cg.is_empty() {
+        return Vec::new();
+    }
+    let path = format!("/sys/fs/cgroup{cg}/cgroup.procs");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| line.trim().parse::<u64>().ok())
+        .collect()
+}
+
+/// Whether a real `systemctl --user kill --signal=SIGSTOP` against a fresh
+/// throwaway scope actually stops its process. When it does not (no user
+/// manager, kill-whom unsupported, …) the pause proof must SKIP with a named
+/// reason rather than pass silently (brief §3 harness note).
+fn sigstop_kill_works() -> bool {
+    let unit = format!("cida-probe-sigstop-{}.scope", std::process::id());
+    let mut run = match Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            &format!("--unit={unit}"),
+            "--property=TasksMax=16",
+            "--",
+            "/bin/sleep",
+            "10",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    // Ensure the scope is up and the child running before signalling.
+    let mut pids: Vec<u64> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        pids = scope_pids(&unit);
+        if !pids.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ok = !pids.is_empty()
+        && Command::new("systemctl")
+            .args([
+                "--user",
+                "kill",
+                "--signal=SIGSTOP",
+                "--kill-whom=all",
+                &unit,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        && wait_until_quiet(Duration::from_secs(5), &pids, 'T');
+    // Defensive CONT then kill, so no stopped child is orphaned.
+    let _ = Command::new("systemctl")
+        .args([
+            "--user",
+            "kill",
+            "--signal=SIGCONT",
+            "--kill-whom=all",
+            &unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("systemctl")
+        .args([
+            "--user",
+            "kill",
+            "--signal=SIGKILL",
+            "--kill-whom=all",
+            &unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = wait_child_timeout(&mut run, Duration::from_secs(5));
+    ok
+}
+
+/// Poll (≤ deadline) until every pid reads `want` in `/proc/<pid>/stat`.
+fn wait_until_quiet(timeout: Duration, pids: &[u64], want: char) -> bool {
+    wait_until_opt(timeout, || {
+        pids.iter().all(|pid| proc_state(*pid) == Some(want))
+    })
+}
+
+fn wait_until_opt<F: FnMut() -> bool>(timeout: Duration, mut cond: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The fake `/proc` tree the in-process guard engine reads: a pressure file
+/// and a `vmstat` the test rewrites per wake (counters seeded, never slept).
+/// `meminfo` carries a huge `MemAvailable` so evaluations never stop for
+/// memory; `self/cgroup` keeps the engine itself outside every test scope
+/// (identity verification); `self` (a directory) gives the engine its uid.
+fn write_engine_proc(proc_root: &Path, pswpin: u64, refault_anon: u64, psi_full_avg10: f64) {
+    std::fs::create_dir_all(proc_root.join("pressure")).expect("mkdir pressure");
+    std::fs::create_dir_all(proc_root.join("self")).expect("mkdir self");
+    std::fs::write(
+        proc_root.join("meminfo"),
+        "MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n",
+    )
+    .expect("meminfo");
+    for _ in 0..2 {
+        // Pressure file written per reading below; self/cgroup is static.
+    }
+    std::fs::write(
+        proc_root.join("self/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice\n",
+    )
+    .expect("self cgroup");
+    write_swap_reading(proc_root, pswpin, refault_anon, psi_full_avg10);
+}
+
+/// One fake-proc reading: PSI `full` avg10 plus the `pswpin` /
+/// `workingset_refault_anon` counters, exactly as the guard's swap legs read.
+fn write_swap_reading(proc_root: &Path, pswpin: u64, refault_anon: u64, psi_full_avg10: f64) {
+    std::fs::create_dir_all(proc_root.join("pressure")).expect("mkdir pressure");
+    std::fs::write(
+        proc_root.join("pressure/memory"),
+        format!(
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10={psi_full_avg10:.2} avg60=0.00 avg300=0.00 total=0\n"
+        ),
+    )
+    .expect("pressure");
+    std::fs::write(
+        proc_root.join("vmstat"),
+        format!("pswpin {pswpin}\nworkingset_refault_anon {refault_anon}\npswpout 0\n"),
+    )
+    .expect("vmstat");
+}
+
+/// Assert none of `units` is still listed as a live user unit.
+fn assert_no_test_scopes(units: &[&str]) {
+    for unit in units {
+        let out = Command::new("systemctl")
+            .args([
+                "--user",
+                "list-units",
+                "--type=scope",
+                "--all",
+                "--no-legend",
+                "--plain",
+                unit,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("list-units");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(*unit)),
+            "leftover test scope {unit} still listed: {text}"
+        );
+    }
+}
+
+/// The shared clock for the engine and its rolling probe.
+struct EngineClock {
+    now: Arc<Mutex<Instant>>,
+}
+
+impl EngineClock {
+    fn advance(&self, secs: u64) {
+        *self.now.lock().expect("clock") += Duration::from_secs(secs);
+    }
+}
+
+/// Build the production guard engine (the same code `cida guard` runs) over
+/// the fake proc tree, with a hand-driven clock and REAL `systemctl` units —
+/// so pauses/resumes signal real scopes while the swap history is seeded.
+/// A fresh `guard --once` is cold by design (`run_once` documents that it
+/// pauses nothing), so the pause/resume proof drives the engine's own
+/// `run_once` wake repeatedly — the same code path a pressure wake runs —
+/// rather than spawning a one-shot binary that can never see a history.
+fn guard_engine_real(state: &Path, proc_root: &Path) -> (Engine<'static>, EngineClock) {
+    let start = Instant::now();
+    let held = Arc::new(Mutex::new(start));
+    let probe_held = held.clone();
+    let clock_held = held.clone();
+    let rolling = RollingProbe::with_clock(
+        proc_root.to_path_buf(),
+        PathBuf::from("/sys/fs/cgroup"),
+        Box::new(move || *probe_held.lock().expect("clock")),
+    );
+    // Brief §3 numbers, pinned in code (the unit tests use the same shape):
+    // gate 1000/s over a 60 s window, PSI full ≥ 1.0 confirms, resume below
+    // 100/s with full < 1.0, cooldown large enough not to re-trigger here.
+    let settings = Settings {
+        guard_swapin_gate_per_s: 1000.0,
+        guard_swapin_window_s: 60,
+        guard_resume_swapin_per_s: 100.0,
+        guard_pause_cooldown_s: 90,
+        grace_s: 1,
+        stop_samples: 5,
+        ..Settings::default()
+    };
+    let watcher = Box::new(Watcher {
+        settings,
+        state_dir: state.to_path_buf(),
+        cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+        proc_root: proc_root.to_path_buf(),
+        // The real boot id: a fake proc tree has none of its own, and
+        // `current_boot_id(fake)` falls back to the real /proc file — but on
+        // a machine where that fallback is absent it would be empty and the
+        // engine would load no reservations. Read /proc directly instead.
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        dry_run: false,
+        extra_log: None,
+        enable_psi: false,
+    });
+    let units = Box::leak(Box::new(SystemctlUnits::new("systemctl")));
+    let watcher_ref: &'static Watcher = Box::leak(watcher);
+    // Engine log to a file in the test root, so a failure can show why a
+    // pause did not land (verify failure, kill failure, …) instead of a bare
+    // "not stopped" panic.
+    let log_path = state
+        .parent()
+        .map(|p| p.join("engine.log"))
+        .unwrap_or_else(|| PathBuf::from("engine.log"));
+    let log_file = std::fs::File::create(&log_path).expect("engine log file");
+    let log_ref: &'static mut std::fs::File = Box::leak(Box::new(log_file));
+    let engine = Engine::with_clock(
+        watcher_ref,
+        units,
+        log_ref,
+        Box::new(move || *clock_held.lock().expect("clock")),
+        rolling,
+    );
+    (engine, EngineClock { now: held })
+}
+
+#[test]
+fn real_scope_guard_quiet_swap_does_nothing_and_pauses_youngest_on_active_swap() {
+    if !real_scopes_available() {
+        return;
+    }
+    if !sigstop_kill_works() {
+        eprintln!(
+            "skipping real-scope pause test: real `systemctl --user kill --signal=SIGSTOP` \
+             against a user scope is unavailable on this host"
+        );
+        return;
+    }
+    let (root, state) = test_root("swap-pause");
+    let proc_root = root.join("proc");
+    std::fs::create_dir_all(&proc_root).expect("proc root");
+
+    // Two real workers under `cida admit run`: oldest first, youngest second.
+    // Both stoppable (class `builder`), small peaks, TasksMax ceilings.
+    let ready_old = root.join("ready-swap-old");
+    let ready_young = root.join("ready-swap-young");
+    let mut cmd_old = admit_run_command(
+        &state,
+        "builder",
+        32,
+        32,
+        &["--repo", "example/swap", "--work-id", "swap-old-1"],
+        &helper_invocation("helper_alloc_child"),
+    );
+    cmd_old.env("CIDA_HELPER_READY_FILE", &ready_old);
+    let mut old = GuardProcess::spawn(
+        root.clone(),
+        state.clone(),
+        helper_env(cmd_old, Some(12), Some(30)),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "oldest worker ready marker",
+        || ready_old.exists(),
+    );
+    // `armed_at` is epoch seconds: starting both workers inside one second
+    // ties them, and the pause tie-break (then smallest id) could pick the
+    // older worker. Wait out the second boundary so the youngest is
+    // unambiguously the later `armed_at`.
+    {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let into_second = 1000 - (now_ms % 1000);
+        std::thread::sleep(Duration::from_millis(into_second as u64 + 50));
+    }
+
+    let mut cmd_young = admit_run_command(
+        &state,
+        "builder",
+        32,
+        32,
+        &["--repo", "example/swap", "--work-id", "swap-young-1"],
+        &helper_invocation("helper_alloc_child"),
+    );
+    cmd_young.env("CIDA_HELPER_READY_FILE", &ready_young);
+    let mut young = GuardProcess::spawn(
+        root.clone(),
+        state.clone(),
+        helper_env(cmd_young, Some(12), Some(30)),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "youngest worker ready marker",
+        || ready_young.exists(),
+    );
+
+    let (old_unit, young_unit, old_pids, young_pids) = {
+        let doc = status_json(&state);
+        let o = worker_by_work_id(&doc, "swap-old-1").expect("old worker in status");
+        let y = worker_by_work_id(&doc, "swap-young-1").expect("young worker in status");
+        (
+            o["unit"].as_str().expect("old unit").to_string(),
+            y["unit"].as_str().expect("young unit").to_string(),
+            scope_pids(o["unit"].as_str().expect("old unit")),
+            scope_pids(y["unit"].as_str().expect("young unit")),
+        )
+    };
+    assert!(!old_pids.is_empty() && !young_pids.is_empty());
+    let units = [old_unit.clone(), young_unit.clone()];
+
+    // --- §2: quiet machine — the guard does nothing. -------------------------
+    // Flat `pswpin`, PSI full 0. Two seeded wakes ≥ window apart via the
+    // engine history seam (fake clock, no real minutes slept).
+    write_engine_proc(&proc_root, 1000, 1000, 0.0);
+    let (mut engine, clock) = guard_engine_real(&state, &proc_root);
+    let mut waiter = FakeWaiter::new();
+    clock.advance(50);
+    write_swap_reading(&proc_root, 1000, 1000, 0.0);
+    engine.run_once(&mut waiter, true);
+    assert!(
+        stops(&state)
+            .iter()
+            .all(|r| r["why"] != "paused_active_swap"),
+        "quiet swap must not pause: {:?}",
+        stops(&state)
+    );
+    for pid in old_pids.iter().chain(young_pids.iter()) {
+        assert_ne!(
+            proc_state(*pid),
+            Some('T'),
+            "pid {pid} must not be stopped on a quiet machine"
+        );
+    }
+    {
+        let doc = status_json(&state);
+        for id in ["swap-old-1", "swap-young-1"] {
+            let w = worker_by_work_id(&doc, id).expect("worker in status (quiet)");
+            assert_eq!(w["paused"], serde_json::json!(false), "{id} quiet-paused");
+        }
+        assert_eq!(doc["memory"]["swap_active"], serde_json::json!(false));
+    }
+    assert!(old.try_wait().is_none() && young.try_wait().is_none());
+
+    // --- §3: sustained active swap pauses the youngest only. ----------------
+    // Seeded lookback: pswpin rate ≥ gate (1000/s over the band) with PSI
+    // full ≥ 1.0. Real `systemctl kill SIGSTOP` against the real scopes.
+    // The fake clock runs ahead of wall time by design; the lookback band is
+    // [now−60 s, now−10 s], so the pause lands on the third seeded wake,
+    // exactly as in the engine's unit tests. `run_once` also evaluates the
+    // over-reservation stop on the same wakes — harmless here (workers sit
+    // far below their stop thresholds) — but a verify failure there (e.g. a
+    // `systemctl show` timeout under load) must not be mistaken for a pause
+    // failure, so the wake is retried a bounded number of times with the
+    // counters kept climbing (the rate stays above the gate).
+    clock.advance(50);
+    write_swap_reading(&proc_root, 61_000, 1000, 5.0);
+    engine.run_once(&mut waiter, true);
+    clock.advance(10);
+    write_swap_reading(&proc_root, 73_000, 1000, 5.0);
+    engine.run_once(&mut waiter, true);
+    if !wait_until_opt(Duration::from_secs(3), || {
+        young_pids.iter().all(|pid| proc_state(*pid) == Some('T'))
+    }) {
+        for extra in 0..3 {
+            clock.advance(10);
+            let pswpin = 73_000 + 12_000 * (extra as u64 + 1);
+            write_swap_reading(&proc_root, pswpin, 1000, 5.0);
+            engine.run_once(&mut waiter, true);
+            if wait_until_opt(Duration::from_secs(3), || {
+                young_pids.iter().all(|pid| proc_state(*pid) == Some('T'))
+            }) {
+                break;
+            }
+        }
+    }
+
+    if !wait_until_quiet(Duration::from_secs(10), &young_pids, 'T') {
+        let log_tail = std::fs::read_to_string(root.join("engine.log"))
+            .unwrap_or_else(|_| "(no engine log)".to_string());
+        panic!(
+            "youngest worker pids {young_pids:?} must be stopped (T), states {:?}; \
+             stops.jsonl: {:?}; engine.log:\n{log_tail}",
+            young_pids
+                .iter()
+                .map(|p| proc_state(*p))
+                .collect::<Vec<_>>(),
+            stops(&state)
+        );
+    }
+    for pid in &old_pids {
+        assert_ne!(
+            proc_state(*pid),
+            Some('T'),
+            "oldest pid {pid} must keep running (it gets to finish)"
+        );
+    }
+    let paused: Vec<_> = stops(&state)
+        .into_iter()
+        .filter(|r| r["why"] == "paused_active_swap")
+        .collect();
+    assert_eq!(paused.len(), 1, "exactly one pause event: {paused:?}");
+    assert_eq!(paused[0]["unit"], serde_json::json!(young_unit));
+    assert_eq!(paused[0]["work_id"], serde_json::json!("swap-young-1"));
+    {
+        let doc = status_json(&state);
+        let y = worker_by_work_id(&doc, "swap-young-1").expect("young worker (paused)");
+        let o = worker_by_work_id(&doc, "swap-old-1").expect("old worker (paused)");
+        assert_eq!(y["paused"], serde_json::json!(true));
+        assert_eq!(o["paused"], serde_json::json!(false));
+    }
+
+    // --- §3 cont.: quiet again resumes the youngest. ------------------------
+    // Keep the counter climbing at the resumed rate (73_050 baseline from the
+    // last active reading the pause used, which the retries may have moved):
+    // read the last seeded value back from the vmstat we wrote.
+    let last_pswpin: u64 = std::fs::read_to_string(proc_root.join("vmstat"))
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                let mut f = l.split_whitespace();
+                if f.next() == Some("pswpin") {
+                    f.next()?.parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(73_000);
+    clock.advance(50);
+    write_swap_reading(&proc_root, last_pswpin + 50, 1000, 0.0);
+    engine.run_once(&mut waiter, true);
+
+    assert!(
+        wait_until_opt(Duration::from_secs(10), || {
+            young_pids.iter().all(|pid| proc_state(*pid) != Some('T'))
+        }),
+        "youngest worker must run again after quiet swap"
+    );
+    assert!(
+        stops(&state)
+            .iter()
+            .any(|r| r["why"] == "resumed_swap_quiet"
+                && r["unit"] == serde_json::json!(young_unit)),
+        "resumed_swap_quiet event for the youngest: {:?}",
+        stops(&state)
+    );
+    {
+        let doc = status_json(&state);
+        let y = worker_by_work_id(&doc, "swap-young-1").expect("young worker (resumed)");
+        assert_eq!(y["paused"], serde_json::json!(false));
+    }
+
+    // Teardown: CONT defensively, then let both children finish cleanly.
+    cont_scope(&young_unit);
+    cont_scope(&old_unit);
+    assert_eq!(
+        young
+            .wait_timeout(Duration::from_secs(30), "youngest worker")
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        old.wait_timeout(Duration::from_secs(30), "oldest worker")
+            .code(),
+        Some(0)
+    );
+    assert_no_test_scopes(&[&units[0], &units[1]]);
+}
+
+/// `SIGCONT` a test scope defensively (teardown must never orphan a stopped
+/// child). Best-effort: a gone unit needs no signal.
+fn cont_scope(unit: &str) {
+    let _ = Command::new("systemctl")
+        .args([
+            "--user",
+            "kill",
+            "--signal=SIGCONT",
+            "--kill-whom=all",
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Blocking admit waits for the running worker to finish (space + quiet swap)
 // ---------------------------------------------------------------------------
 
 fn mem_available_kib() -> u64 {
@@ -923,11 +1568,19 @@ fn arc_credit_kib() -> u64 {
     reclaimable / 2
 }
 
-/// Reserve so the budget fits exactly one 256 MiB worker (320 MiB of room),
-/// letting 64 MiB of headroom absorb ordinary host fluctuation.
-fn reserve_for_one_worker() -> u64 {
+/// The declared peak that sizes the blocking test's space budget (brief §1):
+/// the measured budget (`MemAvailable + ARC credit`, no reserve subtracted —
+/// owner policy 2026-12-21) minus 64 MiB of headroom, so exactly one worker
+/// fits (`budget ≥ peak`) while a second does not (`budget − reservations <
+/// peak` while the first reservation is live), and worker 2's `--wait`
+/// unblocks only when worker 1 exits/releases. The worker command itself is
+/// `/bin/sleep`, touching no memory. Swap gates stay permissive
+/// (`loose_gates`), so host swap noise never flakes admission; only space
+/// decides. The 64 MiB headroom absorbs ordinary host fluctuation between
+/// the attempts' measurements.
+fn blocking_peak_mib() -> u64 {
     let room_mib = (mem_available_kib() + arc_credit_kib()) / 1024;
-    room_mib.saturating_sub(320)
+    room_mib.saturating_sub(64).max(1)
 }
 
 fn reservations_have_armed(state: &Path) -> bool {
@@ -949,22 +1602,23 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
     if !real_scopes_available() {
         return;
     }
-    // One attempt: measure the reserve, admit worker 1, queue worker 2 with
-    // --wait, prove worker 2 stays queued while worker 1 runs, then prove it
-    // unblocks promptly once worker 1 has finished. Returns false when the
-    // host memory moved so much during the attempt that the fixed reserve
-    // no longer describes "exactly one worker" (worker 2 then times out in
-    // its wait or worker 1 never arms); the caller retries with a fresh
-    // measurement instead of failing on another load's memory swing.
+    // Space + quiet swap (owner policy 2026-12-21): the declared peak is
+    // sized against the real budget (see `blocking_peak_mib`) so exactly one
+    // worker fits the space budget, with swap gates set permissive
+    // (`loose_gates`) exactly as the old test set pressure gates to 100 — host
+    // background noise never flakes admission. Admit worker 1, queue worker 2
+    // with --wait, prove worker 2 stays queued while worker 1 runs, then prove
+    // it unblocks promptly once worker 1 exits/releases. Returns false for a
+    // retry when the attempt could not arm (candidate refused before arming)
+    // or the sizing no longer described "exactly one worker".
     fn attempt(root: &Path, state: &Path) -> bool {
         for _measure in 0..3 {
-            let reserve = reserve_for_one_worker();
+            let peak_mib = blocking_peak_mib();
             let cmd = admit_run_command(
                 state,
                 "check",
-                256,
+                peak_mib,
                 16,
-                reserve,
                 &[],
                 &["/bin/sleep".to_string(), "2".to_string()],
             );
@@ -993,9 +1647,8 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
             let worker2_cmd = admit_run_command(
                 state,
                 "check",
-                256,
+                peak_mib,
                 16,
-                reserve,
                 &["--wait", "--wait-timeout-s", "15", "--wait-retry-ms", "200"],
                 &["/bin/true".to_string()],
             );
@@ -1004,8 +1657,8 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
 
             std::thread::sleep(Duration::from_millis(700));
             if worker2.try_wait().is_some() {
-                // Worker 2 ran during worker 1 (host memory rose): the
-                // reserve no longer admits exactly one worker. Retry.
+                // Worker 2 ran during worker 1: the sized budget admitted two
+                // workers. That is a test-setup failure, not a pass. Retry.
                 let _ = worker1.wait_timeout(Duration::from_secs(30), "worker 1");
                 return false;
             }
@@ -1013,21 +1666,15 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
             let status1 = worker1.wait_timeout(Duration::from_secs(30), "worker 1");
             assert_eq!(status1.code(), Some(0));
             let w1_done = Instant::now();
-            // Worker 2 must now unblock promptly (its poll is 200 ms). Poll
-            // for a bounded window instead of sleeping a fixed span: a
-            // loaded host still unblocks within seconds once worker 1's
-            // reservation is gone, while a stale reserve (host memory fell
-            // between measuring and admitting) leaves worker 2 waiting
-            // until its own --wait timeout refuses it (exit 3) — that
-            // refusal is the retry signal, not a silent hang.
+            // Worker 2 must now unblock promptly (its poll is 200 ms): once
+            // worker 1's reservation clears, the space budget fits it again.
+            // A refusal after its --wait timeout is the retry signal.
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 if let Some(status2) = worker2.try_wait() {
                     if status2.code() == Some(0) {
                         return w1_done.elapsed() <= Duration::from_secs(15);
                     }
-                    // Refused after its --wait timeout: host memory fell
-                    // under the stale reserve. Retry with a fresh measure.
                     return false;
                 }
                 if Instant::now() >= deadline {
@@ -1047,10 +1694,9 @@ fn real_scope_blocking_admit_waits_for_worker_to_finish() {
         if attempt(&root, &state) {
             return;
         }
-        // Host memory moved under the fixed reserve: let it settle, then
-        // re-measure against a fresh state directory (the previous root is
-        // removed by its GuardProcesses' drops).
+        // Let it settle, then retry against a fresh state directory (the
+        // previous root is removed by its GuardProcesses' drops).
         std::thread::sleep(Duration::from_secs(2));
     }
-    panic!("blocking admit test did not pass within three attempts (host memory kept moving)");
+    panic!("blocking admit test did not pass within three attempts");
 }
