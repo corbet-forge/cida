@@ -87,6 +87,32 @@ impl Dispatcher {
         jobs::remove(&self.opts.ledger_dir, &job.record.item_id);
     }
 
+    /// Record that a run ended without a result.
+    pub(super) fn lose(&mut self, item: &WorkItem, holder: &str) -> Result<(), NotStored> {
+        let now = now_epoch();
+        match self.ledger.lose_run(&item.id, holder, now) {
+            Ok((_, Some(bound))) => {
+                self.stats.faults += 1;
+                let fault = event(
+                    "repair_bound",
+                    &item.id,
+                    item.kind,
+                    &item.repo,
+                    &bound.reason,
+                    now,
+                );
+                self.emit_fault(&fault);
+            }
+            Ok(_) => {}
+            Err(e) if storage(&e) => {
+                eprintln!("cida run: cannot record the lost run of {}: {e}", item.id);
+                return Err(NotStored);
+            }
+            Err(e) => eprintln!("cida run: cannot release {}: {e}", item.id),
+        }
+        Ok(())
+    }
+
     fn release(&mut self, job: &RunningJob) {
         let _ = self
             .ledger
@@ -115,7 +141,8 @@ impl Dispatcher {
         if done.lost {
             // Ended without a trace: run it again. A landing is asked about before it starts.
             eprintln!("cida run: job of {id} ended without an exit status");
-            self.release(job);
+            self.lose(&item, &job.record.holder)?;
+            self.close_job(job);
             return Ok(());
         }
 
@@ -140,7 +167,7 @@ impl Dispatcher {
             match self.ledger.hold(&id, &why, Some("cida-run"), None, now) {
                 Ok(_) => {
                     self.stats.faults += 1;
-                    let fault = event("executor_refused", &id, job, &why, now);
+                    let fault = event("executor_refused", &id, job.kind, &job.repo, &why, now);
                     self.emit_fault(&fault);
                 }
                 Err(e) => eprintln!("cida run: cannot hold {id}: {e}"),
@@ -211,7 +238,25 @@ impl Dispatcher {
                 self.plan_retry_wait(&id, &outcome, result.created.first(), now);
                 if let Some(bound) = &result.bound_reached {
                     self.stats.faults += 1;
-                    let fault = event("repair_bound", &job.record.item_id, job, &bound.reason, now);
+                    let fault = event(
+                        "repair_bound",
+                        &job.record.item_id,
+                        job.kind,
+                        &job.repo,
+                        &bound.reason,
+                        now,
+                    );
+                    self.emit_fault(&fault);
+                }
+                for notice in &result.notices {
+                    let fault = event(
+                        notice.event,
+                        &notice.slice_id,
+                        job.kind,
+                        &job.repo,
+                        &notice.reason,
+                        now,
+                    );
                     self.emit_fault(&fault);
                 }
                 self.record_peak(job, peak_kib, cgroup_peak.is_none());
@@ -390,15 +435,22 @@ impl Dispatcher {
     }
 }
 
-fn event(code: &str, item: &str, job: &RunningJob, detail: &str, now: i64) -> EngineFaultEvent {
+fn event(
+    code: &str,
+    item: &str,
+    kind: ItemKind,
+    repo: &str,
+    detail: &str,
+    now: i64,
+) -> EngineFaultEvent {
     EngineFaultEvent {
         ts: peaks::format_iso8601_utc(now),
         epoch: now,
         event: "engine_fault".to_string(),
         code: code.to_string(),
         item: item.to_string(),
-        kind: job.kind.as_str().to_string(),
-        repo: job.repo.clone(),
+        kind: kind.as_str().to_string(),
+        repo: repo.to_string(),
         unstarted_secs: 0,
         free_bytes: 0,
         reservations_bytes: 0,

@@ -834,6 +834,129 @@ impl Ledger {
         })
     }
 
+    /// Hand the lease of a job from the dispatcher that started it to the one that takes it
+    /// over, in one write: the item keeps running and keeps a pending hold, so that the run ends
+    /// and only what would follow it is held. This also works when the lease has already been
+    /// taken back. A job of a dropped slice is not taken over.
+    pub fn adopt_lease(
+        &self,
+        id: &str,
+        old_holder: &str,
+        new_holder: &str,
+        pid: u32,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if new_holder.trim().is_empty() || ttl_secs <= 0 {
+            return Err(LedgerError::InvalidInput(
+                "adoption needs a holder and a positive lease time".into(),
+            ));
+        }
+        let boot_id = current_boot_id(&self.proc_root);
+        let pid_starttime = read_pid_stat(&self.proc_root, pid).and_then(|s| s.starttime);
+        let proc_root = self.proc_root.clone();
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state == ItemState::Terminal {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot adopt terminal item {id}"
+                )));
+            }
+            if let Some(slice) = chain::owning_slice(state, &item) {
+                if let Some(label) = chain::dropped(slice) {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "cannot adopt {id}: slice {} is {label}",
+                        slice.id
+                    )));
+                }
+            }
+            others_lease(&proc_root, &boot_id, &item, old_holder)?;
+            // A hold taken over from the slice belongs to an idle item; the slice keeps its own.
+            if item
+                .hold
+                .as_ref()
+                .is_some_and(|h| h.cause == HoldCause::Slice)
+            {
+                item.hold = None;
+            }
+            item.state = ItemState::Running;
+            item.lease = Some(Lease {
+                holder: new_holder.trim().to_string(),
+                pid,
+                boot_id: boot_id.clone(),
+                pid_starttime,
+                acquired_at: now,
+                renewed_at: now,
+                expires_at: now.saturating_add(ttl_secs),
+            });
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item.clone()],
+                },
+                item,
+            ))
+        })
+    }
+
+    /// A run that ended without a result was still a run: the item can be run again, and an
+    /// attempt, review or check counts a round of its slice, which is held once it has had all
+    /// of them. The lease may already have been taken back.
+    pub fn lose_run(
+        &self,
+        id: &str,
+        holder: &str,
+        now: i64,
+    ) -> Result<(WorkItem, Option<bounds::BoundReached>), LedgerError> {
+        let repair_bound = self.repair_bound;
+        let boot_id = current_boot_id(&self.proc_root);
+        let proc_root = self.proc_root.clone();
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            if item.state == ItemState::Terminal {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "item {id} has ended"
+                )));
+            }
+            others_lease(&proc_root, &boot_id, &item, holder)?;
+            let mut upserts = BTreeMap::new();
+            chain::settle(state, &mut item, now);
+            chain::store(state, &mut upserts, item.clone());
+            let counted = matches!(
+                item.kind,
+                ItemKind::Attempt | ItemKind::Review | ItemKind::Check
+            );
+            let mut reached = None;
+            if let (true, Some(slice_id)) = (counted, item.slice_id.as_deref()) {
+                let last = format!("a run of {id} ended without a result");
+                reached =
+                    bounds::count_round(state, &mut upserts, repair_bound, slice_id, &last, now);
+                if reached.is_some() {
+                    if let Some(hold) = state.items.get(slice_id).and_then(|s| s.hold.clone()) {
+                        chain::hold_chain(state, &mut upserts, slice_id, &hold, now);
+                    }
+                }
+            }
+            let item = state.items[id].clone();
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: upserts.into_values().collect(),
+                },
+                (item, reached),
+            ))
+        })
+    }
+
     /// Stop a non-terminal item with a recorded reason. An idle item becomes `Held` at once; a
     /// running one finishes its run, and what would follow is held. Holding a slice stops its
     /// whole chain.
@@ -1924,6 +2047,26 @@ fn record_late_landing(slice: &mut WorkItem, commit_id: &str, now: i64) -> bool 
     sd.landed_commit = Some(commit_id.to_string());
     slice.updated_at = now;
     true
+}
+
+/// Refuse to take a lease from another holder whose process lives. One whose process is gone is
+/// left over from a dispatcher that died, also between two of its writes.
+fn others_lease(
+    proc_root: &Path,
+    boot_id: &str,
+    item: &WorkItem,
+    holder: &str,
+) -> Result<(), LedgerError> {
+    match &item.lease {
+        Some(lease) if lease.holder != holder && lease_process_alive(proc_root, boot_id, lease) => {
+            Err(LedgerError::LeaseMismatch {
+                id: item.id.clone(),
+                expected: lease.holder.clone(),
+                actual: holder.to_string(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Only a slice ever lands, so only a slice can be waited for.
