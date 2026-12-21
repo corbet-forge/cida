@@ -1,7 +1,7 @@
 //! Hold logging and 5-second stall self-check for the `cida run` dispatcher.
 //!
-//! - Every time a ready item is not started during a dispatch cycle, one JSON line is appended
-//!   to `<state_dir>/holds.jsonl` with: item, reason, since when, free bytes, reservations,
+//! - When a ready item is first held, or the reason of its hold changes, one JSON line is
+//!   appended to `<state_dir>/holds.jsonl` with: item, reason, since when, free bytes, reservations,
 //!   requested bytes, and the lock or prerequisite it waits on.
 //! - The current active hold set is atomically written to `<state_dir>/holds.json` so
 //!   `cida status` can inspect unfinished holds and the oldest hold lock-free.
@@ -132,9 +132,12 @@ impl HoldStore {
     /// same `(item, reason)` persists, updates the in-memory map, and appends one line to
     /// `<state_dir>/holds.jsonl`.
     pub fn record_hold(&mut self, mut entry: HoldEntry) -> Result<HoldEntry, String> {
+        // The log holds changes, not passes: an unchanged hold must not fill the disk.
         if let Some(prev) = self.active.get(&entry.item) {
             if prev.reason == entry.reason {
                 entry.since = prev.since;
+                self.active.insert(entry.item.clone(), entry.clone());
+                return Ok(entry);
             }
         }
         let line =

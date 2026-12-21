@@ -1345,6 +1345,7 @@ fi
         r#"
 [defaults]
 headroom_floor_mib = 4096
+retry_wait_secs = 0
 tick_ms = 50
 [executors.attempt]
 command = ["{}"]

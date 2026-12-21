@@ -1,0 +1,403 @@
+//! Turning a finished job into its ledger outcome. Nothing a job did is thrown away: while the
+//! ledger cannot take the outcome, the completion is kept and recorded again every tick.
+
+use super::config::{
+    item_env_vars, read_result_file, resolve_execution_outcome, KindExecutor, ResultPayload,
+};
+use super::probe::{self, Answer};
+use super::{classify_failure_reason, jobs, Dispatcher, JobCompletion, RunningJob};
+use crate::admit::peaks;
+use crate::admit::reservations::{self, now_epoch};
+use crate::ledger::model::{
+    FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
+};
+use std::fs;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// The outcome could not be stored; try again later.
+pub(super) struct NotStored;
+
+fn storage(error: &LedgerError) -> bool {
+    matches!(error, LedgerError::Io(_) | LedgerError::Corrupt(_))
+}
+
+impl Dispatcher {
+    pub(super) fn handle_completion(&mut self, done: JobCompletion) {
+        let Some(mut job) = self.active_jobs.remove(&done.item_id) else {
+            return;
+        };
+        if let Some(handle) = job.watcher.take() {
+            let _ = handle.join();
+        }
+        self.stats.completed += 1;
+        if done.timed_out {
+            self.stats.timed_out += 1;
+        }
+        if self.finish(&job, &done).is_err() {
+            self.unfinished.push((job, done));
+        }
+    }
+
+    /// Record again what the ledger could not take.
+    pub(super) fn retry_unfinished(&mut self) {
+        for (job, done) in std::mem::take(&mut self.unfinished) {
+            if self.finish(&job, &done).is_err() {
+                self.unfinished.push((job, done));
+            }
+        }
+    }
+
+    /// Ask a `landed` or `kept` question about an item.
+    pub(super) fn ask(&self, argv: &[String], item: &WorkItem, extra: &[(&str, &str)]) -> Answer {
+        let state = self.ledger.snapshot().ok();
+        let slice = item
+            .slice_id
+            .as_deref()
+            .and_then(|id| state.as_ref()?.items.get(id));
+        let unused = self.opts.state_dir.join("results").join("probe");
+        let mut env = item_env_vars(item, slice, &unused, &self.opts.ledger_dir);
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let timeout = Duration::from_secs(self.opts.config.defaults.probe_timeout_secs);
+        probe::ask(argv, &env, timeout)
+    }
+
+    /// Release what a job held once its end is dealt with.
+    pub(super) fn close_job(&mut self, job: &RunningJob) {
+        if job.kind == ItemKind::Landing
+            && self.active_publications.get(&job.repo) == Some(&job.record.item_id)
+        {
+            self.active_publications.remove(&job.repo);
+        }
+        // Whatever the job left behind in its unit ends with it.
+        if job.record.scoped {
+            let _ = Command::new(&self.opts.systemctl)
+                .args(["--user", "stop", &job.record.unit])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = reservations::remove_id(
+            &self.opts.state_dir,
+            &self.boot_id,
+            &job.record.reservation_id,
+        );
+        jobs::remove(&self.opts.ledger_dir, &job.record.item_id);
+    }
+
+    fn release(&mut self, job: &RunningJob) {
+        let _ = self
+            .ledger
+            .release_lease(&job.record.item_id, &job.record.holder, now_epoch());
+        self.close_job(job);
+    }
+
+    fn finish(&mut self, job: &RunningJob, done: &JobCompletion) -> Result<(), NotStored> {
+        let id = job.record.item_id.clone();
+        let item = match self.ledger.get(&id) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.close_job(job);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("cida run: cannot read {id}, keeping its result: {e}");
+                return Err(NotStored);
+            }
+        };
+        let exec = self.opts.config.executor_for(job.kind).cloned();
+        let (Some(exec), false) = (exec, item.state == ItemState::Terminal) else {
+            self.close_job(job);
+            return Ok(());
+        };
+        if done.lost {
+            // Ended without a trace: run it again. A landing is asked about before it starts.
+            eprintln!("cida run: job of {id} ended without an exit status");
+            self.release(job);
+            return Ok(());
+        }
+
+        // The cgroup peak written by `admit enter` is authoritative.
+        let cgroup_peak = fs::read_to_string(&job.record.peak_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&k| k > 0);
+        let payload_res = read_result_file(&job.record.result_file);
+        let payload = payload_res.as_ref().ok().and_then(|o| o.as_ref());
+        let peak_kib = cgroup_peak
+            .or_else(|| payload.and_then(|p| p.peak_kib).filter(|&k| k > 0))
+            .or_else(|| done.vm_hwm_kib.filter(|&k| k > 0));
+
+        if let Some(reason) = check_not_run(&item, done, &payload_res) {
+            self.check_again(job, &item, &reason);
+            return Ok(());
+        }
+        let outcome = match (&done.wait_error, &payload_res) {
+            (Some(error), _) => unjudged(&item, error, &exec),
+            (None, Err(error)) => unjudged(&item, error, &exec),
+            (None, Ok(_)) => match resolve_execution_outcome(
+                &item,
+                &exec,
+                done.exit_code,
+                done.timed_out,
+                payload,
+                peak_kib,
+            ) {
+                Ok(outcome) => Some(outcome),
+                Err(error) => unjudged(&item, &error, &exec),
+            },
+        };
+        let Some(outcome) = outcome else {
+            self.release(job);
+            return Ok(());
+        };
+        let outcome = self.verified(&item, &exec, outcome);
+
+        let now = now_epoch();
+        let recorded = self
+            .ledger
+            .record_outcome_with_peak(&id, outcome.clone(), peak_kib, now);
+        let (outcome, result) = match recorded {
+            Err(
+                LedgerError::SameMakerReview { .. }
+                | LedgerError::SameSessionReview { .. }
+                | LedgerError::ReviewedTipMismatch { .. },
+            ) if job.kind == ItemKind::Review => {
+                let invalid = Outcome::Invalid {
+                    reason: "review verdict rejected by ledger guard (reviewer not independent or \
+                             tip mismatch)"
+                        .to_string(),
+                };
+                let result =
+                    self.ledger
+                        .record_outcome_with_peak(&id, invalid.clone(), peak_kib, now);
+                (invalid, result)
+            }
+            result => (outcome, result),
+        };
+        match result {
+            Ok(result) => {
+                self.plan_retry_wait(&id, &outcome, result.created.first(), now);
+                self.record_peak(job, peak_kib, cgroup_peak.is_none());
+                if let Some((class, detail)) = classify_failure_reason(job.kind, &outcome) {
+                    self.observe_reason(&class, job, &detail, now);
+                }
+                self.close_job(job);
+            }
+            Err(e) if storage(&e) => {
+                eprintln!("cida run: cannot record the outcome of {id}, keeping it: {e}");
+                return Err(NotStored);
+            }
+            Err(e) => {
+                if !matches!(e, LedgerError::OrderNotComplete { .. }) {
+                    eprintln!("cida run: failed to record outcome for {id}: {e}");
+                }
+                self.release(job);
+            }
+        }
+        Ok(())
+    }
+
+    /// What a job claims, checked against the world before it is believed.
+    fn verified(&self, item: &WorkItem, exec: &KindExecutor, outcome: Outcome) -> Outcome {
+        match (&item.details, outcome) {
+            (ItemDetails::Landing(landing), outcome) => {
+                let Some(landed) = &exec.landed else {
+                    return outcome;
+                };
+                if matches!(outcome, Outcome::Queued { .. } | Outcome::Abandoned { .. }) {
+                    return outcome;
+                }
+                // The truth about a landing is the target branch, whatever the job said.
+                match self.ask(landed, item, &[]) {
+                    Answer::Yes => Outcome::Landed {
+                        commit_id: landing.commit_id.clone(),
+                    },
+                    Answer::No if outcome.is_landed() => Outcome::Refused {
+                        reason: RefusalReason::Transport,
+                        log: "reported landed, but the target branch does not contain the commit"
+                            .to_string(),
+                    },
+                    Answer::No | Answer::Unknown => outcome,
+                }
+            }
+            (
+                ItemDetails::Attempt(_),
+                Outcome::Passed {
+                    commit_id,
+                    commit_ref,
+                    base_commit,
+                    builder,
+                    builder_maker,
+                    builder_session,
+                    peak_kib,
+                },
+            ) => {
+                if let Some(kept) = &exec.kept {
+                    let extra = [
+                        ("CIDA_ITEM_COMMIT_ID", commit_id.as_str()),
+                        ("CIDA_ITEM_COMMIT_REF", commit_ref.as_str()),
+                    ];
+                    if self.ask(kept, item, &extra) != Answer::Yes {
+                        return Outcome::Failed {
+                            class: FailureClass::Transport,
+                            reason: format!("no ref keeps commit {commit_id}"),
+                        };
+                    }
+                }
+                Outcome::Passed {
+                    commit_id,
+                    commit_ref,
+                    base_commit,
+                    builder,
+                    builder_maker,
+                    builder_session,
+                    peak_kib,
+                }
+            }
+            (_, outcome) => outcome,
+        }
+    }
+
+    /// A check that did not run says nothing about the commit: wait and run it again, and hold
+    /// the item when that keeps happening.
+    fn check_again(&mut self, job: &RunningJob, item: &WorkItem, reason: &str) {
+        let now = now_epoch();
+        self.release(job);
+        let d = &self.opts.config.defaults;
+        let streak = self.memory.wait(
+            &item.id,
+            &item.id,
+            d.retry_wait_secs,
+            d.retry_wait_max_secs,
+            now,
+        );
+        if streak >= d.check_transport_limit {
+            self.memory.waits.remove(&item.id);
+            let why = format!("check could not run {streak} times: {reason}");
+            if let Err(e) = self
+                .ledger
+                .hold(&item.id, &why, Some("cida-run"), None, now)
+            {
+                eprintln!("cida run: cannot hold {}: {e}", item.id);
+            }
+        }
+        self.memory.save(&self.opts.ledger_dir);
+        self.observe_reason("check:transport", job, reason, now);
+    }
+
+    /// Transport failures, invalid verdicts and queued landings are retried after a wait.
+    fn plan_retry_wait(
+        &mut self,
+        id: &str,
+        outcome: &Outcome,
+        successor: Option<&WorkItem>,
+        now: i64,
+    ) {
+        let waits = matches!(
+            outcome,
+            Outcome::Failed {
+                class: FailureClass::Transport,
+                ..
+            } | Outcome::Invalid { .. }
+                | Outcome::Queued { .. }
+                | Outcome::Refused {
+                    reason: RefusalReason::Transport,
+                    ..
+                }
+        );
+        match successor {
+            Some(next) if waits => {
+                let d = &self.opts.config.defaults;
+                self.memory
+                    .wait(id, &next.id, d.retry_wait_secs, d.retry_wait_max_secs, now);
+            }
+            _ => {
+                if self.memory.waits.remove(id).is_none() {
+                    return;
+                }
+            }
+        }
+        self.memory.save(&self.opts.ledger_dir);
+    }
+
+    fn record_peak(&self, job: &RunningJob, peak_kib: Option<u64>, no_cgroup_peak: bool) {
+        // In scoped mode `admit enter` already recorded the cgroup peak.
+        if let Some(peak) = peak_kib {
+            if !self.opts.use_systemd || no_cgroup_peak {
+                let mut settings = self.opts.admit_settings.clone();
+                settings.peak_window = self.opts.config.defaults.peak_window;
+                settings.peak_margin_percent = self.opts.config.defaults.peak_margin_percent;
+                let _ = peaks::record_and_save_for(
+                    &self.opts.state_dir,
+                    job.kind.as_str(),
+                    Some(&job.repo),
+                    peak,
+                    &settings,
+                );
+            }
+        }
+    }
+
+    fn observe_reason(&mut self, class: &str, job: &RunningJob, detail: &str, now: i64) {
+        if let Some(fault) = self.reason_tracker.observe(
+            class,
+            &job.record.item_id,
+            job.kind.as_str(),
+            &job.repo,
+            detail,
+            now,
+        ) {
+            self.stats.faults += 1;
+            self.emit_fault(&fault);
+        }
+    }
+}
+
+/// Why this check gave no verdict about the commit, if it gave none.
+fn check_not_run(
+    item: &WorkItem,
+    done: &JobCompletion,
+    payload: &Result<Option<ResultPayload>, String>,
+) -> Option<String> {
+    if item.kind != ItemKind::Check || done.timed_out {
+        return None;
+    }
+    let payload = match payload {
+        Ok(payload) => payload.as_ref(),
+        Err(error) => return Some(error.clone()),
+    };
+    let word = payload.and_then(|p| p.outcome.as_deref());
+    let transport = word == Some("failed")
+        && payload.and_then(|p| p.class.as_deref()) == Some("transport")
+        || word.is_none() && done.exit_code == 75;
+    transport.then(|| {
+        payload
+            .and_then(|p| p.reason.clone())
+            .unwrap_or_else(|| "transport failure".to_string())
+    })
+}
+
+/// The outcome of a job whose result cannot be read or understood.
+fn unjudged(item: &WorkItem, error: &str, exec: &KindExecutor) -> Option<Outcome> {
+    let error = error.to_string();
+    Some(match item.kind {
+        ItemKind::Attempt => Outcome::Failed {
+            class: FailureClass::Build,
+            reason: error,
+        },
+        ItemKind::Review => Outcome::Invalid { reason: error },
+        ItemKind::Check => Outcome::Red { log: error },
+        ItemKind::Landing => Outcome::Refused {
+            // With a way to ask the target branch, try again; it is asked first.
+            reason: if exec.landed.is_some() {
+                RefusalReason::Transport
+            } else {
+                RefusalReason::CheckFailed
+            },
+            log: error,
+        },
+        ItemKind::Order | ItemKind::Slice => return None,
+    })
+}

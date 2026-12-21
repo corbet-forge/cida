@@ -1,0 +1,723 @@
+//! What `cida run` must survive: restarts, kills, broken result files, an unreachable or damaged
+//! ledger and jobs that report nonsense. Executors are small shell scripts in a temporary root.
+use cida::admit::Settings;
+use cida::dispatch::config::ExecutorConfig;
+use cida::dispatch::{DispatchOptions, DispatchStats, Dispatcher};
+use cida::ledger::model::*;
+use cida::ledger::store::log_path;
+use cida::ledger::Ledger;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+struct H {
+    root: PathBuf,
+}
+const PASS: &str = r#"echo "{\"outcome\":\"passed\",\"commit_id\":\"c-$CIDA_ITEM_ID\",\"builder_maker\":\"a\"}" > "$CIDA_RESULT_FILE""#;
+const LAND: &str = r#"echo "{\"outcome\":\"land\",\"reviewer\":\"r\",\"reviewer_maker\":\"b\",\"reviewed_base\":\"$CIDA_ITEM_BASE_COMMIT\",\"reviewed_tip\":\"$CIDA_ITEM_TIP_COMMIT\"}" > "$CIDA_RESULT_FILE""#;
+impl H {
+    fn new(n: &str) -> H {
+        let root = std::env::temp_dir().join(format!(
+            "cida-recovery-{}-{n}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for d in [
+            "ledger",
+            "state",
+            "proc/pressure",
+            "proc/sys/kernel/random",
+            "proc/self",
+            "cg/x",
+            "bin",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let w = |p: &str, s: &str| fs::write(root.join(p), s).unwrap();
+        w("proc/sys/kernel/random/boot_id", "boot-1\n");
+        w("proc/self/cgroup", "0::/x\n");
+        w("cg/x/memory.current", "1048576\n");
+        w("cg/x/memory.max", "max\n");
+        w(
+            "proc/meminfo",
+            "MemTotal: 67108864 kB\nMemAvailable: 50331648 kB\n",
+        );
+        w("proc/pressure/memory", "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+        w(
+            "proc/vmstat",
+            "pswpin 0\npswpout 0\nworkingset_refault_anon 0\n",
+        );
+        w(
+            "proc/stat",
+            "cpu  1 0 1 8 0 0 0 0 0 0\nctxt 1\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n",
+        );
+        H { root }
+    }
+    fn p(&self, s: &str) -> PathBuf {
+        self.root.join(s)
+    }
+    fn n(&self, f: &str) -> usize {
+        fs::read_to_string(self.p(f))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+    fn cfg(&self, defaults: &str, ex: &[(&str, &str, u64)]) -> PathBuf {
+        let mut t = format!("[defaults]\ntick_ms = 50\n{defaults}\n");
+        for (k, body, timeout) in ex {
+            let f = self.p(&format!("bin/{k}.sh"));
+            fs::write(&f, format!("#!/usr/bin/env bash\nset -uo pipefail\nR={}\necho $CIDA_ITEM_ID >> $R/runs-{k}\n{body}\n", self.root.display())).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            t += &format!("[executors.{k}]\ncommand = [\"{}\"]\ntimeout_secs = {timeout}\nallowance_mib = 256\n", f.display());
+        }
+        let c = self.p("ex.toml");
+        fs::write(&c, t).unwrap();
+        c
+    }
+    /// Give the last executor in `cfg` (the landing) a `landed` question.
+    fn landed(&self, cfg: &Path, test: &str) {
+        let f = self.p("bin/landed.sh");
+        fs::write(
+            &f,
+            format!("#!/usr/bin/env bash\nR={}\n{test}\n", self.root.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut t = fs::read_to_string(cfg).unwrap();
+        t += &format!("landed = [\"{}\"]\n", f.display());
+        fs::write(cfg, t).unwrap();
+    }
+    fn run(&self, cfg: &Path, ticks: u64) -> DispatchStats {
+        self.run_state(cfg, ticks, "state")
+    }
+    fn run_state(&self, cfg: &Path, ticks: u64, state: &str) -> DispatchStats {
+        self.try_run_state(cfg, ticks, state).unwrap()
+    }
+    fn try_run_state(&self, cfg: &Path, ticks: u64, state: &str) -> Result<DispatchStats, String> {
+        Dispatcher::new(DispatchOptions {
+            config: ExecutorConfig::load(cfg).unwrap(),
+            ledger_dir: self.p("ledger"),
+            state_dir: self.p(state),
+            proc_root: self.p("proc"),
+            cgroup_root: self.p("cg"),
+            systemd_run: "false".into(),
+            systemctl: "false".into(),
+            current_exe: PathBuf::from(env!("CARGO_BIN_EXE_cida")),
+            use_systemd: false,
+            admit_settings: Settings::default(),
+            until_idle: true,
+            max_ticks: Some(ticks),
+            tick_override_ms: Some(50),
+            holder_prefix: "t".into(),
+            test_stall_ready: false,
+        })
+        .run()
+    }
+    fn bin(&self, cfg: &Path, ticks: u64) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_cida"))
+            .arg("run")
+            .arg("--executors")
+            .arg(cfg)
+            .arg("--ledger-dir")
+            .arg(self.p("ledger"))
+            .arg("--state-dir")
+            .arg(self.p("state"))
+            .arg("--proc-root")
+            .arg(self.p("proc"))
+            .arg("--cgroup-root")
+            .arg(self.p("cg"))
+            .args([
+                "--no-systemd",
+                "--until-idle",
+                "--max-ticks",
+                &ticks.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+    fn l(&self) -> Ledger {
+        Ledger::open(self.p("ledger"))
+    }
+    fn slice(&self, repo: &str) -> WorkItem {
+        self.l()
+            .add_slice(repo, "t", None, None, &[], Some("b0"), None, 1)
+            .unwrap()
+    }
+    fn wait(&self, f: &str) {
+        let t = Instant::now();
+        while self.n(f) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(20), "no {f}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The unit is stopped (SIGTERM, a normal restart) while a landing has pushed and is still waiting for its settlement.
+#[test]
+fn a_stop_between_push_and_record_does_not_rebuild() {
+    let h = H::new("d01");
+    let s = h.slice("o/r");
+    // a forge: main moves only when the landing's base is main's tip; anything else is a conflict (exit 20)
+    fs::write(h.p("main"), "b0\n").unwrap();
+    let land = r#"echo "start $(date +%s.%N)" >> $R/land-times
+if [ "$(tail -1 $R/main)" = "$CIDA_ITEM_BASE_COMMIT" ]; then echo "$CIDA_ITEM_COMMIT_ID" >> $R/main; sleep 3; echo "end $(date +%s.%N)" >> $R/land-times; exit 0; fi
+exit 20"#;
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", land, 30),
+        ],
+    );
+    h.landed(&c, r#"grep -qx "$CIDA_ITEM_COMMIT_ID" $R/main"#);
+    let mut a = h.bin(&c, 2000);
+    h.wait("land-times");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(Command::new("kill")
+        .arg("-TERM")
+        .arg(a.id().to_string())
+        .status()
+        .unwrap()
+        .success());
+    a.wait().unwrap();
+    let st = h.run(&c, 80);
+    println!("main: {:?}", fs::read_to_string(h.p("main")).unwrap());
+    println!(
+        "landing runs {}, attempt runs {}, review runs {}, faults {}",
+        h.n("runs-landing"),
+        h.n("runs-attempt"),
+        h.n("runs-review"),
+        st.faults
+    );
+    println!(
+        "times {:?}",
+        fs::read_to_string(h.p("land-times"))
+            .unwrap()
+            .lines()
+            .take(4)
+            .collect::<Vec<_>>()
+    );
+    println!("slice {}", h.l().why(&s.id, 9).unwrap().summary);
+    assert_eq!(
+        h.n("runs-attempt"),
+        1,
+        "commit is on main, the engine keeps rebuilding it"
+    );
+}
+#[test]
+fn a_landing_with_a_broken_result_file_is_asked_for_and_not_repeated() {
+    let h = H::new("d02");
+    h.slice("o/r");
+    let c = h.cfg("", &[("attempt", PASS, 30), ("review", LAND, 30), ("check", "exit 0", 30), ("landing", r#"echo push >> $R/pushed; [ $(wc -l < $R/pushed) = 1 ] && printf '{"outcome":"landed","comm' > "$CIDA_RESULT_FILE"; exit 0"#, 30)]);
+    h.landed(&c, "test -s $R/pushed");
+    h.run(&c, 200);
+    println!("pushes {} attempts {}", h.n("pushed"), h.n("runs-attempt"));
+    assert_eq!((h.n("pushed"), h.n("runs-attempt")), (1, 1));
+}
+#[test]
+fn the_planner_runs_again_only_when_its_slices_change() {
+    let h = H::new("d03");
+    let o = h.l().add_order("o/r", "t", None, 1).unwrap();
+    h.l()
+        .add_slice("o/r", "t", Some(&o.id), None, &[], None, None, 1)
+        .unwrap();
+    let c = h.cfg(
+        "",
+        &[("order", "exit 0", 30), ("attempt", "sleep 3; exit 1", 30)],
+    );
+    let st = h.run(&c, 60);
+    println!(
+        "planner runs while one slice builds: {} in {} ticks of 50 ms, faults {}",
+        h.n("runs-order"),
+        st.ticks,
+        st.faults
+    );
+    assert!(h.n("runs-order") <= 2);
+}
+#[test]
+fn an_unknown_outcome_word_is_a_failed_attempt_that_counts() {
+    let h = H::new("d04");
+    h.slice("o/r");
+    let c = h.cfg(
+        "",
+        &[(
+            "attempt",
+            r#"echo '{"outcome":"clone_error"}' > "$CIDA_RESULT_FILE"; exit 1"#,
+            30,
+        )],
+    );
+    let st = h.run(&c, 60);
+    println!(
+        "runs {} faults {} items {}",
+        h.n("runs-attempt"),
+        st.faults,
+        h.l().snapshot().unwrap().items.len()
+    );
+    assert!(h.n("runs-attempt") <= 5);
+}
+#[test]
+fn transport_failures_are_retried_after_growing_waits() {
+    let h = H::new("d05");
+    h.slice("o/r");
+    let c = h.cfg("", &[("attempt", "exit 75", 30)]);
+    let t = Instant::now();
+    let st = h.run(&c, 60);
+    println!(
+        "runs {} in {:?} faults {}",
+        h.n("runs-attempt"),
+        t.elapsed(),
+        st.faults
+    );
+    assert!(h.n("runs-attempt") <= 5);
+}
+#[test]
+fn a_damaged_ledger_is_loud() {
+    let h = H::new("d07");
+    for _ in 0..3 {
+        h.slice("o/r");
+    }
+    let p = log_path(&h.p("ledger"));
+    let mut raw = fs::read(&p).unwrap();
+    raw[40] ^= 1;
+    fs::write(&p, raw).unwrap();
+    let c = h.cfg("", &[("attempt", PASS, 30)]);
+    let out = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .arg("run")
+        .arg("--executors")
+        .arg(&c)
+        .arg("--ledger-dir")
+        .arg(h.p("ledger"))
+        .arg("--state-dir")
+        .arg(h.p("state"))
+        .arg("--proc-root")
+        .arg(h.p("proc"))
+        .arg("--cgroup-root")
+        .arg(h.p("cg"))
+        .args(["--no-systemd", "--max-ticks", "40", "--json"])
+        .output()
+        .unwrap();
+    println!(
+        "rc {:?} out {:?} err {:?}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .arg("status")
+        .arg("--ledger-dir")
+        .arg(h.p("ledger"))
+        .arg("--state-dir")
+        .arg(h.p("state"))
+        .arg("--proc-root")
+        .arg(h.p("proc"))
+        .arg("--cgroup-root")
+        .arg(h.p("cg"))
+        .output()
+        .unwrap();
+    println!(
+        "status rc {:?}: {} {}",
+        s.status.code(),
+        String::from_utf8_lossy(&s.stdout),
+        String::from_utf8_lossy(&s.stderr)
+    );
+    assert!(
+        !out.status.success()
+            || !out.stderr.is_empty()
+            || !fs::read_to_string(h.p("state/events.jsonl"))
+                .unwrap_or_default()
+                .is_empty(),
+        "dispatcher idles for ever in silence"
+    );
+}
+#[test]
+fn an_old_result_file_is_not_taken_as_a_verdict() {
+    let h = H::new("d08");
+    let s = h.slice("o/r");
+    let l = h.l();
+    let a = l.commission_attempt(&s.id, 1).unwrap();
+    let r = l
+        .record_outcome(
+            &a.id,
+            Outcome::Passed {
+                builder_session: None,
+                base_commit: None,
+                commit_id: "c".into(),
+                commit_ref: String::new(),
+                builder: None,
+                builder_maker: Some("a".into()),
+                peak_kib: None,
+            },
+            1,
+        )
+        .unwrap()
+        .created[0]
+        .clone();
+    let k = l
+        .record_outcome(
+            &r.id,
+            Outcome::Land {
+                reviewer_session: None,
+                reviewer: "r".into(),
+                reviewer_maker: "b".into(),
+                reviewed_base: "b0".into(),
+                reviewed_tip: "c".into(),
+            },
+            1,
+        )
+        .unwrap()
+        .created[0]
+        .clone();
+    // left by an earlier process: run_seq restarts at 1 in every process, the file is never removed
+    fs::create_dir_all(h.p("state/results")).unwrap();
+    fs::write(
+        h.p(&format!("state/results/{}.1.json", k.id)),
+        r#"{"outcome":"green"}"#,
+    )
+    .unwrap();
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", "sleep 9", 30),
+            ("check", "exit 1", 30),
+            ("landing", "echo push >> $R/pushed", 30),
+        ],
+    );
+    h.run(&c, 40);
+    println!(
+        "check {:?}; pushes {}",
+        l.get(&k.id).unwrap().unwrap().outcome,
+        h.n("pushed")
+    );
+    assert_eq!(
+        h.n("pushed"),
+        0,
+        "red check recorded green from an old file and landed"
+    );
+}
+#[test]
+fn an_outcome_the_ledger_refuses_to_store_is_kept() {
+    let h = H::new("d09");
+    let s = h.slice("o/r");
+    // the ledger refuses writes for 1 s from the moment of the first push (stands for a full disk)
+    let land = r#"echo push >> $R/pushed
+if [ $(wc -l < $R/pushed) = 1 ]; then chmod 444 $R/ledger/ledger.log; ( sleep 1; chmod 644 $R/ledger/ledger.log ) >/dev/null 2>&1 & fi
+exit 0"#;
+    let c = h.cfg(
+        "lease_ttl_secs = 2\nlease_renew_secs = 1",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", land, 30),
+        ],
+    );
+    h.landed(&c, "test -s $R/pushed");
+    h.run(&c, 200);
+    println!(
+        "pushes {} {}",
+        h.n("pushed"),
+        h.l().why(&s.id, 9).unwrap().summary
+    );
+    assert_eq!(h.n("pushed"), 1);
+}
+#[test]
+fn the_hold_log_records_changes_only() {
+    let h = H::new("d10");
+    for _ in 0..10 {
+        h.l().add_order("o/r", "t", None, 1).unwrap();
+    }
+    h.slice("o/r");
+    let c = h.cfg("", &[("attempt", "sleep 2; exit 1", 30)]);
+    let st = h.run(&c, 40);
+    let b = fs::metadata(h.p("state/holds.jsonl")).unwrap().len();
+    println!(
+        "{} lines, {b} bytes in {} ticks for 10 open orders = {} MB a day at one tick a second",
+        h.n("state/holds.jsonl"),
+        st.ticks,
+        b * 86400 / st.ticks / 1_000_000
+    );
+    assert!(h.n("state/holds.jsonl") <= 20);
+}
+#[test]
+fn one_ledger_has_one_dispatcher() {
+    let h = H::new("d11");
+    let l = h.l();
+    for i in 0..6 {
+        let s = h.slice("o/r");
+        let a = l.commission_attempt(&s.id, 1).unwrap();
+        let t = format!("c{i}");
+        let r = l
+            .record_outcome(
+                &a.id,
+                Outcome::Passed {
+                    builder_session: None,
+                    base_commit: None,
+                    commit_id: t.clone(),
+                    commit_ref: String::new(),
+                    builder: None,
+                    builder_maker: Some("a".into()),
+                    peak_kib: None,
+                },
+                1,
+            )
+            .unwrap()
+            .created[0]
+            .clone();
+        let k = l
+            .record_outcome(
+                &r.id,
+                Outcome::Land {
+                    reviewer_session: None,
+                    reviewer: "r".into(),
+                    reviewer_maker: "b".into(),
+                    reviewed_base: "b0".into(),
+                    reviewed_tip: t,
+                },
+                1,
+            )
+            .unwrap()
+            .created[0]
+            .clone();
+        l.record_outcome(&k.id, Outcome::Green, 1).unwrap();
+    }
+    let c = h.cfg("", &[("landing", r#"mkdir $R/busy 2>/dev/null || echo overlap >> $R/overlaps; sleep 0.2; rmdir $R/busy 2>/dev/null; exit 0"#, 30)]);
+    let r = std::thread::scope(|s| {
+        let x = s.spawn(|| h.try_run_state(&c, 200, "state"));
+        let y = s.spawn(|| h.try_run_state(&c, 200, "state2"));
+        (x.join().unwrap(), y.join().unwrap())
+    });
+    println!(
+        "{r:?} landing runs {} overlaps {}",
+        h.n("runs-landing"),
+        h.n("overlaps")
+    );
+    assert_eq!(h.n("runs-landing"), 6);
+    let idle = |r: &Result<DispatchStats, String>| r.as_ref().map_or(true, |s| s.started == 0);
+    assert_eq!(
+        (idle(&r.0) || idle(&r.1), h.n("overlaps")),
+        (true, 0),
+        "both dispatchers work on one ledger"
+    );
+}
+#[test]
+fn a_landing_that_timed_out_after_publishing_is_not_repeated() {
+    let h = H::new("d12");
+    h.slice("o/r");
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", "echo push >> $R/pushed; exec sleep 5", 1),
+        ],
+    );
+    h.landed(&c, "test -s $R/pushed");
+    let st = h.run(&c, 90);
+    println!(
+        "pushes {} timeouts {} faults {}",
+        h.n("pushed"),
+        st.timed_out,
+        st.faults
+    );
+    assert_eq!(h.n("pushed"), 1);
+}
+#[test]
+fn a_green_word_with_a_failing_exit_is_not_green() {
+    let h = H::new("d13");
+    h.slice("o/r");
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            (
+                "check",
+                r#"echo '{"outcome":"green"}' > "$CIDA_RESULT_FILE"; exit 137"#,
+                30,
+            ),
+            ("landing", "echo push >> $R/pushed", 30),
+        ],
+    );
+    h.run(&c, 60);
+    assert_eq!(
+        h.n("pushed"),
+        0,
+        "check process died with 137 and still counted as green"
+    );
+}
+
+fn kill(child: &mut Child, signal: &str) {
+    assert!(Command::new("kill")
+        .arg(signal)
+        .arg(child.id().to_string())
+        .status()
+        .unwrap()
+        .success());
+    child.wait().unwrap();
+}
+const FULL: &str = r#"echo start >> $R/built; sleep 2; echo end >> $R/built
+"#;
+#[test]
+fn a_killed_dispatcher_adopts_the_running_build_and_landing() {
+    let h = H::new("kill");
+    let s = h.slice("o/r");
+    fs::write(h.p("main"), "b0\n").unwrap();
+    let build = format!("{FULL}{PASS}");
+    let land = r#"echo "$CIDA_ITEM_COMMIT_ID" >> $R/main; sleep 2"#;
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", &build, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", land, 30),
+        ],
+    );
+    h.landed(&c, r#"grep -qx "$CIDA_ITEM_COMMIT_ID" $R/main"#);
+    for marker in ["built", "runs-landing"] {
+        let mut d = h.bin(&c, 4000);
+        h.wait(marker);
+        std::thread::sleep(Duration::from_millis(200));
+        kill(&mut d, "-KILL");
+    }
+    h.run(&c, 200);
+    assert_eq!(
+        (
+            h.n("runs-attempt"),
+            h.n("runs-review"),
+            h.n("runs-landing"),
+            h.n("built")
+        ),
+        (1, 1, 1, 2)
+    );
+    assert!(
+        h.l().why(&s.id, 9).unwrap().summary.contains("landed"),
+        "{}",
+        h.l().why(&s.id, 9).unwrap().summary
+    );
+    assert_eq!(fs::read_dir(h.p("ledger/jobs")).unwrap().count(), 0);
+}
+#[test]
+fn a_stopped_dispatcher_leaves_a_long_job_to_the_next_one() {
+    let h = H::new("drain");
+    h.slice("o/r");
+    let build = format!("{FULL}{PASS}");
+    let c = h.cfg(
+        "stop_wait_secs = 0",
+        &[("attempt", &build, 30), ("review", "sleep 9", 30)],
+    );
+    let mut d = h.bin(&c, 4000);
+    h.wait("built");
+    let asked = Instant::now();
+    kill(&mut d, "-TERM");
+    assert!(
+        asked.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(h.n("built"), 1, "the job was waited for");
+    let st = h.run(&c, 60);
+    assert_eq!(
+        (h.n("runs-attempt"), h.n("built"), h.n("runs-review")),
+        (1, 2, 1),
+        "{st:?}"
+    );
+}
+#[test]
+fn an_adopted_job_keeps_its_time_limit() {
+    let h = H::new("adopt-timeout");
+    h.slice("o/r");
+    let c = h.cfg("stop_wait_secs = 0\nretry_wait_secs = 600", &[("attempt", "if [ $(wc -l < $R/runs-attempt) = 1 ]; then sleep 30; echo late >> $R/late; fi; exit 75", 2)]);
+    let mut d = h.bin(&c, 4000);
+    h.wait("runs-attempt");
+    kill(&mut d, "-KILL");
+    let started = Instant::now();
+    let st = h.run(&c, 80);
+    // the adopted build is stopped at its limit, and only then is a second one started
+    assert_eq!(
+        (st.timed_out, h.n("runs-attempt"), h.n("late")),
+        (1, 2, 0),
+        "{st:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+#[test]
+fn a_commit_no_ref_keeps_is_not_passed() {
+    let h = H::new("kept");
+    h.slice("o/r");
+    let c = h.cfg("", &[("attempt", PASS, 30)]);
+    let mut t = fs::read_to_string(&c).unwrap();
+    t += "kept = [\"false\"]\n";
+    fs::write(&c, t).unwrap();
+    h.run(&c, 40);
+    let state = h.l().snapshot().unwrap();
+    assert!(state.items.values().all(|i| i.kind != ItemKind::Review));
+    assert!(state.items.values().any(|i| matches!(
+        &i.outcome,
+        Some(Outcome::Failed {
+            class: FailureClass::Transport,
+            ..
+        })
+    )));
+    assert_eq!(h.n("runs-attempt"), 1, "a transport retry waits");
+}
+#[test]
+fn a_check_that_cannot_run_is_not_red_and_ends_held() {
+    let h = H::new("check-transport");
+    h.slice("o/r");
+    let c = h.cfg(
+        "retry_wait_secs = 0",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "exit 75", 30),
+        ],
+    );
+    h.run(&c, 200);
+    assert_eq!((h.n("runs-check"), h.n("runs-attempt")), (6, 1));
+    let state = h.l().snapshot().unwrap();
+    let check = state
+        .items
+        .values()
+        .find(|i| i.kind == ItemKind::Check)
+        .unwrap();
+    assert_eq!(check.state, ItemState::Held, "{check:?}");
+    assert!(check.outcome.is_none());
+}
+#[test]
+fn a_complete_order_closes_by_itself() {
+    let h = H::new("close");
+    let o = h.l().add_order("o/r", "t", None, 1).unwrap();
+    let s = h
+        .l()
+        .add_slice("o/r", "t", Some(&o.id), None, &[], Some("b0"), None, 1)
+        .unwrap();
+    h.l().set_order_plan_empty(&o.id, true, 1).unwrap();
+    let c = h.cfg(
+        "",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "exit 0", 30),
+            ("landing", "exit 0", 30),
+        ],
+    );
+    h.run(&c, 100);
+    assert!(matches!(
+        h.l().get(&s.id).unwrap().unwrap().outcome,
+        Some(Outcome::Landed { .. })
+    ));
+    assert_eq!(
+        h.l().get(&o.id).unwrap().unwrap().outcome,
+        Some(Outcome::Done)
+    );
+}

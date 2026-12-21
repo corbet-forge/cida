@@ -11,26 +11,30 @@
 //! 7. Records a hold line for every ready item not started, and raises an engine fault if any
 //!    fitting ready item stays unstarted for 5 seconds.
 
+mod adopt;
 pub mod cli;
 pub mod config;
+mod finish;
 pub mod holds;
+mod jobs;
+mod memory;
+mod probe;
 
 use crate::admit::peaks;
 use crate::admit::probe::{SensorReading, SensorSampler};
 use crate::admit::reservations::{self, now_epoch};
 use crate::admit::{decide_dispatch, stop_kib_for, DispatchAdmissionRule, PeakSource, Settings};
-use crate::dispatch::config::{
-    expand_command, item_env_vars, read_result_file, resolve_execution_outcome, ExecutorConfig,
-    KindExecutor,
-};
+use crate::dispatch::config::{expand_command, item_env_vars, ExecutorConfig, KindExecutor};
 use crate::dispatch::holds::{
     EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, ReasonClassTracker, SelfCheckTracker,
 };
-use crate::ledger::model::{ItemKind, ItemState, LedgerError, Outcome, WorkItem};
+use crate::ledger::model::{ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem};
 use crate::ledger::{measured_peak_for, Ledger};
+use jobs::JobRecord;
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,14 +92,9 @@ pub struct DispatchStats {
 }
 
 struct RunningJob {
-    item_id: String,
     kind: ItemKind,
     repo: String,
-    holder: String,
-    reservation_id: String,
-    unit: String,
-    result_file: PathBuf,
-    peak_file: PathBuf,
+    record: JobRecord,
     started_at_mono: Instant,
     last_renewed_epoch: i64,
     timeout: Option<Duration>,
@@ -110,6 +109,22 @@ struct JobCompletion {
     timed_out: bool,
     vm_hwm_kib: Option<u64>,
     wait_error: Option<String>,
+    /// An adopted job that ended without recording its exit status.
+    lost: bool,
+}
+
+/// What a watcher thread watches.
+enum Watched {
+    Child {
+        child: Child,
+        record: JobRecord,
+        systemctl: String,
+        sample_vm_hwm: bool,
+    },
+    Adopted {
+        record: JobRecord,
+        systemctl: String,
+    },
 }
 
 /// Single-process dispatcher loop owning sensors, holds, publication serialization, leases, and
@@ -128,6 +143,12 @@ pub struct Dispatcher {
     active_publications: HashMap<String, String>,
     run_seq: u64,
     stats: DispatchStats,
+    /// Finished jobs whose outcome the ledger could not take yet; nothing starts meanwhile.
+    unfinished: Vec<(RunningJob, JobCompletion)>,
+    memory: memory::Memory,
+    ledger_errors: u32,
+    /// Stopping on purpose: nothing new starts.
+    draining: bool,
     /// Optional external stop flag (e.g. signal handler or test harness).
     stop_flag: Arc<AtomicBool>,
 }
@@ -151,6 +172,10 @@ impl Dispatcher {
         );
         let boot_id = reservations::current_boot_id(&opts.proc_root);
         let owner_uid = reservations::self_uid(&opts.proc_root);
+        let memory = memory::Memory::load(&opts.ledger_dir);
+        let mut opts = opts;
+        // Job records name these files; a later dispatcher may start elsewhere.
+        opts.state_dir = std::path::absolute(&opts.state_dir).unwrap_or(opts.state_dir);
         Dispatcher {
             opts,
             ledger,
@@ -165,6 +190,10 @@ impl Dispatcher {
             active_publications: HashMap::new(),
             run_seq: 0,
             stats: DispatchStats::default(),
+            unfinished: Vec::new(),
+            memory,
+            ledger_errors: 0,
+            draining: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -199,20 +228,31 @@ impl Dispatcher {
         fs::create_dir_all(self.opts.state_dir.join("logs"))
             .map_err(|e| format!("cannot create logs dir: {e}"))?;
 
-        let _instance_lock = acquire_dispatch_lock(&self.opts.state_dir)?;
-
-        // Initial startup reconciliation: recover expired/dead leases, missing successors, and
-        // released dependents before taking the first dispatch step.
-        let now = now_epoch();
-        let _ = self.ledger.reconcile(now);
-
+        // The lock sits beside the ledger: one dispatcher per ledger, whatever its state dir.
+        let _instance_lock = acquire_dispatch_lock(&self.opts.ledger_dir)?;
         let (tx, rx) = mpsc::channel::<JobCompletion>();
+
+        while !self.check_ledger()? {
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Jobs an earlier dispatcher left are taken over before reconciliation could free their
+        // items for a second start.
+        self.adopt_jobs(&tx);
+        let _ = self.ledger.reconcile(now_epoch());
+        let mut stop_deadline: Option<Instant> = None;
         let tick_dur = self.opts.tick_duration();
         let mut next_tick = Instant::now();
 
         loop {
             if self.stop_flag.load(Ordering::Acquire) {
-                break;
+                self.draining = true;
+                let wait = Duration::from_secs(self.opts.config.defaults.stop_wait_secs);
+                let deadline = *stop_deadline.get_or_insert_with(|| Instant::now() + wait);
+                let nothing_left = self.active_jobs.is_empty() && self.unfinished.is_empty();
+                if nothing_left || Instant::now() >= deadline {
+                    // What still runs keeps its journal record and is adopted next time.
+                    return Ok(self.stats.clone());
+                }
             }
 
             // 1. Drain any completions already queued.
@@ -230,6 +270,10 @@ impl Dispatcher {
 
                 // Enforce timeouts and renew active leases.
                 self.check_timeouts_and_renew(tick_now);
+
+                if self.check_ledger()? {
+                    self.retry_unfinished();
+                }
 
                 // Periodic reconciliation (recovers externally expired leases / released prereqs).
                 let _ = self.ledger.reconcile(tick_now);
@@ -279,7 +323,7 @@ impl Dispatcher {
     /// True when no jobs are running and the ledger has no `Running` or dispatchable `Ready`
     /// items (excluding items that have no configured executor, e.g. bare `Order` containers).
     fn is_idle(&self) -> bool {
-        if !self.active_jobs.is_empty() {
+        if !self.active_jobs.is_empty() || !self.unfinished.is_empty() {
             return false;
         }
         let Ok(state) = self.ledger.snapshot() else {
@@ -288,6 +332,11 @@ impl Dispatcher {
         for item in state.items.values() {
             match item.state {
                 ItemState::Running => return false,
+                // An order waits for its slices to change before its planner runs again.
+                ItemState::Ready
+                    if item.kind == ItemKind::Order
+                        && self.memory.planned.get(&item.id)
+                            == Some(&adopt::order_signature(&state, item)) => {}
                 ItemState::Ready
                     if item.kind == ItemKind::Slice
                         || self.opts.config.executor_for(item.kind).is_some() =>
@@ -300,59 +349,67 @@ impl Dispatcher {
         true
     }
 
-    fn shutdown_active_jobs(&mut self, rx: &mpsc::Receiver<JobCompletion>) {
-        if self.active_jobs.is_empty() {
-            return;
+    /// Whether the ledger can be read; a ledger that stays unreadable ends the dispatcher loudly.
+    fn check_ledger(&mut self) -> Result<bool, String> {
+        let error = match self.ledger.snapshot() {
+            Ok(_) => {
+                self.ledger_errors = 0;
+                return Ok(true);
+            }
+            Err(e) => e,
+        };
+        self.ledger_errors += 1;
+        // A damaged ledger is seen a few times before it is believed; other errors may pass.
+        let limit = if matches!(error, LedgerError::Corrupt(_)) {
+            3
+        } else {
+            30
+        };
+        if self.ledger_errors < limit {
+            return Ok(false);
         }
+        let now = now_epoch();
+        self.stats.faults += 1;
+        self.emit_fault(&EngineFaultEvent {
+            ts: crate::admit::peaks::format_iso8601_utc(now),
+            epoch: now,
+            event: "engine_fault".to_string(),
+            code: "ledger_unreadable".to_string(),
+            item: "-".to_string(),
+            kind: "-".to_string(),
+            repo: "-".to_string(),
+            unstarted_secs: 0,
+            free_bytes: 0,
+            reservations_bytes: 0,
+            allowance_bytes: 0,
+            detail: error.to_string(),
+            reason_class: None,
+            class_count: None,
+        });
+        Err(format!("ledger unreadable: {error}"))
+    }
+
+    /// End of a bounded run (`--max-ticks`): stop every job and free its item.
+    fn shutdown_active_jobs(&mut self, rx: &mpsc::Receiver<JobCompletion>) {
         for job in self.active_jobs.values() {
             job.kill_flag.store(true, Ordering::Release);
-            if self.opts.use_systemd {
-                let _ = Command::new(&self.opts.systemctl)
-                    .args(["--user", "stop", &job.unit])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.active_jobs.is_empty() && Instant::now() < deadline {
             if let Ok(done) = rx.recv_timeout(Duration::from_millis(50)) {
-                // Release lease & reservation cleanly on forced shutdown instead of recording failure.
+                // Release lease & reservation instead of recording a failure.
                 if let Some(mut job) = self.active_jobs.remove(&done.item_id) {
                     if let Some(h) = job.watcher.take() {
                         let _ = h.join();
                     }
-                    if job.kind == ItemKind::Landing {
-                        self.active_publications.remove(&job.repo);
-                    }
-                    let _ = reservations::remove_id(
-                        &self.opts.state_dir,
-                        &self.boot_id,
-                        &job.reservation_id,
+                    let _ = self.ledger.release_lease(
+                        &job.record.item_id,
+                        &job.record.holder,
+                        now_epoch(),
                     );
-                    let _ = self
-                        .ledger
-                        .release_lease(&job.item_id, &job.holder, now_epoch());
+                    self.close_job(&job);
                 }
             }
-        }
-        // Clean up any stubborn handles.
-        let leftover: Vec<RunningJob> = std::mem::take(&mut self.active_jobs)
-            .into_values()
-            .collect();
-        for mut job in leftover {
-            if let Some(h) = job.watcher.take() {
-                let _ = h.join();
-            }
-            if job.kind == ItemKind::Landing {
-                self.active_publications.remove(&job.repo);
-            }
-            let _ =
-                reservations::remove_id(&self.opts.state_dir, &self.boot_id, &job.reservation_id);
-            let _ = self
-                .ledger
-                .release_lease(&job.item_id, &job.holder, now_epoch());
         }
     }
 
@@ -360,26 +417,22 @@ impl Dispatcher {
         let renew_every = self.opts.config.defaults.lease_renew_secs.max(1);
         let ttl = self.opts.config.defaults.lease_ttl_secs.max(1);
 
-        for job in self.active_jobs.values_mut() {
-            if let Some(timeout) = job.timeout {
-                if job.started_at_mono.elapsed() >= timeout
-                    && !job.timed_out_flag.swap(true, Ordering::AcqRel)
-                {
-                    job.kill_flag.store(true, Ordering::Release);
-                    if self.opts.use_systemd {
-                        let _ = Command::new(&self.opts.systemctl)
-                            .args(["--user", "stop", &job.unit])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                }
+        let ledger = &self.ledger;
+        let unfinished = self.unfinished.iter_mut().map(|(job, _)| (job, false));
+        let running = self.active_jobs.values_mut().map(|job| (job, true));
+        for (job, running) in running.chain(unfinished) {
+            if running
+                && job
+                    .timeout
+                    .is_some_and(|t| job.started_at_mono.elapsed() >= t)
+                && !job.timed_out_flag.swap(true, Ordering::AcqRel)
+            {
+                // The watcher stops the job.
+                job.kill_flag.store(true, Ordering::Release);
             }
             if now.saturating_sub(job.last_renewed_epoch) >= renew_every
-                && self
-                    .ledger
-                    .renew_lease(&job.item_id, &job.holder, ttl, now)
+                && ledger
+                    .renew_lease(&job.record.item_id, &job.record.holder, ttl, now)
                     .is_ok()
             {
                 job.last_renewed_epoch = now;
@@ -387,187 +440,14 @@ impl Dispatcher {
         }
     }
 
-    fn handle_completion(&mut self, done: JobCompletion) {
-        let Some(mut job) = self.active_jobs.remove(&done.item_id) else {
-            return;
-        };
-        if let Some(handle) = job.watcher.take() {
-            let _ = handle.join();
-        }
-        if job.kind == ItemKind::Landing
-            && self.active_publications.get(&job.repo) == Some(&job.item_id)
-        {
-            self.active_publications.remove(&job.repo);
-        }
-        // Always ensure reservation is removed (idempotent if `admit enter` already removed it).
-        let _ = reservations::remove_id(&self.opts.state_dir, &self.boot_id, &job.reservation_id);
-
-        let now = now_epoch();
-        self.stats.completed += 1;
-        if done.timed_out {
-            self.stats.timed_out += 1;
-        }
-
-        // Measure peak memory: cgroup peak written by `admit enter` is authoritative; fall back to
-        // result JSON `peak_kib` or `/proc/<pid>/status` VmHWM when running unscoped.
-        let cgroup_peak = fs::read_to_string(&job.peak_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&k| k > 0);
-        let payload_res = read_result_file(&job.result_file);
-        let payload = payload_res.as_ref().ok().and_then(|o| o.as_ref());
-        let peak_kib = cgroup_peak
-            .or_else(|| payload.and_then(|p| p.peak_kib).filter(|&k| k > 0))
-            .or_else(|| done.vm_hwm_kib.filter(|&k| k > 0));
-
-        // Record measured peak in admit's `peaks.json` (in scoped mode `admit enter` already
-        // recorded cgroup peak, so only write here when unscoped or when peak came from payload).
-        if let Some(pk) = peak_kib {
-            if !self.opts.use_systemd || cgroup_peak.is_none() {
-                let mut peak_settings = self.opts.admit_settings.clone();
-                peak_settings.peak_window = self.opts.config.defaults.peak_window;
-                peak_settings.peak_margin_percent = self.opts.config.defaults.peak_margin_percent;
-                let _ = peaks::record_and_save_for(
-                    &self.opts.state_dir,
-                    job.kind.as_str(),
-                    Some(&job.repo),
-                    pk,
-                    &peak_settings,
-                );
-            }
-        }
-
-        let Ok(Some(item)) = self.ledger.get(&job.item_id) else {
-            return;
-        };
-        let Some(exec) = self.opts.config.executor_for(job.kind) else {
-            let _ = self.ledger.release_lease(&job.item_id, &job.holder, now);
-            return;
-        };
-
-        let outcome = if let Some(wait_err) = done.wait_error {
-            match job.kind {
-                ItemKind::Attempt => Outcome::Failed {
-                    class: crate::ledger::model::FailureClass::Transport,
-                    reason: wait_err,
-                },
-                ItemKind::Review => Outcome::Invalid { reason: wait_err },
-                ItemKind::Check => Outcome::Red { log: wait_err },
-                ItemKind::Landing => Outcome::Refused {
-                    reason: crate::ledger::model::RefusalReason::Transport,
-                    log: wait_err,
-                },
-                _ => {
-                    let _ = self.ledger.release_lease(&job.item_id, &job.holder, now);
-                    return;
-                }
-            }
-        } else if let Err(parse_err) = &payload_res {
-            match job.kind {
-                ItemKind::Attempt => Outcome::Failed {
-                    class: crate::ledger::model::FailureClass::Build,
-                    reason: parse_err.clone(),
-                },
-                ItemKind::Review => Outcome::Invalid {
-                    reason: parse_err.clone(),
-                },
-                ItemKind::Check => Outcome::Red {
-                    log: parse_err.clone(),
-                },
-                ItemKind::Landing => Outcome::Refused {
-                    reason: crate::ledger::model::RefusalReason::CheckFailed,
-                    log: parse_err.clone(),
-                },
-                _ => {
-                    let _ = self.ledger.release_lease(&job.item_id, &job.holder, now);
-                    return;
-                }
-            }
-        } else {
-            match resolve_execution_outcome(
-                &item,
-                exec,
-                done.exit_code,
-                done.timed_out,
-                payload,
-                peak_kib,
-            ) {
-                Ok(o) => o,
-                Err(err) => {
-                    eprintln!(
-                        "cida run: outcome resolution error for {}: {err}",
-                        job.item_id
-                    );
-                    let _ = self.ledger.release_lease(&job.item_id, &job.holder, now);
-                    return;
-                }
-            }
-        };
-
-        let failure_class_info = classify_failure_reason(job.kind, &outcome);
-        match self
-            .ledger
-            .record_outcome_with_peak(&job.item_id, outcome, peak_kib, now)
-        {
-            Ok(_) => {
-                if let Some((reason_class, detail)) = failure_class_info {
-                    if let Some(fault) = self.reason_tracker.observe(
-                        &reason_class,
-                        &job.item_id,
-                        job.kind.as_str(),
-                        &job.repo,
-                        &detail,
-                        now,
-                    ) {
-                        self.stats.faults += 1;
-                        self.emit_fault(&fault);
-                    }
-                }
-            }
-            Err(
-                LedgerError::SameMakerReview { .. }
-                | LedgerError::SameSessionReview { .. }
-                | LedgerError::ReviewedTipMismatch { .. },
-            ) if job.kind == ItemKind::Review => {
-                let invalid_reason =
-                    "review verdict rejected by ledger guard (reviewer not independent or tip mismatch)"
-                        .to_string();
-                let _ = self.ledger.record_outcome_with_peak(
-                    &job.item_id,
-                    Outcome::Invalid {
-                        reason: invalid_reason.clone(),
-                    },
-                    peak_kib,
-                    now,
-                );
-                if let Some(fault) = self.reason_tracker.observe(
-                    "review:invalid",
-                    &job.item_id,
-                    job.kind.as_str(),
-                    &job.repo,
-                    &invalid_reason,
-                    now,
-                ) {
-                    self.stats.faults += 1;
-                    self.emit_fault(&fault);
-                }
-            }
-            Err(LedgerError::OrderNotComplete { .. }) if job.kind == ItemKind::Order => {
-                // Order still has unlanded slices or non-empty plan: release lease so it stays
-                // open until all slices land.
-                let _ = self.ledger.release_lease(&job.item_id, &job.holder, now);
-            }
-            Err(e) => {
-                eprintln!(
-                    "cida run: failed to record outcome for {}: {e}",
-                    job.item_id
-                );
-                let _ = self.ledger.release_lease(&job.item_id, &job.holder, now);
-            }
-        }
-    }
-
     fn dispatch_pass(&mut self, now: i64, tx: &mpsc::Sender<JobCompletion>) {
+        if self.draining || !self.unfinished.is_empty() {
+            return;
+        }
+        if let Ok(state) = self.ledger.snapshot() {
+            self.close_orders(&state, now);
+        }
+
         // 1. Commission initial attempts for any Ready Slice without a custom slice executor.
         if self.opts.config.executor_for(ItemKind::Slice).is_none() {
             if let Ok(state) = self.ledger.snapshot() {
@@ -671,6 +551,22 @@ impl Dispatcher {
                 still_held.insert(item.id.clone());
                 continue;
             };
+
+            let not_before = self.memory.not_before(&item.id);
+            let signature =
+                (item.kind == ItemKind::Order).then(|| adopt::order_signature(&state, &item));
+            let unchanged_order =
+                signature.is_some() && self.memory.planned.get(&item.id) == signature.as_ref();
+            if not_before > now || unchanged_order {
+                let (reason, waiting_on) = if unchanged_order {
+                    ("order_unchanged", "a change of its slices".to_string())
+                } else {
+                    ("retry_wait", format!("time:{not_before}"))
+                };
+                self.hold_without_start(&item, &reading_res, reason, waiting_on, now, next_wakeup);
+                still_held.insert(item.id.clone());
+                continue;
+            }
 
             // Publication serialization: ONLY `Landing` is serialized per repository.
             if item.kind == ItemKind::Landing {
@@ -885,6 +781,31 @@ impl Dispatcher {
                 .slice_id
                 .as_deref()
                 .and_then(|sid| state.items.get(sid));
+            // Before a landing starts, ask the target branch: a commit already there is landed.
+            if let Some(answer) = self.landed_before_start(&item, &exec) {
+                if answer != probe::Answer::No {
+                    let _ = reservations::remove_id(&self.opts.state_dir, &self.boot_id, &res_id);
+                    if answer == probe::Answer::Yes {
+                        self.record_already_landed(&item, now);
+                    } else {
+                        let d = &self.opts.config.defaults;
+                        let (base, max) = (d.retry_wait_secs, d.retry_wait_max_secs);
+                        self.memory.wait(&item.id, &item.id, base, max, now);
+                        self.memory.save(&self.opts.ledger_dir);
+                        let waiting_on = "the target branch cannot be read".to_string();
+                        self.hold_without_start(
+                            &item,
+                            &reading_res,
+                            "forge_unreadable",
+                            waiting_on,
+                            now,
+                            next_wakeup,
+                        );
+                        still_held.insert(item.id.clone());
+                    }
+                    continue;
+                }
+            }
             match self.start_admitted_job(
                 &item,
                 owning_slice,
@@ -896,6 +817,10 @@ impl Dispatcher {
                 tx,
             ) {
                 Ok(()) => {
+                    if let Some(signature) = signature {
+                        self.memory.planned.insert(item.id.clone(), signature);
+                        self.memory.save(&self.opts.ledger_dir);
+                    }
                     if item.kind == ItemKind::Landing {
                         running_landings.insert(item.repo.clone(), item.id.clone());
                     }
@@ -949,6 +874,51 @@ impl Dispatcher {
                 self.emit_fault(fault);
             }
             let _ = self.ledger.reconcile(now);
+        }
+    }
+
+    fn hold_without_start(
+        &mut self,
+        item: &WorkItem,
+        reading_res: &Result<SensorReading, String>,
+        reason: &str,
+        waiting_on: String,
+        now: i64,
+        next_wakeup: i64,
+    ) {
+        let (free_b, res_b, psi, sw_out, sw_in) = self.sensor_hold_numbers(reading_res, now);
+        let _ = self.holds.record_hold(HoldEntry {
+            item: item.id.clone(),
+            kind: item.kind.as_str().to_string(),
+            repo: item.repo.clone(),
+            reason: reason.to_string(),
+            since: now,
+            recorded_at: now,
+            free_bytes: free_b,
+            reservations_bytes: res_b,
+            requested_bytes: 0,
+            waiting_on,
+            owner: Some(self.opts.holder_prefix.clone()),
+            psi_full_pct: psi,
+            swapout_mib_per_s: sw_out,
+            swapin_mib_per_s: sw_in,
+            next_wakeup_epoch: next_wakeup,
+        });
+    }
+
+    fn landed_before_start(&self, item: &WorkItem, exec: &KindExecutor) -> Option<probe::Answer> {
+        let landed = exec.landed.as_ref()?;
+        (item.kind == ItemKind::Landing).then(|| self.ask(landed, item, &[]))
+    }
+
+    fn record_already_landed(&mut self, item: &WorkItem, now: i64) {
+        if let ItemDetails::Landing(landing) = &item.details {
+            let outcome = Outcome::Landed {
+                commit_id: landing.commit_id.clone(),
+            };
+            if let Err(e) = self.ledger.record_outcome(&item.id, outcome, now) {
+                eprintln!("cida run: cannot record {} as landed: {e}", item.id);
+            }
         }
     }
 
@@ -1069,38 +1039,50 @@ impl Dispatcher {
             .acquire_lease(&item.id, &holder, std::process::id(), ttl, now)
             .map_err(|e| format!("acquire lease: {e}"))?;
 
-        let result_file = self.opts.state_dir.join("results").join(format!(
-            "{}.{}.{}.json",
-            item.id,
-            std::process::id(),
-            seq
-        ));
-        let peak_file = self.opts.state_dir.join("peaks").join(format!(
-            "{}.{}.{}.kib",
-            item.id,
-            std::process::id(),
-            seq
-        ));
-        let log_file = self.opts.state_dir.join("logs").join(format!(
-            "{}.{}.{}.log",
-            item.id,
-            std::process::id(),
-            seq
-        ));
+        let file = |dir: &str, ext: &str| {
+            self.opts.state_dir.join(dir).join(format!(
+                "{}.{}.{}.{ext}",
+                item.id,
+                std::process::id(),
+                seq
+            ))
+        };
+        let record = JobRecord {
+            item_id: item.id.clone(),
+            holder: holder.clone(),
+            reservation_id: res_id.to_string(),
+            unit: reservations::unit_for(res_id),
+            scoped: self.opts.use_systemd,
+            result_file: file("results", "json"),
+            peak_file: file("peaks", "kib"),
+            exit_file: file("results", "exit"),
+            pid_file: file("results", "pid"),
+            started_epoch: now,
+        };
+        let log_file = file("logs", "log");
+        let unit = record.unit.clone();
+        // A file left by an earlier process with the same pid is never read as this job's.
+        for stale in [
+            &record.result_file,
+            &record.peak_file,
+            &record.exit_file,
+            &record.pid_file,
+        ] {
+            let _ = fs::remove_file(stale);
+        }
 
-        // A dispatcher that was killed may have left jobs running; they must not be able to write
-        // into, or leave behind, the file this job's verdict is read from (the name carries our
-        // pid, and a file left by an earlier process with the same pid is removed).
-        let _ = fs::remove_file(&result_file);
-        let _ = fs::remove_file(&peak_file);
-
-        let expanded = expand_command(&exec.command, item, owning_slice, &result_file);
+        let expanded = expand_command(&exec.command, item, owning_slice, &record.result_file);
         let Some((prog, args)) = expanded.split_first() else {
             let _ = self.ledger.release_lease(&item.id, &holder, now);
             return Err("expanded command is empty".to_string());
         };
-        let env_vars = item_env_vars(item, owning_slice, &result_file, &self.opts.ledger_dir);
-        let unit = reservations::unit_for(res_id);
+        let wrapped = record.wrap(prog, args);
+        let env_vars = item_env_vars(
+            item,
+            owning_slice,
+            &record.result_file,
+            &self.opts.ledger_dir,
+        );
 
         let log_out = OpenOptions::new()
             .create(true)
@@ -1114,6 +1096,10 @@ impl Dispatcher {
         let log_err = log_out.try_clone().map_err(|e| {
             let _ = self.ledger.release_lease(&item.id, &holder, now);
             format!("clone job log handle: {e}")
+        })?;
+        // Journalled before it runs, so that no job ever runs unrecorded.
+        jobs::save(&self.opts.ledger_dir, &record).inspect_err(|_| {
+            let _ = self.ledger.release_lease(&item.id, &holder, now);
         })?;
 
         let mut cmd = if self.opts.use_systemd {
@@ -1140,6 +1126,13 @@ impl Dispatcher {
             if tasks_max > 0 {
                 c.arg(format!("--property=TasksMax={tasks_max}"));
             }
+            // Even with no dispatcher left the unit does not run for ever.
+            if exec.timeout_secs > 0 {
+                let max = exec
+                    .timeout_secs
+                    .saturating_add(self.opts.config.defaults.stop_wait_secs + 60);
+                c.arg(format!("--property=RuntimeMaxSec={max}"));
+            }
             c.arg("--")
                 .arg(&self.opts.current_exe)
                 .args(["admit", "enter", "--id", res_id, "--state-dir"])
@@ -1151,16 +1144,15 @@ impl Dispatcher {
                 .arg("--systemctl")
                 .arg(&self.opts.systemctl)
                 .arg("--peak-out")
-                .arg(&peak_file)
+                .arg(&record.peak_file)
                 .arg("--peak-window")
                 .arg(self.opts.config.defaults.peak_window.to_string())
                 .arg("--")
-                .arg(prog)
-                .args(args);
+                .args(&wrapped);
             c
         } else {
-            let mut c = Command::new(prog);
-            c.args(args);
+            let mut c = Command::new(&wrapped[0]);
+            c.args(&wrapped[1..]);
             c
         };
 
@@ -1169,24 +1161,48 @@ impl Dispatcher {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err));
+            .stderr(Stdio::from(log_err))
+            // A signal to the dispatcher's group does not reach the job.
+            .process_group(0);
 
         let child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
+                jobs::remove(&self.opts.ledger_dir, &item.id);
                 let _ = self.ledger.release_lease(&item.id, &holder, now);
                 return Err(format!("spawn failed for {}: {e}", item.id));
             }
         };
 
+        let timeout = (exec.timeout_secs > 0).then(|| Duration::from_secs(exec.timeout_secs));
+        let watched = Watched::Child {
+            child,
+            record: record.clone(),
+            systemctl: self.opts.systemctl.clone(),
+            sample_vm_hwm: !self.opts.use_systemd,
+        };
+        self.track(item, record, watched, timeout, Instant::now(), now, tx);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn track(
+        &mut self,
+        item: &WorkItem,
+        record: JobRecord,
+        watched: Watched,
+        timeout: Option<Duration>,
+        started_at_mono: Instant,
+        now: i64,
+        tx: &mpsc::Sender<JobCompletion>,
+    ) {
         let kill_flag = Arc::new(AtomicBool::new(false));
         let timed_out_flag = Arc::new(AtomicBool::new(false));
         let watcher = spawn_job_watcher(
             item.id.clone(),
-            child,
+            watched,
             Arc::clone(&kill_flag),
             Arc::clone(&timed_out_flag),
-            !self.opts.use_systemd,
             tx.clone(),
         );
 
@@ -1197,23 +1213,17 @@ impl Dispatcher {
         self.active_jobs.insert(
             item.id.clone(),
             RunningJob {
-                item_id: item.id.clone(),
                 kind: item.kind,
                 repo: item.repo.clone(),
-                holder,
-                reservation_id: res_id.to_string(),
-                unit,
-                result_file,
-                peak_file,
-                started_at_mono: Instant::now(),
+                record,
+                started_at_mono,
                 last_renewed_epoch: now,
-                timeout: (exec.timeout_secs > 0).then(|| Duration::from_secs(exec.timeout_secs)),
+                timeout,
                 kill_flag,
                 timed_out_flag,
                 watcher: Some(watcher),
             },
         );
-        Ok(())
     }
 }
 
@@ -1251,76 +1261,79 @@ fn read_proc_vm_hwm_kib(pid: u32) -> Option<u64> {
 
 fn spawn_job_watcher(
     item_id: String,
-    mut child: Child,
+    watched: Watched,
     kill_flag: Arc<AtomicBool>,
     timed_out_flag: Arc<AtomicBool>,
-    sample_vm_hwm: bool,
     tx: mpsc::Sender<JobCompletion>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let pid = child.id();
-        let mut max_vm_hwm: Option<u64> = None;
-        let mut poll_count: u32 = 0;
-
-        loop {
-            if kill_flag.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let timed_out = timed_out_flag.load(Ordering::Acquire);
-                match child.wait() {
-                    Ok(status) => {
-                        let _ = tx.send(JobCompletion {
-                            item_id,
-                            exit_code: exit_status_code(status),
-                            timed_out,
-                            vm_hwm_kib: max_vm_hwm,
-                            wait_error: None,
-                        });
+        let mut done = JobCompletion {
+            item_id,
+            exit_code: 1,
+            timed_out: false,
+            vm_hwm_kib: None,
+            wait_error: None,
+            lost: false,
+        };
+        match watched {
+            Watched::Child {
+                mut child,
+                record,
+                systemctl,
+                sample_vm_hwm,
+            } => {
+                let pid = child.id();
+                let mut poll_count: u32 = 0;
+                let status = loop {
+                    if kill_flag.load(Ordering::Acquire) {
+                        record.stop(&systemctl);
+                        if let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                            let _ = kill_process_group(group, Signal::KILL);
+                        }
+                        let _ = child.kill();
+                        break child.wait();
                     }
-                    Err(e) => {
-                        let _ = tx.send(JobCompletion {
-                            item_id,
-                            exit_code: 1,
-                            timed_out,
-                            vm_hwm_kib: max_vm_hwm,
-                            wait_error: Some(format!("wait after kill failed: {e}")),
-                        });
+                    if sample_vm_hwm && poll_count.is_multiple_of(8) {
+                        if let Some(hwm) = read_proc_vm_hwm_kib(pid) {
+                            done.vm_hwm_kib = Some(done.vm_hwm_kib.map_or(hwm, |old| old.max(hwm)));
+                        }
                     }
-                }
-                return;
-            }
-
-            if sample_vm_hwm && poll_count.is_multiple_of(8) {
-                if let Some(hwm) = read_proc_vm_hwm_kib(pid) {
-                    max_vm_hwm = Some(max_vm_hwm.map_or(hwm, |old| old.max(hwm)));
-                }
-            }
-            poll_count = poll_count.wrapping_add(1);
-
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let timed_out = timed_out_flag.load(Ordering::Acquire);
-                    let _ = tx.send(JobCompletion {
-                        item_id,
-                        exit_code: exit_status_code(status),
-                        timed_out,
-                        vm_hwm_kib: max_vm_hwm,
-                        wait_error: None,
-                    });
-                    return;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(25)),
-                Err(e) => {
-                    let _ = tx.send(JobCompletion {
-                        item_id,
-                        exit_code: 1,
-                        timed_out: timed_out_flag.load(Ordering::Acquire),
-                        vm_hwm_kib: max_vm_hwm,
-                        wait_error: Some(format!("try_wait failed: {e}")),
-                    });
-                    return;
+                    poll_count = poll_count.wrapping_add(1);
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => thread::sleep(Duration::from_millis(25)),
+                        Err(e) => break Err(e),
+                    }
+                };
+                match status {
+                    Ok(status) => done.exit_code = exit_status_code(status),
+                    Err(e) => done.wait_error = Some(format!("wait failed: {e}")),
                 }
             }
+            Watched::Adopted { record, systemctl } => loop {
+                if kill_flag.load(Ordering::Acquire) {
+                    record.stop(&systemctl);
+                    done.exit_code = 137;
+                    break;
+                }
+                let ended = record.exit_code();
+                // Looked at again after the job is seen gone: it records, then exits.
+                let ended = match ended {
+                    None if !record.alive(&systemctl) => {
+                        done.lost = record.exit_code().is_none();
+                        record.exit_code().or(Some(1))
+                    }
+                    ended => ended,
+                };
+                if let Some(code) = ended {
+                    done.exit_code = code;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            },
         }
+        done.timed_out = timed_out_flag.load(Ordering::Acquire);
+        let _ = tx.send(done);
     })
 }
 
@@ -1343,8 +1356,10 @@ fn classify_failure_reason(kind: ItemKind, outcome: &Outcome) -> Option<(String,
     }
 }
 
-fn acquire_dispatch_lock(state_dir: &Path) -> Result<File, String> {
-    let path = state_dir.join("dispatch.lock");
+fn acquire_dispatch_lock(ledger_dir: &Path) -> Result<File, String> {
+    fs::create_dir_all(ledger_dir)
+        .map_err(|e| format!("cannot create {}: {e}", ledger_dir.display()))?;
+    let path = ledger_dir.join("dispatch.lock");
     let file = OpenOptions::new()
         .create(true)
         .read(true)

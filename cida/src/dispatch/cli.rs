@@ -177,6 +177,14 @@ pub fn run_main(args: &[String]) -> i32 {
     };
 
     let mut dispatcher = Dispatcher::new(opts);
+    // A stop on purpose: nothing new starts, running jobs are waited for and then left to the
+    // next dispatcher.
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        if let Err(e) = signal_hook::flag::register(signal, dispatcher.stop_handle()) {
+            eprintln!("cida run: cannot handle signal {signal}: {e}");
+            return 1;
+        }
+    }
     match dispatcher.run() {
         Ok(stats) => {
             if json {

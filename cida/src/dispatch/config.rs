@@ -48,6 +48,17 @@ pub struct DefaultsConfig {
     pub reason_class_fault_threshold: usize,
     /// Rolling window in seconds for detecting a growing failure reason class (default: 300).
     pub reason_class_window_secs: i64,
+    /// Wait before a transport, invalid or queued retry; it doubles each time (default: 60).
+    pub retry_wait_secs: i64,
+    /// Longest such wait (default: 3600).
+    pub retry_wait_max_secs: i64,
+    /// Failures to run a check at all before the item is held (default: 6).
+    pub check_transport_limit: u32,
+    /// How long a dispatcher stopped on purpose waits for running jobs before it leaves them to
+    /// be adopted (default: 30).
+    pub stop_wait_secs: u64,
+    /// Time limit of a `landed` or `kept` question (default: 30).
+    pub probe_timeout_secs: u64,
 }
 
 impl Default for DefaultsConfig {
@@ -68,6 +79,11 @@ impl Default for DefaultsConfig {
             tick_ms: 1000,
             reason_class_fault_threshold: 3,
             reason_class_window_secs: 300,
+            retry_wait_secs: 60,
+            retry_wait_max_secs: 3600,
+            check_transport_limit: 6,
+            stop_wait_secs: 30,
+            probe_timeout_secs: 30,
         }
     }
 }
@@ -120,6 +136,14 @@ pub struct KindExecutor {
     /// Optional canonical outcome/reason spec used when the job times out.
     #[serde(default)]
     pub on_timeout: Option<String>,
+    /// Landing only: asks "is `CIDA_ITEM_COMMIT_ID` contained in the target branch?"
+    /// (exit 0 yes, 1 no, else unknown). The answer outranks the landing's own report.
+    #[serde(default)]
+    pub landed: Option<Vec<String>>,
+    /// Attempt only: verifies (or creates) the ref that keeps `CIDA_ITEM_COMMIT_ID` before the
+    /// attempt is recorded as passed (exit 0 kept).
+    #[serde(default)]
+    pub kept: Option<Vec<String>>,
 }
 
 /// Top-level TOML executor configuration file.
@@ -149,6 +173,30 @@ pub enum MappedOutcome {
 }
 
 impl MappedOutcome {
+    fn is_success(self) -> bool {
+        use MappedOutcome as M;
+        matches!(
+            self,
+            M::Done | M::Passed | M::Land | M::Green | M::Landed | M::Queued
+        )
+    }
+
+    fn fits(self, kind: ItemKind) -> bool {
+        use MappedOutcome as M;
+        match kind {
+            ItemKind::Order => matches!(self, M::Done | M::Abandoned),
+            ItemKind::Slice => matches!(self, M::Abandoned),
+            ItemKind::Attempt => {
+                matches!(self, M::Passed | M::Failed(_) | M::TimedOut | M::Abandoned)
+            }
+            ItemKind::Review => matches!(self, M::Land | M::Fix | M::Invalid | M::Abandoned),
+            ItemKind::Check => matches!(self, M::Green | M::Red | M::Abandoned),
+            ItemKind::Landing => {
+                matches!(self, M::Landed | M::Queued | M::Refused(_) | M::Abandoned)
+            }
+        }
+    }
+
     pub fn parse(spec: &str) -> Result<MappedOutcome, String> {
         let norm = spec.trim().to_ascii_lowercase();
         match norm.as_str() {
@@ -201,7 +249,8 @@ impl ExecutorConfig {
             .to_string_lossy()
             .into_owned();
         for exec in cfg.executors.values_mut() {
-            for arg in &mut exec.command {
+            let probes = exec.landed.iter_mut().chain(exec.kept.iter_mut()).flatten();
+            for arg in exec.command.iter_mut().chain(probes) {
                 if arg.contains("{config_dir}") {
                     *arg = arg.replace("{config_dir}", &dir);
                 }
@@ -502,6 +551,31 @@ pub fn read_result_file(path: &Path) -> Result<Option<ResultPayload>, String> {
         .map_err(|e| format!("invalid JSON in result file {}: {e}", path.display()))
 }
 
+/// The outcome a result file's word names, after the executor's own `outcomes` table.
+fn word_outcome(
+    exec: &KindExecutor,
+    raw: &str,
+    payload: Option<&ResultPayload>,
+) -> Option<MappedOutcome> {
+    let target = exec.outcomes.get(raw).map(String::as_str).unwrap_or(raw);
+    // Also `outcome = "failed"` + `class` and `outcome = "refused"` + `refusal`.
+    match target.trim().to_ascii_lowercase().as_str() {
+        "failed" => Some(MappedOutcome::Failed(
+            payload
+                .and_then(|p| p.class.as_deref())
+                .and_then(FailureClass::parse)
+                .unwrap_or(FailureClass::Build),
+        )),
+        "refused" => Some(MappedOutcome::Refused(
+            payload
+                .and_then(|p| p.refusal.as_deref())
+                .and_then(RefusalReason::parse)
+                .unwrap_or(RefusalReason::CheckFailed),
+        )),
+        _ => MappedOutcome::parse(target).ok(),
+    }
+}
+
 fn default_exit_mapping(kind: ItemKind, exit_code: i32) -> MappedOutcome {
     match kind {
         ItemKind::Order => {
@@ -569,50 +643,55 @@ pub fn resolve_execution_outcome(
     payload: Option<&ResultPayload>,
     measured_peak_kib: Option<u64>,
 ) -> Result<Outcome, String> {
+    let mut unknown_word = None;
     let mapped = if timed_out {
         match &exec.on_timeout {
             Some(spec) => MappedOutcome::parse(spec)?,
             None => default_timeout_mapping(item.kind),
         }
-    } else if let Some(raw_outcome) = payload.and_then(|p| p.outcome.as_deref()) {
-        let target_str = exec
-            .outcomes
-            .get(raw_outcome)
-            .map(String::as_str)
-            .unwrap_or(raw_outcome);
-        // Support separate `outcome = "failed"` + `class = "transport"` or
-        // `outcome = "refused"` + `refusal = "conflict"`.
-        let lower = target_str.trim().to_ascii_lowercase();
-        if lower == "failed" {
-            let class = payload
-                .and_then(|p| p.class.as_deref())
-                .and_then(FailureClass::parse)
-                .unwrap_or(FailureClass::Build);
-            MappedOutcome::Failed(class)
-        } else if lower == "refused" {
-            let refusal = payload
-                .and_then(|p| p.refusal.as_deref())
-                .and_then(RefusalReason::parse)
-                .unwrap_or(RefusalReason::CheckFailed);
-            MappedOutcome::Refused(refusal)
-        } else {
-            MappedOutcome::parse(target_str)?
-        }
     } else {
         let code_key = exit_code.to_string();
-        if let Some(spec) = exec
+        let by_code = match exec
             .exit_codes
             .get(&code_key)
             .or_else(|| exec.exit_codes.get("default"))
         {
-            MappedOutcome::parse(spec)?
-        } else {
-            default_exit_mapping(item.kind, exit_code)
+            Some(spec) => MappedOutcome::parse(spec)?,
+            None => default_exit_mapping(item.kind, exit_code),
+        };
+        match payload.and_then(|p| p.outcome.as_deref()) {
+            None => by_code,
+            Some(raw) => {
+                let word = word_outcome(exec, raw, payload)
+                    .filter(|m| m.fits(item.kind))
+                    .unwrap_or_else(|| {
+                        unknown_word = Some(format!("unknown outcome word '{raw}'"));
+                        match item.kind {
+                            ItemKind::Review => MappedOutcome::Invalid,
+                            ItemKind::Check => MappedOutcome::Red,
+                            ItemKind::Landing => MappedOutcome::Refused(RefusalReason::Transport),
+                            _ => MappedOutcome::Failed(FailureClass::Build),
+                        }
+                    });
+                // A success needs the word and exit status 0: a process that died is not
+                // believed. A failing status that names a success counts as a plain failure.
+                if exit_code != 0 && word.is_success() {
+                    if by_code.is_success() {
+                        default_exit_mapping(item.kind, 1)
+                    } else {
+                        by_code
+                    }
+                } else {
+                    word
+                }
+            }
         }
     };
 
     let reason_text = || -> String {
-        if timed_out {
+        if let Some(word) = &unknown_word {
+            word.clone()
+        } else if timed_out {
             format!("timed out after {}s", exec.timeout_secs)
         } else {
             payload

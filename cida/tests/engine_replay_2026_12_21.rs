@@ -225,6 +225,7 @@ fn standard_toml(attempt: &Path, review: &Path, check: &Path, land: &Path) -> Ex
         r#"
 [defaults]
 tick_ms = 40
+retry_wait_secs = 0
 default_allowance_mib = 1024
 
 [executors.attempt]
@@ -568,6 +569,7 @@ EOF
         r#"
 [defaults]
 tick_ms = 40
+retry_wait_secs = 0
 default_allowance_mib = 1024
 
 [executors.order]
