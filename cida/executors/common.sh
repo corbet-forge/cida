@@ -8,8 +8,12 @@
 
 # The forge token is for reading main's CI status and nothing else: it leaves the environment here,
 # so no session, check or publishing command started by these scripts inherits it.
+# The dispatcher hands a landing the token on stdin, so that no environment on the way holds it.
 forge_token=${CIDA_FORGE_TOKEN:-}
-unset CIDA_FORGE_TOKEN
+if [ "${CIDA_FORGE_TOKEN_STDIN:-}" = 1 ]; then
+  IFS= read -r forge_token || true
+fi
+unset CIDA_FORGE_TOKEN CIDA_FORGE_TOKEN_STDIN
 
 WORK_ROOT=${CIDA_WORK_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/cida/work}
 REPO=${CIDA_ITEM_REPO:?}

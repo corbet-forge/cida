@@ -14,7 +14,7 @@ use crate::ledger::model::{
 };
 use std::fs;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The outcome could not be stored; try again later.
 pub(super) struct NotStored;
@@ -43,7 +43,8 @@ impl Dispatcher {
     /// Record again what the ledger could not take.
     pub(super) fn retry_unfinished(&mut self) {
         for (job, done) in std::mem::take(&mut self.unfinished) {
-            if self.finish(&job, &done).is_err() {
+            let wait = job.ask_again_at.get().is_some_and(|at| Instant::now() < at);
+            if wait || self.finish(&job, &done).is_err() {
                 self.unfinished.push((job, done));
             }
         }
@@ -336,14 +337,18 @@ impl Dispatcher {
                     ];
                     let answer = self.ask(kept, item, &extra);
                     if answer == Answer::Unknown {
-                        let asked = job.kept_unknown.get() + 1;
+                        // Asked for as long as it takes: a built commit is never dropped unheard.
+                        let asked = job.kept_unknown.get().saturating_add(1);
                         job.kept_unknown.set(asked);
-                        if asked < self.opts.config.defaults.check_transport_limit {
+                        let wait = self.opts.tick_duration() * (1 << asked.min(6));
+                        job.ask_again_at.set(Some(Instant::now() + wait));
+                        if asked == self.opts.config.defaults.check_transport_limit {
                             eprintln!(
-                                "cida run: no answer whether {commit_id} is kept; asking again"
+                                "cida run: ENGINE FAULT [kept_unanswered] item={}: {asked} times no answer whether {commit_id} is kept; still asking",
+                                item.id
                             );
-                            return None;
                         }
+                        return None;
                     }
                     if answer != Answer::Yes {
                         return Some(Outcome::Failed {

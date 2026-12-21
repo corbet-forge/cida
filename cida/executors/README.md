@@ -68,8 +68,12 @@ A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. A landing publishes exactly the checked commit, and only while main's
 own CI is not red (no status counts as not red); otherwise it waits: it is asked again without
-end, with growing waits, and lands once main is green. `CIDA_FORGE_TOKEN` is read for that question
-only and is not passed on to sessions, checks or the publishing command.
+end, with growing waits, and lands once main is green. `CIDA_FORGE_TOKEN` stays in the
+dispatcher: no job inherits it, a landing gets it on its stdin for that question, and `cida run`
+closes its own `/proc` entry to the jobs. Give it to that one process only
+(`CIDA_FORGE_TOKEN=... exec cida run ...`), not to a shell that lives on. This keeps it out of
+every environment; it is no wall against code the builder runs, which can use whatever else the
+account can read.
 
 ## Who may review
 

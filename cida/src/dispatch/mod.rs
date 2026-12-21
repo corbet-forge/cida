@@ -97,6 +97,8 @@ struct RunningJob {
     record: JobRecord,
     /// How often the `kept` question about this job's commit got no answer.
     kept_unknown: std::cell::Cell<u32>,
+    /// Not before then is it asked again.
+    ask_again_at: std::cell::Cell<Option<Instant>>,
     started_at_mono: Instant,
     last_renewed_epoch: i64,
     timeout: Option<Duration>,
@@ -129,6 +131,9 @@ enum Watched {
     },
 }
 
+/// The one secret a job may be given.
+pub const FORGE_TOKEN: &str = "CIDA_FORGE_TOKEN";
+
 /// Single-process dispatcher loop owning sensors, holds, publication serialization, leases, and
 /// child execution.
 pub struct Dispatcher {
@@ -151,6 +156,8 @@ pub struct Dispatcher {
     ledger_errors: u32,
     /// The pressure counters could not be read at the last pass (said once).
     pressure_unknown: bool,
+    /// `CIDA_FORGE_TOKEN` of this process. No job inherits it; a landing gets it on its stdin.
+    forge_token: Option<String>,
     /// Stopping on purpose: nothing new starts.
     draining: bool,
     /// Optional external stop flag (e.g. signal handler or test harness).
@@ -199,6 +206,7 @@ impl Dispatcher {
             memory,
             ledger_errors: 0,
             pressure_unknown: false,
+            forge_token: std::env::var(FORGE_TOKEN).ok().filter(|t| !t.is_empty()),
             draining: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -488,7 +496,12 @@ impl Dispatcher {
     }
 
     fn dispatch_pass(&mut self, now: i64, tx: &mpsc::Sender<JobCompletion>) {
-        if self.draining || !self.unfinished.is_empty() {
+        // A commit whose `kept` question is open holds back only itself.
+        let ledger_behind = self
+            .unfinished
+            .iter()
+            .any(|(j, _)| j.kept_unknown.get() == 0);
+        if self.draining || ledger_behind {
             return;
         }
         // 1. Commission initial attempts for any Ready Slice without a custom slice executor.
@@ -1260,16 +1273,28 @@ impl Dispatcher {
             c
         };
 
+        cmd.env_remove(FORGE_TOKEN);
+        let token = self
+            .forge_token
+            .clone()
+            .filter(|_| item.kind == ItemKind::Landing);
+        if token.is_some() {
+            cmd.env("CIDA_FORGE_TOKEN_STDIN", "1");
+        }
         for (k, v) in env_vars {
             cmd.env(k, v);
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            // A signal to the dispatcher's group does not reach the job.
-            .process_group(0);
+        cmd.stdin(if token.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        // A signal to the dispatcher's group does not reach the job.
+        .process_group(0);
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(ch) => ch,
             Err(e) => {
                 jobs::remove(&self.opts.ledger_dir, &item.id);
@@ -1277,6 +1302,12 @@ impl Dispatcher {
                 return Err(format!("spawn failed for {}: {e}", item.id));
             }
         };
+        if let (Some(token), Some(mut input)) = (token, child.stdin.take()) {
+            // A short line into an empty pipe: it cannot block, and the job reads it when it likes.
+            if let Err(e) = std::io::Write::write_all(&mut input, format!("{token}\n").as_bytes()) {
+                eprintln!("cida run: cannot hand {} the forge token: {e}", item.id);
+            }
+        }
 
         let timeout = (exec.timeout_secs > 0).then(|| Duration::from_secs(exec.timeout_secs));
         let watched = Watched::Child {
@@ -1321,6 +1352,7 @@ impl Dispatcher {
                 repo: item.repo.clone(),
                 record,
                 kept_unknown: Default::default(),
+                ask_again_at: Default::default(),
                 started_at_mono,
                 last_renewed_epoch: now,
                 timeout,

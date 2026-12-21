@@ -176,6 +176,14 @@ pub fn run_main(args: &[String]) -> i32 {
         test_stall_ready,
     };
 
+    // Jobs run as the same account: without this they could read this process's environment,
+    // which holds the forge token, from /proc.
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        eprintln!("cida run: cannot close this process to its jobs: {e}");
+        return 1;
+    }
     let mut dispatcher = Dispatcher::new(opts);
     // A stop on purpose: nothing new starts, running jobs are waited for and then left to the
     // next dispatcher.

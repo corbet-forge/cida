@@ -47,6 +47,15 @@ echo "$*" > "$STANDIN_DIR/argv.$n"
 # What the builder's checkout offers: remotes and anything under .git that names the forge.
 { git remote; grep -rl "$CIDA_FORGE_URL" .git || true; } > "$STANDIN_DIR/addresses.$n"
 printf '%s\n' "$prompt" > "$STANDIN_DIR/prompt.$n"
+# Everything this session, and every process above it, holds in its environment.
+if [ "${STANDIN_MODE:-}" = env ]; then
+  env > "$STANDIN_DIR/env.$n"
+  pid=$$
+  while [ "$pid" -gt 1 ]; do
+    tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null >> "$STANDIN_DIR/env.$n" || echo "closed $pid" >> "$STANDIN_DIR/env.$n"
+    pid=$(sed 's/.*) . //' "/proc/$pid/stat" | cut -d' ' -f1)
+  done
+fi
 case ${STANDIN_MODE:-} in
   nocommit)
     echo '{"is_error":false,"result":"I found nothing to do"}'
@@ -757,6 +766,34 @@ fn nothing_the_builder_leaves_in_its_git_directory_is_run() {
     assert!(
         !rig.root.join("standin/planted-ran").exists(),
         "the builder's settings were obeyed"
+    );
+}
+
+/// No builder gets the forge token, from its own environment or from a process above it; the CI
+/// question of the landing still does.
+#[test]
+fn the_forge_token_reaches_the_ci_question_and_no_session() {
+    let mut rig = Rig::new("token");
+    rig.set("STANDIN_MODE", "env");
+    let asked = rig.root.join("asked-with");
+    rig.env
+        .push(("CIDA_FORGE_TOKEN", "tok-SECRET-value".to_string()));
+    rig.env.push((
+        "CIDA_MAIN_CI_CMD",
+        format!("printf %s \"$CIDA_FORGE_TOKEN\" > '{}'", asked.display()),
+    ));
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    let seen = fs::read_to_string(rig.root.join("standin/env.1")).expect("env");
+    assert!(seen.contains("STANDIN_MODE=env"), "{seen}");
+    assert!(!seen.contains("tok-SECRET"), "{seen}");
+    // The dispatcher itself is closed to its jobs.
+    assert!(seen.contains("closed "), "{seen}");
+    assert_eq!(
+        fs::read_to_string(asked).expect("asked"),
+        "tok-SECRET-value"
     );
 }
 
