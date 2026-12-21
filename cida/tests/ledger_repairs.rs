@@ -285,3 +285,105 @@ fn replan_order_cannot_finish_while_its_slice_is_whole() {
         "the replan is still open: {commission:?}"
     );
 }
+
+fn abandoned() -> Outcome {
+    Outcome::Abandoned {
+        reason: "wrong idea".into(),
+        by: "owner".into(),
+    }
+}
+
+#[test]
+fn abandoned_slice_does_not_land() {
+    let l = Ledger::open(dir("abandoned-slice"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let landing = to_landing(&l, &s.id, "b", "c");
+    l.record_outcome(&s.id, abandoned(), 3).unwrap();
+    l.reconcile(4).unwrap();
+    let state = l.get(&landing.id).unwrap().unwrap().state;
+    assert_ne!(
+        state,
+        ItemState::Ready,
+        "landing of an abandoned slice is still ready"
+    );
+    assert!(l.acquire_lease(&landing.id, "w", 0, 60, 5).is_err());
+}
+
+#[test]
+fn abandoned_slice_takes_along_what_follows_its_running_job() {
+    let l = Ledger::open(dir("abandoned-running"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    l.acquire_lease(&attempt.id, "w", 0, 60, 3).unwrap();
+    l.record_outcome(&s.id, abandoned(), 3).unwrap();
+    let review = next(&l, &attempt.id, passed("c"));
+    assert_eq!(review.state, ItemState::Terminal, "{review:?}");
+}
+
+#[test]
+fn landing_that_succeeded_counts_although_the_slice_was_abandoned_meanwhile() {
+    let l = Ledger::open(dir("landed-anyway"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let landing = to_landing(&l, &s.id, "b", "c");
+    l.acquire_lease(&landing.id, "w", 0, 60, 3).unwrap();
+    l.record_outcome(&s.id, abandoned(), 3).unwrap();
+    l.record_outcome(
+        &landing.id,
+        Outcome::Landed {
+            commit_id: "c".into(),
+        },
+        4,
+    )
+    .unwrap();
+    let outcome = l.get(&s.id).unwrap().unwrap().outcome;
+    assert!(
+        matches!(outcome, Some(Outcome::Landed { .. })),
+        "the commit is on main: {outcome:?}"
+    );
+}
+
+#[test]
+fn held_slice_does_not_land() {
+    let l = Ledger::open(dir("held-slice"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let landing = to_landing(&l, &s.id, "b", "c");
+    l.hold(&s.id, "stop", Some("owner"), None, 3).unwrap();
+    assert!(
+        l.acquire_lease(&landing.id, "w", 0, 60, 4).is_err(),
+        "landing of a held slice can start"
+    );
+    assert!(
+        l.unhold(&landing.id, 5).is_err(),
+        "the slice's hold covers it"
+    );
+    l.unhold(&s.id, 6).unwrap();
+    l.acquire_lease(&landing.id, "w", 0, 60, 7).unwrap();
+}
+
+#[test]
+fn hold_on_a_running_item_carries_to_its_successor() {
+    let l = Ledger::open(dir("held-running"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    l.acquire_lease(&attempt.id, "w", 0, 60, 3).unwrap();
+    l.hold(&attempt.id, "stop", Some("owner"), None, 3).unwrap();
+    let review = next(&l, &attempt.id, passed("c"));
+    assert_eq!(
+        review.state,
+        ItemState::Held,
+        "hold vanished: {}",
+        review.state
+    );
+}
+
+#[test]
+fn hold_on_a_running_item_survives_a_lost_run() {
+    let l = Ledger::open(dir("held-lost"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    l.acquire_lease(&attempt.id, "w", 0, 60, 3).unwrap();
+    l.hold(&s.id, "stop", None, None, 4).unwrap();
+    l.reconcile(1000).unwrap();
+    let after = l.get(&attempt.id).unwrap().unwrap();
+    assert_eq!(after.state, ItemState::Held, "{after:?}");
+}

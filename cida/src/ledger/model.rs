@@ -329,6 +329,19 @@ pub struct HoldRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub since: i64,
+    #[serde(default)]
+    pub cause: HoldCause,
+}
+
+/// Where a hold comes from, which decides what lifts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldCause {
+    /// Put on this very item.
+    #[default]
+    Manual,
+    /// Taken over from the held slice the item works for; lifted with it.
+    Slice,
 }
 
 /// Details specific to an `Order` item.

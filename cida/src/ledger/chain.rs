@@ -1,6 +1,8 @@
 //! A slice and its chain: the attempt, review, check, landing and replan items worked for it.
 
-use crate::ledger::model::{ItemDetails, ItemState, WorkItem};
+use crate::ledger::model::{
+    HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Outcome, WorkItem,
+};
 use crate::ledger::restored_non_held_state;
 use crate::ledger::store::LedgerState;
 use std::collections::BTreeMap;
@@ -48,4 +50,144 @@ pub fn release_ended_work(
     slice.updated_at = now;
     store(state, upserts, slice);
     true
+}
+
+/// The slice a chain item (attempt, review, check, landing, replan order) works for.
+pub fn owning_slice<'a>(state: &'a LedgerState, item: &WorkItem) -> Option<&'a WorkItem> {
+    if item.kind == ItemKind::Slice {
+        return None;
+    }
+    state.items.get(item.slice_id.as_deref()?)
+}
+
+/// "abandoned" or "superseded" for a slice whose chain must not go on. A landed slice has none.
+pub fn dropped(slice: &WorkItem) -> Option<&'static str> {
+    slice
+        .outcome
+        .as_ref()
+        .filter(|o| matches!(o, Outcome::Abandoned { .. } | Outcome::Superseded { .. }))
+        .map(Outcome::label)
+}
+
+/// Why a ready item may not be started: its slice is held or finished.
+pub fn blocked_by_slice(state: &LedgerState, item: &WorkItem) -> Option<String> {
+    let slice = owning_slice(state, item)?;
+    if let Some(outcome) = &slice.outcome {
+        return Some(format!("slice {} is {}", slice.id, outcome.label()));
+    }
+    slice
+        .hold
+        .as_ref()
+        .map(|h| format!("slice {} is held: {}", slice.id, h.reason))
+}
+
+/// The hold a chain item takes over from its held slice.
+pub fn taken_over(hold: &HoldRecord) -> HoldRecord {
+    HoldRecord {
+        cause: HoldCause::Slice,
+        ..hold.clone()
+    }
+}
+
+pub fn abandon(item: &mut WorkItem, reason: String, by: &str, now: i64) {
+    item.state = ItemState::Terminal;
+    item.lease = None;
+    item.hold = None;
+    item.outcome = Some(Outcome::Abandoned {
+        reason,
+        by: by.to_string(),
+    });
+    item.updated_at = now;
+}
+
+/// Give an item that stops running without an outcome its state: dropped with its slice, held
+/// with its slice or by its own pending hold, or else runnable again.
+pub fn settle(state: &LedgerState, item: &mut WorkItem, now: i64) {
+    item.lease = None;
+    item.updated_at = now;
+    if let Some(slice) = owning_slice(state, item) {
+        if let Some(label) = dropped(slice) {
+            abandon(item, format!("slice {} is {label}", slice.id), "cida", now);
+            return;
+        }
+        if let (None, Some(hold)) = (&item.hold, &slice.hold) {
+            item.hold = Some(taken_over(hold));
+        }
+    }
+    item.state = if item.hold.is_some() {
+        ItemState::Held
+    } else {
+        restored_non_held_state(state, item)
+    };
+}
+
+fn idle_chain(state: &LedgerState, slice_id: &str) -> Vec<WorkItem> {
+    state
+        .items
+        .values()
+        .filter(|it| it.kind != ItemKind::Slice && it.slice_id.as_deref() == Some(slice_id))
+        .filter(|it| !matches!(it.state, ItemState::Terminal | ItemState::Running))
+        .cloned()
+        .collect()
+}
+
+/// Abandon whatever of a dropped slice's chain is not running. A running job finishes; what
+/// would follow it is abandoned when its outcome is recorded.
+pub fn drop_chain(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    slice_id: &str,
+    now: i64,
+) {
+    let Some(label) = state.items.get(slice_id).and_then(dropped) else {
+        return;
+    };
+    for mut item in idle_chain(state, slice_id) {
+        abandon(
+            &mut item,
+            format!("slice {slice_id} is {label}"),
+            "cida",
+            now,
+        );
+        store(state, upserts, item);
+    }
+}
+
+/// Hold whatever of a slice's chain is not running and not held in its own right.
+pub fn hold_chain(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    slice_id: &str,
+    hold: &HoldRecord,
+    now: i64,
+) {
+    for mut item in idle_chain(state, slice_id) {
+        if item.hold.is_none() {
+            item.state = ItemState::Held;
+            item.hold = Some(taken_over(hold));
+            item.updated_at = now;
+            store(state, upserts, item);
+        }
+    }
+}
+
+/// Lift what [`hold_chain`] put on the items of a slice.
+pub fn unhold_chain(
+    state: &mut LedgerState,
+    upserts: &mut BTreeMap<String, WorkItem>,
+    slice_id: &str,
+    now: i64,
+) {
+    for mut item in idle_chain(state, slice_id) {
+        if item
+            .hold
+            .as_ref()
+            .is_some_and(|h| h.cause != HoldCause::Manual)
+        {
+            item.hold = None;
+            item.state = restored_non_held_state(state, &item);
+            item.updated_at = now;
+            store(state, upserts, item);
+        }
+    }
 }

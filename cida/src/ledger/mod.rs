@@ -12,9 +12,9 @@ pub mod store;
 
 use crate::admit::reservations::{current_boot_id, now_epoch};
 use model::{
-    AttemptDetails, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError, NewSliceSpec,
-    OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport, SliceDetails, SourceTier,
-    WhyReason, WhyReport, WorkItem,
+    AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
+    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
+    SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
 };
 use rules::{
     build_single_successor, classify_outcome, lookup_rule, unproven_maker, SuccessorAction,
@@ -139,6 +139,7 @@ impl Ledger {
                     owner: None,
                     detail: None,
                     since: item.updated_at,
+                    cause: HoldCause::Manual,
                 });
                 let owner_part = hold
                     .owner
@@ -168,8 +169,13 @@ impl Ledger {
                 } else {
                     ""
                 };
+                let pending = item
+                    .hold
+                    .as_ref()
+                    .map(|h| format!("; held from the end of this run: {}", h.reason))
+                    .unwrap_or_default();
                 let summary = format!(
-                    "running: lease held by {} (pid {}, expires at {}){note}",
+                    "running: lease held by {} (pid {}, expires at {}){note}{pending}",
                     lease.holder, lease.pid, lease.expires_at
                 );
                 (
@@ -650,6 +656,11 @@ impl Ledger {
                     item.state
                 )));
             }
+            if let Some(why) = chain::blocked_by_slice(state, &item) {
+                return Err(LedgerError::InvalidTransition(format!(
+                    "cannot lease item {id}: {why}"
+                )));
+            }
 
             item.state = ItemState::Running;
             item.lease = Some(Lease {
@@ -746,9 +757,7 @@ impl Ledger {
                     actual: holder.to_string(),
                 });
             }
-            item.lease = None;
-            item.state = restored_non_held_state(state, &item);
-            item.updated_at = now;
+            chain::settle(state, &mut item, now);
             Ok((
                 StatePatch {
                     next_id: state.next_id,
@@ -759,7 +768,9 @@ impl Ledger {
         })
     }
 
-    /// Put a non-terminal item into `Held` with a recorded reason.
+    /// Stop a non-terminal item with a recorded reason. An idle item becomes `Held` at once; a
+    /// running one finishes its run, and what would follow is held. Holding a slice stops its
+    /// whole chain.
     pub fn hold(
         &self,
         id: &str,
@@ -784,9 +795,7 @@ impl Ledger {
                     "cannot hold terminal item {id}"
                 )));
             }
-            item.state = ItemState::Held;
-            item.lease = None;
-            item.hold = Some(HoldRecord {
+            let hold = HoldRecord {
                 reason: reason.trim().to_string(),
                 owner: owner
                     .map(|s| s.trim().to_string())
@@ -795,12 +804,22 @@ impl Ledger {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
                 since: now,
-            });
+                cause: HoldCause::Manual,
+            };
+            if item.state != ItemState::Running {
+                item.state = ItemState::Held;
+            }
+            item.hold = Some(hold.clone());
             item.updated_at = now;
+            let mut upserts = BTreeMap::new();
+            chain::store(state, &mut upserts, item.clone());
+            if item.kind == ItemKind::Slice {
+                chain::hold_chain(state, &mut upserts, id, &hold, now);
+            }
             Ok((
                 StatePatch {
                     next_id: state.next_id,
-                    upserts: vec![item.clone()],
+                    upserts: upserts.into_values().collect(),
                 },
                 item,
             ))
@@ -815,19 +834,35 @@ impl Ledger {
                 .get(id)
                 .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
                 .clone();
-            if item.state != ItemState::Held {
+            let pending = item.state == ItemState::Running && item.hold.is_some();
+            if item.state != ItemState::Held && !pending {
                 return Err(LedgerError::InvalidTransition(format!(
                     "item {id} is {}, not held",
                     item.state
                 )));
             }
+            if let Some(slice) = chain::owning_slice(state, &item) {
+                if slice.hold.is_some() {
+                    return Err(LedgerError::InvalidTransition(format!(
+                        "item {id} stays held while slice {0} is held: unhold {0}",
+                        slice.id
+                    )));
+                }
+            }
             item.hold = None;
-            item.state = restored_non_held_state(state, &item);
+            if !pending {
+                item.state = restored_non_held_state(state, &item);
+            }
             item.updated_at = now;
+            let mut upserts = BTreeMap::new();
+            chain::store(state, &mut upserts, item.clone());
+            if item.kind == ItemKind::Slice {
+                chain::unhold_chain(state, &mut upserts, id, now);
+            }
             Ok((
                 StatePatch {
                     next_id: state.next_id,
-                    upserts: vec![item.clone()],
+                    upserts: upserts.into_values().collect(),
                 },
                 item,
             ))
@@ -996,7 +1031,8 @@ impl Ledger {
                 sd.active_work_id = None;
                 sd.superseded_by = created_ids;
             }
-            upserts.insert(slice.id.clone(), slice.clone());
+            chain::store(&mut simulated, &mut upserts, slice.clone());
+            chain::drop_chain(&mut simulated, &mut upserts, slice_id, now);
 
             state.next_id = simulated.next_id;
             Ok((
@@ -1109,9 +1145,7 @@ impl Ledger {
                 }
             };
             if expired || dead {
-                item.lease = None;
-                item.state = restored_non_held_state(&state, &item);
-                item.updated_at = now;
+                chain::settle(&state, &mut item, now);
                 if dead && !expired {
                     report.reclaimed_dead_pid.push(item.id.clone());
                 } else {
@@ -1136,7 +1170,7 @@ impl Ledger {
             .collect();
         for (sid, commit_id) in landed_landings {
             if let Some(mut slice) = state.items.get(&sid).cloned() {
-                if slice.state != ItemState::Terminal {
+                if can_still_land(&slice) {
                     slice.state = ItemState::Terminal;
                     slice.lease = None;
                     slice.hold = None;
@@ -1217,6 +1251,17 @@ impl Ledger {
                     upserts.insert(item.id.clone(), item);
                 }
             }
+        }
+
+        // 4a: Nothing of a dropped slice stays behind.
+        let dropped: Vec<String> = state
+            .items
+            .values()
+            .filter(|it| chain::dropped(it).is_some())
+            .map(|it| it.id.clone())
+            .collect();
+        for sid in dropped {
+            chain::drop_chain(&mut state, &mut upserts, &sid, now);
         }
 
         // 4b: A slice must not wait on work that ended without a successor.
@@ -1457,6 +1502,8 @@ fn apply_outcome_atomic(
 
     let mut simulated = state.clone();
     let mut upserts: BTreeMap<String, WorkItem> = BTreeMap::new();
+    // A hold on the item applies to whatever follows it.
+    let pending_hold = existing.hold.clone();
     let mut item = existing;
     apply_outcome_fields_to_item(&mut item, &outcome, now);
     if let Some(pk) = peak_kib.filter(|&k| k > 0) {
@@ -1485,7 +1532,7 @@ fn apply_outcome_atomic(
             simulated.items.insert(item.id.clone(), item.clone());
             if let Some(sid) = item.slice_id.clone() {
                 if let Some(mut slice) = simulated.items.get(&sid).cloned() {
-                    if slice.state != ItemState::Terminal {
+                    if can_still_land(&slice) {
                         slice.state = ItemState::Terminal;
                         slice.lease = None;
                         slice.hold = None;
@@ -1523,7 +1570,7 @@ fn apply_outcome_atomic(
             if let Some(succ_kind) = rule.action.successor_kind() {
                 let new_id = allocate_id(&mut simulated, succ_kind, None)?;
                 let next_att = next_attempt_number(&simulated, item.slice_id.as_deref());
-                let succ = build_single_successor(rule, &item, &outcome, new_id, now, next_att)
+                let mut succ = build_single_successor(rule, &item, &outcome, new_id, now, next_att)
                     .ok_or_else(|| {
                         LedgerError::InvalidTransition(format!(
                             "rule '{}' failed to construct successor for {}",
@@ -1531,6 +1578,10 @@ fn apply_outcome_atomic(
                         ))
                     })?;
                 item.successor_ids.push(succ.id.clone());
+                if let Some(hold) = &pending_hold {
+                    succ.state = ItemState::Held;
+                    succ.hold = Some(hold.clone());
+                }
                 update_slice_and_order_for_successor(
                     &mut simulated,
                     &mut upserts,
@@ -1539,6 +1590,12 @@ fn apply_outcome_atomic(
                     &succ,
                     now,
                 );
+                // The slice may be held or dropped by now; its successor goes with it.
+                if chain::owning_slice(&simulated, &succ)
+                    .is_some_and(|s| s.hold.is_some() || chain::dropped(s).is_some())
+                {
+                    chain::settle(&simulated, &mut succ, now);
+                }
                 simulated.items.insert(succ.id.clone(), succ.clone());
                 upserts.insert(succ.id.clone(), succ.clone());
                 created.push(succ);
@@ -1569,6 +1626,10 @@ fn apply_outcome_atomic(
     }
 
     upserts.insert(item.id.clone(), item.clone());
+    if item.kind == ItemKind::Slice {
+        simulated.items.insert(item.id.clone(), item.clone());
+        chain::drop_chain(&mut simulated, &mut upserts, &item.id, now);
+    }
     if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {
         if let Some(sid) = &item.slice_id {
             simulated.items.insert(item.id.clone(), item.clone());
@@ -1590,6 +1651,11 @@ fn apply_outcome_atomic(
             landed_slice,
         },
     ))
+}
+
+/// A landing that succeeded is a fact: it also lands a slice abandoned while it ran.
+fn can_still_land(slice: &WorkItem) -> bool {
+    slice.state != ItemState::Terminal || matches!(slice.outcome, Some(Outcome::Abandoned { .. }))
 }
 
 fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64) {

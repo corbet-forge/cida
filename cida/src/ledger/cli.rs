@@ -910,6 +910,12 @@ fn cmd_hold(args: &[String]) -> i32 {
         Ok(item) => {
             if json {
                 print_json(&item)
+            } else if item.state == ItemState::Running {
+                println!(
+                    "{} is running; held from the end of this run: {reason}",
+                    item.id
+                );
+                0
             } else {
                 println!("held {}: {}", item.id, reason);
                 0
