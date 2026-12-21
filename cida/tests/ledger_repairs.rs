@@ -464,3 +464,149 @@ fn replacing_a_slice_by_name_moves_its_dependents() {
     let after = l.get(&dependent.id).unwrap().unwrap();
     assert_eq!(after.prerequisites, vec![small.id.clone()]);
 }
+
+/// Go round one repair path until the ledger stops it: the slice must end up held, with the
+/// next step parked in its chain.
+fn assert_bounded(name: &str, mut round: impl FnMut(&Ledger, &WorkItem, usize) -> WorkItem) {
+    let l = Ledger::open(dir(name));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let mut current = l.commission_attempt(&s.id, 2).unwrap();
+    for i in 0..60 {
+        current = round(&l, &current, i);
+        if current.state == ItemState::Held {
+            let held = l.get(&s.id).unwrap().unwrap();
+            assert_eq!(held.state, ItemState::Held, "{name}: the slice is held");
+            let reason = held.hold.unwrap().reason;
+            assert!(reason.contains("repair bound"), "{name}: {reason}");
+            assert!(
+                l.acquire_lease(&current.id, "w", 0, 60, 1_000_000).is_err(),
+                "{name}: nothing of it starts"
+            );
+            return;
+        }
+    }
+    panic!("{name}: 60 rounds and no bound; last {}", current.id);
+}
+
+fn fix() -> Outcome {
+    Outcome::Fix {
+        reviewer: "r".into(),
+        reviewer_maker: "b".into(),
+        feedback: "no".into(),
+        reviewer_session: None,
+    }
+}
+
+#[test]
+fn review_fix_rounds_are_bounded() {
+    assert_bounded("fix", |l, attempt, i| {
+        let review = next(l, &attempt.id, passed(&format!("c{i}")));
+        next(l, &review.id, fix())
+    });
+}
+
+#[test]
+fn red_check_rounds_are_bounded() {
+    assert_bounded("red", |l, attempt, i| {
+        let tip = format!("c{i}");
+        let review = next(l, &attempt.id, passed(&tip));
+        let check = next(l, &review.id, land("b", &tip));
+        next(l, &check.id, Outcome::Red { log: "x".into() })
+    });
+}
+
+fn refused(reason: RefusalReason) -> Outcome {
+    Outcome::Refused {
+        reason,
+        log: "moved".into(),
+    }
+}
+
+#[test]
+fn landing_conflict_rounds_are_bounded() {
+    assert_bounded("conflict", |l, attempt, i| {
+        let tip = format!("c{i}");
+        let review = next(l, &attempt.id, passed(&tip));
+        let check = next(l, &review.id, land("b", &tip));
+        let landing = next(l, &check.id, Outcome::Green);
+        next(l, &landing.id, refused(RefusalReason::Conflict))
+    });
+}
+
+#[test]
+fn transport_retries_are_bounded() {
+    assert_bounded("transport", |l, attempt, _| {
+        next(
+            l,
+            &attempt.id,
+            Outcome::Failed {
+                class: FailureClass::Transport,
+                reason: "x".into(),
+            },
+        )
+    });
+}
+
+#[test]
+fn invalid_reviews_are_bounded() {
+    assert_bounded("invalid", |l, item, i| {
+        if i == 0 {
+            next(l, &item.id, passed("c"))
+        } else {
+            next(l, &item.id, Outcome::Invalid { reason: "x".into() })
+        }
+    });
+}
+
+#[test]
+fn queued_landings_are_bounded() {
+    assert_bounded("queued", |l, item, i| {
+        if i == 0 {
+            let review = next(l, &item.id, passed("c"));
+            let check = next(l, &review.id, land("b", "c"));
+            next(l, &check.id, Outcome::Green)
+        } else {
+            next(
+                l,
+                &item.id,
+                Outcome::Queued {
+                    queue_ref: "q".into(),
+                },
+            )
+        }
+    });
+}
+
+#[test]
+fn an_executor_that_keeps_giving_up_is_bounded() {
+    let l = Ledger::open(dir("abandon-loop"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    for _ in 0..60 {
+        let Ok(attempt) = l.commission_attempt(&s.id, 2) else {
+            assert_eq!(l.get(&s.id).unwrap().unwrap().state, ItemState::Held);
+            return;
+        };
+        l.record_outcome(&attempt.id, abandoned(), 3).unwrap();
+    }
+    panic!("60 attempts given up and started again");
+}
+
+#[test]
+fn unholding_a_bound_slice_grants_new_rounds() {
+    let l = Ledger::open(dir("new-rounds")).with_repair_bound(1);
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let transport = || Outcome::Failed {
+        class: FailureClass::Transport,
+        reason: "x".into(),
+    };
+    let second = next(&l, &attempt.id, transport());
+    let third = l.record_outcome(&second.id, transport(), 3).unwrap();
+    let bound = third.bound_reached.expect("said once, for the event");
+    assert_eq!((bound.slice_id.as_str(), bound.rounds), (s.id.as_str(), 1));
+    l.unhold(&s.id, 4).unwrap();
+    let fourth = l
+        .record_outcome(&third.created[0].id, transport(), 5)
+        .unwrap();
+    assert!(fourth.bound_reached.is_none(), "{fourth:?}");
+}

@@ -4,6 +4,7 @@
 //! compacted snapshot (`ledger.snap.json`) under an exclusive writer lock (`ledger.lock`).
 //! Reads (`show`, `list`, `why`, `snapshot`) are lock-free.
 
+mod bounds;
 mod chain;
 pub mod cli;
 mod graph;
@@ -12,6 +13,7 @@ pub mod rules;
 pub mod store;
 
 use crate::admit::reservations::{current_boot_id, now_epoch};
+pub use bounds::{BoundReached, DEFAULT_REPAIR_BOUND};
 use model::{
     AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
     NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
@@ -36,6 +38,8 @@ pub struct OutcomeResult {
     pub created: Vec<WorkItem>,
     pub released: Vec<String>,
     pub landed_slice: Option<String>,
+    /// Set when this outcome used up a slice's repair rounds; the slice is held now.
+    pub bound_reached: Option<BoundReached>,
 }
 
 /// Handle to a file-backed work-item ledger directory.
@@ -44,6 +48,7 @@ pub struct Ledger {
     dir: PathBuf,
     proc_root: PathBuf,
     compact_threshold: usize,
+    repair_bound: u32,
 }
 
 impl Ledger {
@@ -52,6 +57,7 @@ impl Ledger {
             dir: dir.into(),
             proc_root: PathBuf::from("/proc"),
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            repair_bound: DEFAULT_REPAIR_BOUND,
         }
     }
 
@@ -60,7 +66,14 @@ impl Ledger {
             dir: dir.into(),
             proc_root: proc_root.into(),
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            repair_bound: DEFAULT_REPAIR_BOUND,
         }
+    }
+
+    /// Repair rounds a slice gets before it is held (default [`DEFAULT_REPAIR_BOUND`]).
+    pub fn with_repair_bound(mut self, rounds: u32) -> Self {
+        self.repair_bound = rounds;
+        self
     }
 
     pub fn with_compact_threshold(mut self, threshold: usize) -> Self {
@@ -443,6 +456,7 @@ impl Ledger {
                     latest_commit: None,
                     latest_ref: None,
                     superseded_by: Vec::new(),
+                    repair_rounds: 0,
                 }),
             };
 
@@ -863,6 +877,15 @@ impl Ledger {
                     "item {id} waits on an abandoned prerequisite: supersede or abandon it"
                 )));
             }
+            if item
+                .hold
+                .as_ref()
+                .is_some_and(|h| h.cause == HoldCause::RepairBound)
+            {
+                if let ItemDetails::Slice(sd) = &mut item.details {
+                    sd.repair_rounds = 0;
+                }
+            }
             item.hold = None;
             if !pending {
                 item.state = restored_non_held_state(state, &item);
@@ -978,6 +1001,7 @@ impl Ledger {
                         latest_commit: None,
                         latest_ref: None,
                         superseded_by: Vec::new(),
+                        repair_rounds: 0,
                     }),
                 };
                 simulated.items.insert(child.id.clone(), child.clone());
@@ -1062,6 +1086,7 @@ impl Ledger {
                     created,
                     released: Vec::new(),
                     landed_slice: None,
+                    bound_reached: None,
                 },
             ))
         })
@@ -1088,7 +1113,8 @@ impl Ledger {
         peak_kib: Option<u64>,
         now: i64,
     ) -> Result<OutcomeResult, LedgerError> {
-        self.mutate(|state| apply_outcome_atomic(state, id, outcome, peak_kib, now))
+        let bound = self.repair_bound;
+        self.mutate(|state| apply_outcome_atomic(state, bound, id, outcome, peak_kib, now))
     }
 
     /// Test-only helper (used by crash-recovery integration tests) that persists ONLY a
@@ -1134,6 +1160,7 @@ impl Ledger {
     pub fn reconcile(&self, now: i64) -> Result<ReconcileReport, LedgerError> {
         let boot = current_boot_id(&self.proc_root);
         let proc_root = self.proc_root.clone();
+        let repair_bound = self.repair_bound;
 
         let _lock = acquire_write_lock(&self.dir)?;
         let loaded = load_store(&self.dir)?;
@@ -1247,7 +1274,7 @@ impl Ledger {
             if let Some(succ_kind) = rule.action.successor_kind() {
                 let new_id = allocate_id(&mut state, succ_kind, None)?;
                 let next_att = next_attempt_number(&state, item.slice_id.as_deref());
-                if let Some(succ) =
+                if let Some(mut succ) =
                     build_single_successor(rule, &item, &outcome, new_id, now, next_att)
                 {
                     item.successor_ids.push(succ.id.clone());
@@ -1261,6 +1288,22 @@ impl Ledger {
                         &succ,
                         now,
                     );
+                    if let Some(sid) = item.slice_id.as_deref() {
+                        if rule.action.is_repair_round() {
+                            let last = format!("{} on {}", outcome.label(), item.id);
+                            bounds::count_round(
+                                &mut state,
+                                &mut upserts,
+                                repair_bound,
+                                sid,
+                                &last,
+                                now,
+                            );
+                        }
+                    }
+                    if chain::owning_slice(&state, &succ).is_some_and(|s| s.hold.is_some()) {
+                        chain::settle(&state, &mut succ, now);
+                    }
                     state.items.insert(succ.id.clone(), succ.clone());
                     upserts.insert(succ.id.clone(), succ);
                     state.items.insert(item.id.clone(), item.clone());
@@ -1386,6 +1429,7 @@ impl Ledger {
 
 fn apply_outcome_atomic(
     state: &mut LedgerState,
+    repair_bound: u32,
     id: &str,
     outcome: Outcome,
     peak_kib: Option<u64>,
@@ -1463,6 +1507,7 @@ fn apply_outcome_atomic(
                     created,
                     released: Vec::new(),
                     landed_slice: None,
+                    bound_reached: None,
                 },
             ));
         }
@@ -1536,6 +1581,7 @@ fn apply_outcome_atomic(
     let mut created = Vec::new();
     let mut released = Vec::new();
     let mut landed_slice = None;
+    let mut bound_reached = None;
 
     match rule.action {
         SuccessorAction::TerminalNoSuccessor => {}
@@ -1609,6 +1655,19 @@ fn apply_outcome_atomic(
                     &succ,
                     now,
                 );
+                if rule.action.is_repair_round() {
+                    if let Some(sid) = &item.slice_id {
+                        let last = format!("{} on {}", outcome.label(), item.id);
+                        bound_reached = bounds::count_round(
+                            &mut simulated,
+                            &mut upserts,
+                            repair_bound,
+                            sid,
+                            &last,
+                            now,
+                        );
+                    }
+                }
                 // The slice may be held or dropped by now; its successor goes with it.
                 if chain::owning_slice(&simulated, &succ)
                     .is_some_and(|s| s.hold.is_some() || chain::dropped(s).is_some())
@@ -1657,7 +1716,18 @@ fn apply_outcome_atomic(
     if matches!(outcome, Outcome::Abandoned { .. }) && item.kind != ItemKind::Slice {
         if let Some(sid) = &item.slice_id {
             simulated.items.insert(item.id.clone(), item.clone());
-            chain::release_ended_work(&mut simulated, &mut upserts, sid, now);
+            // Starting over is a round too: an executor that keeps giving up must not loop.
+            if chain::release_ended_work(&mut simulated, &mut upserts, sid, now) {
+                let last = format!("abandoned on {}", item.id);
+                bound_reached = bounds::count_round(
+                    &mut simulated,
+                    &mut upserts,
+                    repair_bound,
+                    sid,
+                    &last,
+                    now,
+                );
+            }
         }
     }
     state.next_id = simulated.next_id;
@@ -1673,6 +1743,7 @@ fn apply_outcome_atomic(
             created,
             released,
             landed_slice,
+            bound_reached,
         },
     ))
 }

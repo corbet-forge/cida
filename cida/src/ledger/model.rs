@@ -344,6 +344,8 @@ pub enum HoldCause {
     Slice,
     /// A prerequisite was abandoned; lifted only by superseding or abandoning the dependent.
     AbandonedPrerequisite,
+    /// The slice's repair rounds are used up; lifting it grants new ones.
+    RepairBound,
 }
 
 /// Details specific to an `Order` item.
@@ -379,6 +381,9 @@ pub struct SliceDetails {
     pub latest_ref: Option<String>,
     #[serde(default)]
     pub superseded_by: Vec<String>,
+    /// Retries and repairs so far, over all paths; bounded.
+    #[serde(default)]
+    pub repair_rounds: u32,
 }
 
 /// Details specific to an `Attempt` item.

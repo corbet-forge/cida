@@ -356,6 +356,7 @@ fn print_item_human(item: &WorkItem) {
             }
             println!("failure_streak: {}", d.failure_streak);
             println!("source_tier: {}", d.current_tier);
+            println!("repair_rounds: {}", d.repair_rounds);
             if let Some(a) = &d.active_work_id {
                 println!("active_work: {a}");
             }
@@ -1227,6 +1228,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
                     "created": res.created,
                     "released": res.released,
                     "landed_slice": res.landed_slice,
+                    "held_at_repair_bound": res.bound_reached.as_ref().map(|b| &b.slice_id),
                 });
                 print_json(&doc)
             } else {
@@ -1247,6 +1249,9 @@ fn cmd_outcome(args: &[String]) -> i32 {
                         res.released.join(",")
                     }
                 );
+                if let Some(bound) = &res.bound_reached {
+                    println!("{} held: {}", bound.slice_id, bound.reason);
+                }
                 0
             }
         }
