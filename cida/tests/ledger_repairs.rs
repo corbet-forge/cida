@@ -182,3 +182,56 @@ fn cut_at_every_byte_keeps_a_prefix() {
         }
     }
 }
+
+#[test]
+fn landing_records_only_the_reviewed_commit() {
+    let l = Ledger::open(dir("landed-commit"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let landing = to_landing(&l, &s.id, "b", "reviewed");
+    let recorded = l.record_outcome(
+        &landing.id,
+        Outcome::Landed {
+            commit_id: "something-else".into(),
+        },
+        9,
+    );
+    assert!(recorded.is_err(), "{recorded:?}");
+    assert!(l.get(&s.id).unwrap().unwrap().outcome.is_none());
+}
+
+#[test]
+fn slice_with_open_work_cannot_be_marked_landed() {
+    let l = Ledger::open(dir("landed-by-hand"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    l.commission_attempt(&s.id, 2).unwrap();
+    let recorded = l.record_outcome(
+        &s.id,
+        Outcome::Landed {
+            commit_id: "zzz".into(),
+        },
+        9,
+    );
+    assert!(recorded.is_err(), "{recorded:?}");
+}
+
+#[test]
+fn unknown_builder_maker_cannot_pass_review() {
+    let l = Ledger::open(dir("unknown-maker"));
+    let s = slice(&l, "o/r", &[], Some("b"));
+    let attempt = l.commission_attempt(&s.id, 2).unwrap();
+    let review = next(
+        &l,
+        &attempt.id,
+        Outcome::Passed {
+            commit_id: "c".into(),
+            commit_ref: String::new(),
+            base_commit: None,
+            builder: Some("x".into()),
+            builder_maker: None,
+            builder_session: None,
+            peak_kib: None,
+        },
+    );
+    let recorded = l.record_outcome(&review.id, land("b", "c"), 3);
+    assert!(recorded.is_err(), "independence unknown: {recorded:?}");
+}

@@ -6,6 +6,7 @@
 use crate::ledger::model::{
     AttemptDetails, CheckDetails, FailureClass, ItemDetails, ItemKind, ItemState, LandingDetails,
     LedgerError, OrderDetails, Outcome, RefusalReason, ReviewDetails, SourceTier, WorkItem,
+    UNKNOWN_MAKER,
 };
 
 /// Normalized trigger key indexing [`SUCCESSOR_TABLE`].
@@ -532,6 +533,14 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                     "landing landed outcome requires non-empty commit_id".to_string(),
                 ));
             }
+            if let ItemDetails::Landing(landing) = &item.details {
+                if landing.commit_id != *commit_id {
+                    return Err(LedgerError::LandedCommitMismatch {
+                        expected: landing.commit_id.clone(),
+                        got: commit_id.clone(),
+                    });
+                }
+            }
             Ok(RuleTrigger::LandingLanded)
         }
         (ItemKind::Landing, Outcome::Queued { queue_ref }) => {
@@ -557,16 +566,21 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
     }
 }
 
-/// The builder's maker when the reviewer's is the same one.
-pub fn shared_maker<'a>(review: &'a ReviewDetails, reviewer_maker: &str) -> Option<&'a str> {
-    review
-        .builder_maker
-        .as_deref()
-        .filter(|m| !m.trim().is_empty() && m.trim().eq_ignore_ascii_case(reviewer_maker.trim()))
+/// The builder's maker where it does not prove the reviewer independent: the reviewer's own, or
+/// [`UNKNOWN_MAKER`] because nobody reported one.
+pub fn unproven_maker<'a>(review: &'a ReviewDetails, reviewer_maker: &str) -> Option<&'a str> {
+    let builder = review.builder_maker.as_deref().map_or("", str::trim);
+    if builder.is_empty() || builder.eq_ignore_ascii_case(UNKNOWN_MAKER) {
+        return Some(UNKNOWN_MAKER);
+    }
+    builder
+        .eq_ignore_ascii_case(reviewer_maker.trim())
+        .then_some(builder)
 }
 
 /// Independence is judged by the session: nobody reviews their own session's work, and one
-/// maker may review itself only when two session ids prove that the sessions differ.
+/// maker may review itself only when two session ids prove that the sessions differ. Without
+/// those ids it has to be shown by two makers that are known to differ.
 fn check_independence(
     review: &ReviewDetails,
     reviewer_maker: &str,
@@ -584,7 +598,7 @@ fn check_independence(
             return Err(LedgerError::SameSessionReview { session: r.clone() });
         }
     }
-    match shared_maker(review, reviewer_maker) {
+    match unproven_maker(review, reviewer_maker) {
         Some(maker) if builder.is_none() || reviewer.is_none() => {
             Err(LedgerError::SameMakerReview {
                 builder_maker: maker.to_string(),

@@ -212,6 +212,9 @@ impl fmt::Display for RefusalReason {
     }
 }
 
+/// Stands for a builder or reviewer whose maker nobody reported.
+pub const UNKNOWN_MAKER: &str = "unknown";
+
 /// Terminal outcome recorded for a work item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -637,6 +640,11 @@ pub enum LedgerError {
         got_base: String,
         got_tip: String,
     },
+    /// A landing reported a commit other than the reviewed and checked one.
+    LandedCommitMismatch {
+        expected: String,
+        got: String,
+    },
 }
 
 impl fmt::Display for LedgerError {
@@ -682,6 +690,13 @@ impl fmt::Display for LedgerError {
             LedgerError::SameMakerReview {
                 builder_maker,
                 reviewer_maker,
+            } if builder_maker == UNKNOWN_MAKER => write!(
+                f,
+                "review cannot land: the builder's maker is unknown, so reviewer maker '{reviewer_maker}' cannot be shown independent"
+            ),
+            LedgerError::SameMakerReview {
+                builder_maker,
+                reviewer_maker,
             } => write!(
                 f,
                 "review refused: reviewer maker '{reviewer_maker}' matches builder maker '{builder_maker}' \
@@ -699,6 +714,10 @@ impl fmt::Display for LedgerError {
             } => write!(
                 f,
                 "review tip mismatch: expected {expected_base}..{expected_tip}, got {got_base}..{got_tip}"
+            ),
+            LedgerError::LandedCommitMismatch { expected, got } => write!(
+                f,
+                "landing of {expected} cannot be recorded as landed with {got}"
             ),
         }
     }

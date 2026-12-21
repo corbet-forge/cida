@@ -4,6 +4,7 @@
 //! compacted snapshot (`ledger.snap.json`) under an exclusive writer lock (`ledger.lock`).
 //! Reads (`show`, `list`, `why`, `snapshot`) are lock-free.
 
+mod chain;
 pub mod cli;
 pub mod model;
 pub mod rules;
@@ -16,7 +17,7 @@ use model::{
     WhyReason, WhyReport, WorkItem,
 };
 use rules::{
-    build_single_successor, classify_outcome, lookup_rule, shared_maker, SuccessorAction,
+    build_single_successor, classify_outcome, lookup_rule, unproven_maker, SuccessorAction,
     SUCCESSOR_TABLE,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1345,7 +1346,7 @@ fn apply_outcome_atomic(
     ) = (&existing.details, &outcome)
     {
         if order_requires_other_maker(state, existing.order_id.as_deref()) {
-            if let Some(maker) = shared_maker(review, reviewer_maker) {
+            if let Some(maker) = unproven_maker(review, reviewer_maker) {
                 return Err(LedgerError::SameMakerReview {
                     builder_maker: maker.to_string(),
                     reviewer_maker: reviewer_maker.clone(),
@@ -1394,6 +1395,16 @@ fn apply_outcome_atomic(
                 .map(Outcome::label)
                 .unwrap_or("unknown")
         )));
+    }
+
+    // A slice whose chain is still under way lands by its landing, after review and check.
+    if existing.kind == ItemKind::Slice && outcome.is_landed() {
+        if let Some(open) = chain::open_work(state, &existing) {
+            return Err(LedgerError::InvalidTransition(format!(
+                "slice {id} cannot be marked landed: {} {} is still open",
+                open.kind, open.id
+            )));
+        }
     }
 
     // Order completion guard: plan must be empty AND every commissioned slice resolved.
