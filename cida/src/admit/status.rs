@@ -1173,16 +1173,34 @@ fn resolve_status_ledger_dir(
     Some(crate::ledger::default_ledger_dir())
 }
 
-/// `cida status --textfile <file>`: the two gauges the factory's alert rules read, for a metrics
-/// collector's textfile directory. Only the ledger is read. A ledger that is missing or unreadable
-/// leaves the old file as it is, so its time stamp ages and the lost reading is noticed.
-fn write_textfile(file: &Path, ledger_dir: Option<&Path>, now: i64) -> Result<(), String> {
+/// `cida status --textfile <file>`: the gauges the factory's alert rules read, for a metrics
+/// collector's textfile directory, from the ledger and the dispatcher's `holds.json` and
+/// `events.jsonl`. A ledger that is missing, or any of these that cannot be read, leaves the old
+/// file as it is, so its time stamp ages and the lost reading is noticed.
+fn write_textfile(
+    file: &Path,
+    ledger_dir: Option<&Path>,
+    state_dir: &Path,
+    now: i64,
+) -> Result<(), String> {
     let dir = ledger_dir
         .filter(|d| d.join("ledger.log").exists() || d.join("ledger.snap.json").exists())
         .ok_or("no ledger to read")?;
     let state = load_store(dir).map_err(|e| e.to_string())?.state;
+    let events = read_if_there(&holds::events_log_path(state_dir))?.unwrap_or_default();
+    // A line that is being written is not one yet.
+    let events: Vec<EngineFaultEvent> = events
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let snapshot = holds::holds_snapshot_path(state_dir);
+    let last_pass = read_if_there(&snapshot)?
+        .map(|text| serde_json::from_str::<holds::ActiveHoldsSnapshot>(&text))
+        .transpose()
+        .map_err(|e| format!("read {}: {e}", snapshot.display()))?
+        .map(|snapshot| snapshot.updated_at);
     let since = crate::ledger::waiting_since(&state, now);
-    let text = format!(
+    let mut text = format!(
         "# HELP cida_status_timestamp_seconds When the ledger was last read.\n\
          # TYPE cida_status_timestamp_seconds gauge\n\
          cida_status_timestamp_seconds {now}\n\
@@ -1190,11 +1208,20 @@ fn write_textfile(file: &Path, ledger_dir: Option<&Path>, now: i64) -> Result<()
          # TYPE cida_work_waiting_since_timestamp_seconds gauge\n\
          cida_work_waiting_since_timestamp_seconds {since}\n"
     );
+    text.push_str(&crate::ledger::gauges(&state, &events, last_pass));
     // Renamed into place; the name of the unfinished file is not one the collector reads.
     let unfinished = file.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&unfinished, text)
         .and_then(|()| std::fs::rename(&unfinished, file))
         .map_err(|e| format!("write {}: {e}", file.display()))
+}
+
+fn read_if_there(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
 }
 
 /// `cida status [--json]` (also `cida guard status [--json]`): one fast,
@@ -1219,7 +1246,7 @@ pub fn status_main(args: &[String]) -> i32 {
     let cgroup_root = crate::admit::cgroup_root_of(&parsed);
     let now = parsed.now_epoch.unwrap_or_else(reservations::now_epoch);
     if let Some(file) = &parsed.textfile {
-        return match write_textfile(file, ledger_dir.as_deref(), now) {
+        return match write_textfile(file, ledger_dir.as_deref(), &state_dir, now) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("cida status: {e}");

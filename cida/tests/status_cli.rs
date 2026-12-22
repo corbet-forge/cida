@@ -377,7 +377,7 @@ fn status_usage_error_exits_2() {
 }
 
 #[test]
-fn textfile_carries_the_two_gauges_and_keeps_the_old_file_when_the_ledger_is_gone() {
+fn textfile_carries_the_gauges_and_keeps_the_old_file_when_the_ledger_is_gone() {
     let root = std::env::temp_dir().join(format!("cida-status-textfile-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let ledger = root.join("ledger");
@@ -394,6 +394,8 @@ fn textfile_carries_the_two_gauges_and_keeps_the_old_file_when_the_ledger_is_gon
             "status",
             "--ledger-dir",
             ledger.to_str().expect("utf-8"),
+            "--state-dir",
+            root.join("state").to_str().expect("utf-8"),
             "--now-epoch",
             now,
             "--textfile",
@@ -432,6 +434,39 @@ fn textfile_carries_the_two_gauges_and_keeps_the_old_file_when_the_ledger_is_gon
         .parse()
         .expect("number");
     assert!(since > 0, "an order nobody planned waits: {text}");
+
+    // What the dispatcher wrote is read where it was written; none of it yet, so no pass gauge.
+    assert!(!text.contains("cida_pass_owed_since"), "{text}");
+    assert!(
+        text.contains("\ncida_landing_owed_since_timestamp_seconds 0\n"),
+        "{text}"
+    );
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::write(
+        state.join("holds.json"),
+        r#"{"updated_at":1234,"holds":[]}"#,
+    )
+    .expect("holds");
+    let line = r#"{"ts":"t","epoch":1500,"event":"engine_fault","code":"growing_failure_reason_class","item":"x","kind":"check","repo":"git.example.org/o/r","unstarted_secs":0,"free_bytes":0,"reservations_bytes":0,"allowance_bytes":0,"detail":"d","reason_class":"check:red"}"#;
+    std::fs::write(state.join("events.jsonl"), format!("{line}\n{{\"ts\":")).expect("events");
+    let (code, text) = status(NOW);
+    let text = text.expect("written");
+    assert_eq!(code, Some(0), "{text}");
+    for series in [
+        "cida_pass_owed_since_timestamp_seconds 1234",
+        "cida_failure_repeating_since_timestamp_seconds{class=\"check:red\"} 1500",
+    ] {
+        assert!(text.contains(&format!("\n{series}\n")), "{series}: {text}");
+    }
+
+    // One that is there and cannot be read leaves the old file.
+    std::fs::write(state.join("holds.json"), "{").expect("holds");
+    assert_eq!(status("1797836500"), (Some(1), Some(text.clone())));
+    std::fs::remove_file(state.join("holds.json")).expect("holds");
+    std::fs::remove_file(state.join("events.jsonl")).expect("events");
+    std::fs::create_dir(state.join("events.jsonl")).expect("events");
+    assert_eq!(status("1797836500"), (Some(1), Some(text.clone())));
 
     std::fs::remove_dir_all(&ledger).expect("remove");
     assert_eq!(status("1797836500"), (Some(1), Some(text)));

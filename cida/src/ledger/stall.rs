@@ -1,8 +1,7 @@
 //! Since when the factory has stood still: the one reading the owner's alert needs.
 
-use crate::ledger::model::{
-    HoldCause, ItemDetails, ItemKind, ItemState, Outcome, RefusalReason, WorkItem,
-};
+use crate::ledger::factory::plan_owed;
+use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, RefusalReason, WorkItem};
 use crate::ledger::store::LedgerState;
 
 /// The unix second since which work has been waiting with nothing moving, or 0 when nothing waits
@@ -64,26 +63,19 @@ fn live_lease(item: &WorkItem, now: i64) -> bool {
     item.lease.as_ref().is_some_and(|l| l.expires_at > now)
 }
 
-/// Whether the item could only move by being started or by a person. Called for a `Running` item
-/// only once its lease is known to have run out.
+/// Whether the item could only move by being started or by a person, and no gauge of its own
+/// tells it: what the engine holds for a person and a replan order without slices have one.
+/// Called for a `Running` item only once its lease is known to have run out.
 fn waits(item: &WorkItem) -> bool {
     match item.state {
+        ItemState::Ready if plan_owed(item) => false,
         ItemState::Ready => match &item.details {
             // An order whose slices exist only holds them together.
             ItemDetails::Order(order) => order.commissioned_slices.is_empty(),
             _ => true,
         },
         ItemState::Running => true,
-        // The engine's own holds wait for a person. A hold a person put is their decision, and a
-        // hold taken over from a slice or an order is counted there.
-        ItemState::Held => item.hold.as_ref().is_some_and(|hold| match hold.cause {
-            HoldCause::Manual => hold.owner.as_deref().is_some_and(|o| o.starts_with("cida")),
-            HoldCause::Slice | HoldCause::Order => false,
-            HoldCause::RepairBound | HoldCause::AbandonedPrerequisite | HoldCause::Unclassified => {
-                true
-            }
-        }),
-        ItemState::Waiting | ItemState::Terminal => false,
+        ItemState::Held | ItemState::Waiting | ItemState::Terminal => false,
     }
 }
 
@@ -202,15 +194,16 @@ mod tests {
     }
 
     #[test]
-    fn a_persons_hold_is_not_waiting_and_the_engines_own_hold_is() {
+    fn a_held_item_is_not_waiting_whoever_holds_it() {
         let l = ledger();
         let s = slice(&l, None, 100);
         l.hold(&s.id, "parked", None, None, 120).expect("hold");
         assert_eq!(since(&l, 200), 0);
         l.unhold(&s.id, 130).expect("unhold");
         assert_eq!(since(&l, 200), 130);
+        // The engine's own hold has a gauge of its own.
         l.hold(&s.id, "check could not run", Some("cida-run"), None, 140)
             .expect("hold");
-        assert_eq!(since(&l, 200), 140);
+        assert_eq!(since(&l, 200), 0);
     }
 }

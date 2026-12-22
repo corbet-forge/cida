@@ -8,6 +8,7 @@ mod bounds;
 mod chain;
 pub(crate) use chain::{abandoning, dropped, is_under, path_holder, worked_on};
 pub mod cli;
+mod factory;
 mod graph;
 pub mod model;
 mod names;
@@ -19,6 +20,7 @@ pub mod store;
 
 use crate::admit::reservations::{current_boot_id, now_epoch};
 pub use bounds::{BoundReached, Notice, DEFAULT_REPAIR_BOUND};
+pub use factory::gauges;
 use model::{
     AbandonRequest, AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease,
     LedgerError, NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,

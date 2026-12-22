@@ -572,14 +572,23 @@ the bar sees the error), 2 on usage error. The usual settings flags apply (ARC
 credit, guard floor, …); `--proc-root`/`--cgroup-root` are the hidden test roots, and
 `--now-epoch <secs>` pins “today” for deterministic tests.
 
-`cida status --textfile <file>` writes two gauges for a metrics collector's textfile directory
-instead, from the ledger alone, so it keeps working when the dispatcher does not:
-`cida_status_timestamp_seconds`, the time of the reading, and
-`cida_work_waiting_since_timestamp_seconds`, 0 while nothing waits or a job holds a live lease,
-else the later of the last end of a job and the oldest change of a waiting item. Waiting are: a
-ready slice or job, an order without slices, a running item whose lease ran out, and the engine's
-own holds; a hold a person put is not. A missing or unreadable ledger leaves the old file in place
-and exits 1.
+`cida status --textfile <file>` writes gauges for a metrics collector's textfile directory
+instead, from the ledger and the dispatcher's `holds.json` and `events.jsonl`, so it keeps working
+when the dispatcher does not. Run it with the same ledger and state directories as `cida run`.
+Every value is unix seconds; ages are counted to the first one. A missing ledger, or one of these
+that cannot be read, leaves the old file in place and exits 1.
+
+| Gauge (`cida_..._timestamp_seconds`) | Value |
+|---|---|
+| `status` | the time of the reading |
+| `work_waiting_since` | 0 while nothing waits or a job holds a live lease, else the later of the last end of a job and the oldest change of a waiting item: a ready slice or job, an order without slices, a running item whose lease ran out |
+| `order_held_since{repo,order}` | the engine holds the order, or something of it, for a person: the earliest such hold. A slice of no order stands under its own id. A hold a person put never sets it |
+| `order_replan_since{repo,order}` | a replan order without a slice, not held: when it was made |
+| `failure_repeating_since{class}` | the first line of a class of failure in `events.jsonl` that has not ended: it ends when every repository named has landed something since the last line (`unstarted`: started something) or had no open work |
+| `pass_owed_since` | the last finished dispatch pass while something is ready or running, else 0; absent before the first pass |
+| `landing_owed_since` | while a slice could land, the later of the last landing and the earliest opening of those slices (a replaced slice counts from the first one); else 0 |
+
+Held work and replan orders have their own gauges and do not set `work_waiting_since`.
 
 ## order
 
