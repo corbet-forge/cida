@@ -19,6 +19,7 @@ use cida::admit::probe::RollingProbe;
 use cida::admit::units::SystemctlUnits;
 use cida::admit::watch::{Engine, Watcher};
 use cida::admit::Settings;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -238,10 +239,34 @@ fn real_scopes_available() -> bool {
             "CIDA_REQUIRE_REAL_SCOPE_TESTS=1 but systemd user scopes with memory+pids delegation are unavailable"
         );
     }
-    eprintln!(
-        "skipping real-scope test: systemd user scopes with memory+pids delegation unavailable"
-    );
+    count_skipped();
     false
+}
+
+/// Says each skip past the test harness's capture, and ends the run with how many there were.
+fn count_skipped() {
+    static COUNTER: std::sync::OnceLock<Mutex<std::process::ChildStdin>> =
+        std::sync::OnceLock::new();
+    let counter = COUNTER.get_or_init(|| {
+        // It reads until this process is gone, however it ends, and then says the number.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "n=0; while read -r _; do n=$((n+1)); done; echo \"SKIPPED: $n\" >&2",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        Mutex::new(child.stdin.take().expect("stdin"))
+    });
+    let mut counter = counter.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(counter, "skipped").expect("count");
+    writeln!(
+        std::io::stderr(),
+        "SKIPPED (no systemd user scopes with memory+pids delegation): {}",
+        std::thread::current().name().unwrap_or("?")
+    )
+    .expect("stderr");
 }
 
 /// A spawned background process (`cida guard` or `cida admit run`) plus its
@@ -533,6 +558,27 @@ fn output_text(out: &std::process::Output) -> String {
 // ---------------------------------------------------------------------------
 // 1. Real scope + status + per-repo peak learning
 // ---------------------------------------------------------------------------
+
+#[test]
+fn real_scope_hands_arguments_over_as_written() {
+    if !real_scopes_available() {
+        return;
+    }
+    let (root, state) = test_root("as-written");
+    let command: Vec<String> = ["printf", "%s", "$$ ${HOME} $HOME"]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    let out = admit_run_command(&state, "compile", 64, 64, &[], &command)
+        .output()
+        .expect("cida admit run");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).ends_with("$$ ${HOME} $HOME"),
+        "{}",
+        output_text(&out)
+    );
+}
 
 #[test]
 fn real_scope_status_and_repo_peak_learning() {

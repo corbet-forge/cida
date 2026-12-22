@@ -296,6 +296,8 @@ fn run_scope_attempt(
         "--scope",
         "--quiet",
         "--collect",
+        // Arguments reach the program as written: a scope would otherwise expand `$`.
+        "--expand-environment=no",
         &format!("--unit={unit}"),
     ])
     .arg(format!("--description=cida admit {id} ({})", request.class));

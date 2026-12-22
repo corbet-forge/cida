@@ -1316,6 +1316,8 @@ impl Dispatcher {
                 "--scope",
                 "--quiet",
                 "--collect",
+                // Arguments reach the program as written: a scope would otherwise expand `$`.
+                "--expand-environment=no",
                 &format!("--unit={unit}"),
             ])
             .arg(format!(
