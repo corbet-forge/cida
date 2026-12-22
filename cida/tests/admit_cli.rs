@@ -1369,7 +1369,7 @@ fn cli_admit_run_wait_json_single_verdict() {
         "reservations": [{
             "id": "hold-fix1", "class": "builder", "peak_kib": 8 * 1024 * 1024,
             "stop_kib": 0, "owner_uid": 1000, "boot_id": boot,
-            "unit": "cida-admit-hold-fix1.scope", "granted_at": 0,
+            "unit": "cida-admit-hold-fix1.scope", "granted_at": std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs(),
             "state": "pending", "invocation_id": serde_json::Value::Null,
             "cgroup": serde_json::Value::Null, "cgroup_inode": serde_json::Value::Null,
             "armed_at": serde_json::Value::Null, "repo": serde_json::Value::Null,
@@ -1378,15 +1378,20 @@ fn cli_admit_run_wait_json_single_verdict() {
     });
     std::fs::write(state.join("reservations.json"), format!("{doc}\n")).expect("hold");
 
+    // Released as any other holder releases it, under the lock: writing the file over could
+    // wipe the reservation `admit run` had just made for itself.
     let state2 = state.clone();
-    let boot2 = boot.clone();
+    let proc2 = proc.clone();
     let handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(600));
-        let doc = serde_json::json!({
-            "version": 2, "boot_id": boot2, "last_admitted_at": serde_json::Value::Null,
-            "reservations": []
-        });
-        let _ = std::fs::write(state2.join("reservations.json"), format!("{doc}\n"));
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_cida"))
+            .args(["admit", "release", "--id", "hold-fix1", "--state-dir"])
+            .arg(&state2)
+            .arg("--proc-root")
+            .arg(&proc2)
+            .status()
+            .expect("release");
+        assert!(status.success(), "release: {status}");
     });
 
     let bin = env!("CARGO_BIN_EXE_cida");
