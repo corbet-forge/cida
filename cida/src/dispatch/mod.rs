@@ -1512,6 +1512,8 @@ fn spawn_job_watcher(
             }
             Watched::Adopted { record, systemctl } => loop {
                 if kill_flag.load(Ordering::Acquire) && record.exit_code().is_none() {
+                    // A wrapper that is gone writes no status any more: lost, not timed out.
+                    done.lost = !record.wrapper_alive();
                     record.stop(&systemctl);
                     done.exit_code = 137;
                     break;
@@ -1529,7 +1531,9 @@ fn spawn_job_watcher(
                     done.exit_code = code;
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                // Without its wrapper the question goes to `systemctl`, not that often.
+                let pause = if record.wrapper_alive() { 100 } else { 1000 };
+                thread::sleep(Duration::from_millis(pause));
             },
         }
         done.timed_out = timed_out_flag.load(Ordering::Acquire);

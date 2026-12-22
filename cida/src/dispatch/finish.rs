@@ -15,7 +15,6 @@ use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
 };
 use std::fs;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The outcome could not be stored; try again later.
@@ -82,14 +81,7 @@ impl Dispatcher {
             self.active_publications.remove(&job.repo);
         }
         // Whatever the job left behind in its unit ends with it.
-        if job.record.scoped {
-            let _ = Command::new(&self.opts.systemctl)
-                .args(["--user", "stop", &job.record.unit])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        job.record.stop_unit(&self.opts.systemctl);
         let _ = reservations::remove_id(
             &self.opts.state_dir,
             &self.boot_id,
@@ -181,6 +173,33 @@ impl Dispatcher {
         self.memory.save(&self.opts.ledger_dir);
     }
 
+    /// A job that never ran (its scope could not be confirmed, or systemd did not start it) says
+    /// nothing about the item: no verdict and no round, and it is tried again after a growing wait.
+    fn not_started(&mut self, job: &RunningJob, item: &WorkItem, done: &JobCompletion) {
+        let now = now_epoch();
+        self.release(job);
+        let why = format!(
+            "its job never started (exit status {}), see its log",
+            done.exit_code
+        );
+        eprintln!("cida run: {}: {why}; trying again", item.id);
+        let d = &self.opts.config.defaults;
+        let (limit, base, max) = (
+            d.check_transport_limit,
+            d.retry_wait_secs,
+            d.retry_wait_max_secs,
+        );
+        let streak = self.memory.wait(&item.id, &item.id, base, max, now);
+        // A planner that never ran has planned nothing.
+        self.memory.planned.remove(&item.id);
+        self.memory.save(&self.opts.ledger_dir);
+        if streak == limit {
+            self.stats.faults += 1;
+            let fault = event("not_started", &item.id, job.kind, &job.repo, &why, now);
+            self.emit_fault(&fault);
+        }
+    }
+
     /// Record that a run ended without a result.
     pub(super) fn lose(&mut self, item: &WorkItem, holder: &str) -> Result<(), NotStored> {
         let now = now_epoch();
@@ -253,6 +272,10 @@ impl Dispatcher {
                 Published::No => {}
             }
         }
+        if job.record.never_started() {
+            self.not_started(job, &item, done);
+            return Ok(());
+        }
         if done.lost {
             // Ended without a trace: run it again.
             eprintln!("cida run: job of {id} ended without an exit status");
@@ -293,7 +316,12 @@ impl Dispatcher {
             return Ok(());
         }
 
-        if let Some(reason) = check_not_run(&item, &exec, done, &payload_res) {
+        // A check stopped for its size judged nothing: it is run again.
+        let not_run = stopped
+            .filter(|_| job.kind == ItemKind::Check)
+            .cloned()
+            .or_else(|| check_not_run(&item, &exec, done, &payload_res));
+        if let Some(reason) = not_run {
             self.check_again(job, &item, &reason);
             return Ok(());
         }

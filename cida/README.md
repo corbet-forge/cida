@@ -168,7 +168,7 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `peak_margin_percent` | `--peak-margin-percent` | `CIDA_ADMIT_PEAK_MARGIN_PERCENT` | 120 | A measured peak is multiplied by this before it is used; a later run can be larger than the earlier ones. |
 | `peak_window` | `--peak-window` | `CIDA_ADMIT_PEAK_WINDOW` | 10 | The measured peak of a class is the largest of its last N recorded runs. |
 | `reservation_ttl_s` | `--reservation-ttl-s` | `CIDA_ADMIT_RESERVATION_TTL_S` | 300 | How long, in seconds, a pending reservation (admitted, scope not yet armed) counts its full peak against the budget. It only cleans up a start that never armed; arming replaces this timer with the growth window. Older than this it is dropped. |
-| `stop_over_reservation` | `--stop-over-reservation` / `--no-stop-over-reservation` | `CIDA_ADMIT_STOP_OVER_RESERVATION` | `false` | Over-reservation size kill is opt-in only (owner policy 2026-12-21: the guard pauses on sustained active swap and stops process-ceiling faults; killing for size is off by default). With `false`, no `MemoryHigh` is set, no over-reservation sample is counted, and no `over_reservation` event is emitted (even for stale reservations carrying `stop_kib > 0`). With `true`, scopes in `stoppable_classes` get `MemoryHigh` and are stopped at `stop_factor_percent` after `stop_samples`. The sustained-active-swap pause leg applies to every armed factory scope regardless of `stop_over_reservation` or `stop_kib`. `cida run` uses the same setting for its own builders and reviewers, differently: it sets no `MemoryHigh` and size alone stops nothing; only while memory is short (swap-ins at or above `swapin_gate_per_s` and less available than its headroom floor, for `pressure_windows` windows) it stops the one furthest over its declared size, one at a time, and counts that as an attempt. A job over its size is noted as `over_declared_size`, and its measured peak is what the next one of its kind reserves. Checks are not watched: the stop covers builders and reviewers, and declared CI runs in a scope of the runner's own. |
+| `stop_over_reservation` | `--stop-over-reservation` / `--no-stop-over-reservation` | `CIDA_ADMIT_STOP_OVER_RESERVATION` | `false` | Over-reservation size kill is opt-in only (owner policy 2026-12-21: the guard pauses on sustained active swap and stops process-ceiling faults; killing for size is off by default). With `false`, no `MemoryHigh` is set, no over-reservation sample is counted, and no `over_reservation` event is emitted (even for stale reservations carrying `stop_kib > 0`). With `true`, scopes in `stoppable_classes` get `MemoryHigh` and are stopped at `stop_factor_percent` after `stop_samples`. The sustained-active-swap pause leg applies to every armed factory scope regardless of `stop_over_reservation` or `stop_kib`. `cida run` uses the same setting for its own builders and reviewers, differently: it sets no `MemoryHigh` and size alone stops nothing; only while memory is short (swap-ins at or above `swapin_gate_per_s` and less available than its headroom floor, for `pressure_windows` windows) it stops the one furthest over its declared size, one at a time, and counts that as an attempt. A job over its size is noted as `over_declared_size`, and its measured peak is what the next one of its kind reserves. A check is watched only where `stoppable_classes` lists `check` (not in the default: the owner's permission names builders and reviewers), and only what runs inside its job's scope is seen; a runner that starts a scope of its own is outside it. |
 | `stop_factor_percent` | `--stop-factor-percent` | `CIDA_ADMIT_STOP_FACTOR_PERCENT` | 150 | A worker may exceed its declared peak by this percent before it is stopped (when `stop_over_reservation` is enabled). A declared peak is an estimate, so the stop is for runaways, not for small overruns: half again. |
 | `stop_samples` | `--stop-samples` | `CIDA_ADMIT_STOP_SAMPLES` | 2 | Consecutive over-threshold evaluations before a scope is stopped (when `stop_over_reservation` is enabled), so one spike of a link step does not kill a worker. |
 | `grace_s` | `--grace-s` | `CIDA_ADMIT_GRACE_S` | 10 | Seconds between TERM and KILL: time for TERM to let a process write what it holds. One shared grace for every scope stopped in the same wake-up. |
@@ -336,6 +336,9 @@ could not be started — it prints `cida admit: the scope could not be started (
 exited <n>)`, removes the reservation and exits **5**; armed or gone (the normal case) keeps
 the command's status (and any leftover is removed as cleanup of last resort).
 
+A `systemctl show` that fails or takes over 10 s is asked again, up to four times with growing
+waits, before `enter` refuses.
+
 `cida admit enter --id <id> --state-dir <dir> -- <command...>` is internal (run inside the
 scope; it is marked internal in the usage). It refuses with exit 4 — and does not start the
 command — unless its own cgroup (from `/proc/self/cgroup`) ends in `cida-admit-<id>.scope` for
@@ -486,9 +489,11 @@ anonymous refaults over the same window. Then it **pauses the youngest** verifie
 scope regardless of class or `stop_kib` (`SIGSTOP` through `systemctl`, never a kill): older workers are left alone to finish,
 the paused worker keeps its reservation, and no requeue mark is written. A pause and the
 matching resume each append one `stops.jsonl` record (`paused_active_swap` /
-`resumed_swap_quiet`). When swap-in falls below `guard_resume_swapin_per_s` and PSI `full`
-`avg10` below `pressure_full_gate`, the scope is resumed (`SIGCONT`); a paused scope that vanishes is
-dropped without a signal. At most one pause per `guard_pause_cooldown_s`. `--once` runs one
+`resumed_swap_quiet`). The pause record is written before the signal, and a signal that
+`systemctl` does not confirm counts as sent. When swap-in falls below `guard_resume_swapin_per_s`
+and PSI `full` `avg10` below `pressure_full_gate`, the scope is resumed (`SIGCONT`); a paused scope
+that vanishes is dropped without a signal, one that `systemctl` gives no answer about stays paused
+and is asked about again. At most one pause per `guard_pause_cooldown_s`. `--once` runs one
 evaluation pass (ceilings, predicate, pause, resume) and exits; `--dry-run` logs/plans
 without signalling and writes no events; `--confirm-now` keeps its meaning for the
 over-reservation watcher leg (which runs only when `stop_over_reservation` /
@@ -668,6 +673,11 @@ and starts every ready item that fits until none fits:
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
   dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
   `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).
+- **No answer is no verdict**: a job whose program never ran (systemd did not start it, or
+  `enter` could not confirm its scope after four tries) is released and started again after a
+  growing wait, with no outcome and no repair round, and one `not_started` event after
+  `check_transport_limit` tries. A `systemctl` that fails or is too slow never counts a running
+  job as gone.
 - **Truth of a landing**: the landing executor's `landed` command is asked before every landing
   and after any report but success (exit 0 contained, 1 not, else unknown). The attempt
   executor's `kept` command is asked before an attempt counts as passed.

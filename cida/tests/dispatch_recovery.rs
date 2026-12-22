@@ -954,6 +954,11 @@ impl H {
     /// Run with scopes, so that jobs are armed: a `systemd-run` that makes a fake cgroup of 1 GiB
     /// named after the unit, says the job is in it, and runs what follows `--`.
     fn run_scoped(&self, cfg: &Path, ticks: u64) -> DispatchStats {
+        // Enough of `systemctl` for `admit enter` to believe it: the unit has an invocation id.
+        self.run_scoped_with(cfg, ticks, "")
+    }
+    /// The same, with `first` run before `systemctl` answers.
+    fn run_scoped_with(&self, cfg: &Path, ticks: u64, first: &str) -> DispatchStats {
         let launcher = self.p("bin/systemd-run");
         let script = r#"#!/usr/bin/env bash
 R=ROOT
@@ -972,13 +977,9 @@ exec "$@"
         )
         .unwrap();
         test_exe::make_executable(&launcher);
-        // Enough of `systemctl` for `admit enter` to believe it: the unit has an invocation id.
         let manager = self.p("bin/systemctl");
-        fs::write(
-            &manager,
-            "#!/usr/bin/env bash\ncase \"$2 $5\" in 'show InvocationID') echo 1 ;; 'show ControlGroup') echo \"/$3\" ;; 'show '*) echo ;; *) exit 1 ;; esac\n",
-        )
-        .unwrap();
+        let answers = "case \"$2 $5\" in 'show InvocationID') echo 1 ;; 'show ControlGroup') echo \"/$3\" ;; 'show '*) echo ;; *) exit 1 ;; esac\n";
+        fs::write(&manager, format!("#!/usr/bin/env bash\n{first}\n{answers}")).unwrap();
         test_exe::make_executable(&manager);
         Dispatcher::new(DispatchOptions {
             config: ExecutorConfig::load(cfg).unwrap(),
@@ -1061,6 +1062,58 @@ fn a_job_over_its_size_is_stopped_when_memory_is_short() {
     );
     assert_eq!((h.n("survived"), h.rounds(&s.id)), (0, 1));
     assert_eq!(h.events().matches("stopped_over_size").count(), 1);
+}
+
+/// A `systemctl` that fails once when the job starts is asked again, and the job runs.
+#[test]
+fn a_systemctl_that_fails_once_does_not_become_a_verdict() {
+    let h = H::new("systemctl-once");
+    let s = h.slice("o/r");
+    let c = h.cfg("", &[("attempt", PASS, 30)]);
+    let asked = h.p("asked");
+    let once = format!("[ -e {0} ] || {{ touch {0}; exit 1; }}", asked.display());
+    let st = h.run_scoped_with(&c, 200, &once);
+    let state = h.l().snapshot().unwrap();
+    assert!(asked.exists());
+    assert!(
+        state
+            .items
+            .values()
+            .any(|i| matches!(i.outcome, Some(Outcome::Passed { .. }))),
+        "{st:?} {}",
+        h.events()
+    );
+    assert_eq!(h.rounds(&s.id), 0);
+}
+
+/// One that never answers leaves the job unstarted: no verdict, no round, a wait, one event.
+#[test]
+fn a_job_that_could_not_be_started_is_not_judged() {
+    let h = H::new("systemctl-never");
+    let s = h.slice("o/r");
+    let build = format!("echo ran >> $R/ran\n{PASS}");
+    let c = h.cfg(
+        "retry_wait_secs = 600\ncheck_transport_limit = 1",
+        &[("attempt", &build, 30)],
+    );
+    let st = h.run_scoped_with(&c, 400, "[ \"$2\" != show ] || exit 1");
+    let state = h.l().snapshot().unwrap();
+    assert!(
+        state
+            .items
+            .values()
+            .filter(|i| i.kind == ItemKind::Attempt)
+            .all(|i| i.outcome.is_none()),
+        "{st:?} {}",
+        h.events()
+    );
+    assert_eq!((h.n("ran"), h.rounds(&s.id)), (0, 0));
+    assert_eq!(
+        h.events().matches("not_started").count(),
+        1,
+        "{}",
+        h.events()
+    );
 }
 
 /// The later of two slices on the same paths starts from the main that holds the earlier one.

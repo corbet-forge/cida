@@ -1,6 +1,7 @@
 //! A builder or reviewer of ours that outgrew its declared size. Most of the time nothing is done:
 //! it is noted, and its measured peak is what the next one reserves. Only while memory is really
-//! short is the one furthest over its size stopped, one at a time.
+//! short is the one furthest over its size stopped, one at a time. A check is watched only where
+//! the declaration lists `check` in `stoppable_classes`.
 
 use super::finish::event;
 use super::Dispatcher;
@@ -16,9 +17,17 @@ impl Dispatcher {
         let mut furthest: Option<(u64, String, String)> = None;
         let mut noted = Vec::new();
         let mut stopping = false;
+        let checks = self
+            .opts
+            .admit_settings
+            .stoppable_classes
+            .iter()
+            .any(|class| class == ItemKind::Check.as_str());
         for (id, job) in &mut self.active_jobs {
             stopping |= job.stopped_for.is_some();
-            if !matches!(job.kind, ItemKind::Attempt | ItemKind::Review) {
+            let watched = matches!(job.kind, ItemKind::Attempt | ItemKind::Review)
+                || (checks && job.kind == ItemKind::Check);
+            if !watched {
                 continue;
             }
             // Only a scope this engine started is armed under its own reservation.
