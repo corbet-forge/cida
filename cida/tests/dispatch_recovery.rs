@@ -962,13 +962,16 @@ impl H {
         let launcher = self.p("bin/systemd-run");
         let script = r#"#!/usr/bin/env bash
 R=ROOT
-for a in "$@"; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+expand=1
+for a in "$@"; do case $a in --unit=*) unit=${a#--unit=} ;; --expand-environment=no) expand= ;; --) break ;; esac; done
 mkdir -p $R/cg/$unit
 cp $R/cg/x/memory.current $R/cg/x/memory.max $R/cg/$unit/
 printf 'anon 1073741824\nshmem 0\n' > $R/cg/$unit/memory.stat
 printf '0::/%s\n' $unit > $R/proc/self/cgroup
 while [ "$1" != -- ]; do shift; done
 shift
+# As systemd-run does with a scope's command unless told not to: `$$` is its escape for `$`.
+[ -z "$expand" ] || set -- "${@//\$\$/\$}"
 exec "$@"
 "#;
         fs::write(
@@ -1457,4 +1460,26 @@ fn a_landing_is_told_the_red_commit_its_slice_repairs() {
         told,
         [format!("{}:{red}", repair.id), format!("{}:", plain.id)]
     );
+}
+
+/// What a scope is started with reaches it as written: `systemd-run` expands `$` in the command of a
+/// scope unless told not to, and the wrapper's pid file held "$" instead of its number.
+#[test]
+fn a_scoped_job_writes_its_own_pid_and_runs_once() {
+    let h = H::new("scope-pid");
+    h.slice("o/r");
+    let c = h.cfg("", &[("attempt", PASS, 30), ("review", LAND, 30)]);
+    let st = h.run_scoped(&c, 100);
+    let pids: Vec<String> = fs::read_dir(h.p("state/results"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pid"))
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2, "{pids:?} {st:?}");
+    assert!(
+        pids.iter().all(|p| p.trim().parse::<u32>().is_ok()),
+        "{pids:?} {st:?}"
+    );
+    assert_eq!((h.n("runs-attempt"), h.n("runs-review")), (1, 1));
 }

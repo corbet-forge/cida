@@ -115,9 +115,13 @@ impl JobRecord {
         self.wrapper().is_some()
     }
 
-    /// Whether the wrapper never ran: it records its pid before anything else.
+    /// Whether the wrapper never ran: it records its pid before anything else. A job that left an
+    /// exit status or a result has run, and so has one whose pid file holds anything but
+    /// [`CLAIMED`]: what it says is never discarded because the file cannot be read as a number.
     pub fn never_started(&self) -> bool {
-        fs::read_to_string(&self.pid_file).map_or(true, |pid| pid.trim().parse::<u32>().is_err())
+        !self.exit_file.exists()
+            && !self.result_file.exists()
+            && fs::read(&self.pid_file).map_or(true, |pid| pid.is_empty() || pid == CLAIMED)
     }
 
     /// Whether the job still runs: its unit, or without systemd its wrapper. Only a `systemctl`
@@ -235,6 +239,31 @@ mod tests {
         assert!(ask(1), "no answer");
         assert!(record(&dir).never_started());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A job that left an exit status or a result has run, whatever its pid file holds.
+    #[test]
+    fn a_job_that_left_something_is_never_taken_for_one_that_did_not_start() {
+        let dir = std::env::temp_dir().join(format!("cida-ran-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let record = record(&dir);
+        for nothing in [None, Some(""), Some("claimed")] {
+            let _ = fs::remove_file(&record.pid_file);
+            if let Some(pid) = nothing {
+                fs::write(&record.pid_file, pid).expect("pid");
+            }
+            assert!(record.never_started(), "{nothing:?}");
+            for left in [&record.exit_file, &record.result_file] {
+                fs::write(left, "0\n").expect("left");
+                assert!(!record.never_started(), "{nothing:?} {left:?}");
+                fs::remove_file(left).expect("remove");
+            }
+        }
+        // What `systemd-run` once made of `$$`: something ran and wrote it.
+        fs::write(&record.pid_file, "$\n").expect("pid");
+        assert!(!record.never_started());
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

@@ -532,9 +532,11 @@ esac
 set -euo pipefail
 echo "$@" >> "{}"
 UNIT=""
+EXPAND=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --unit=*) UNIT="${{1#--unit=}}" ; shift ;;
+    --expand-environment=no) EXPAND= ; shift ;;
     --) shift; break ;;
     *) shift ;;
   esac
@@ -548,6 +550,8 @@ echo "0" > "$CG_DIR/memory.swap.peak"
 echo "1" > "$CG_DIR/pids.current"
 echo "512" > "$CG_DIR/pids.max"
 echo "0::/user.slice/$UNIT" > "{}/self/cgroup"
+# As systemd-run does with a scope's command unless told not to: `$$` is its escape for `$`.
+[ -z "$EXPAND" ] || set -- "${{@//\$\$/\$}}"
 exec "$@"
 "#,
             systemd_args_log.display(),

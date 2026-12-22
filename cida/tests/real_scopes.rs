@@ -580,6 +580,94 @@ fn real_scope_hands_arguments_over_as_written() {
     );
 }
 
+/// `cida run` under real scopes: the job's wrapper writes its own pid (a scope expands the `$$` that
+/// asks for it unless told not to), its result is recorded, and it runs once.
+#[test]
+fn real_scope_engine_job_writes_its_pid_and_runs_once() {
+    if !real_scopes_available() {
+        return;
+    }
+    let (root, state) = test_root("engine-job");
+    let ledger_dir = root.join("ledger");
+    let script = root.join("attempt.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "echo x >> '{}/runs'\n\
+             printf '{{\"outcome\":\"passed\",\"commit_id\":\"c1\",\"builder_maker\":\"a\"}}' > \"$CIDA_RESULT_FILE\"\n",
+            root.display()
+        ),
+    )
+    .expect("script");
+    let config = root.join("ex.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[defaults]\ntick_ms = 100\nheadroom_floor_mib = 64\npressure_full_pct = 100\n\
+             [executors.attempt]\nzones = [\"private\"]\ncommand = [\"sh\", \"{}\"]\n\
+             timeout_secs = 60\nallowance_mib = 64\n",
+            script.display()
+        ),
+    )
+    .expect("config");
+    let class = cida::ledger::model::SliceClass {
+        zone: cida::ledger::model::Zone::Private,
+        work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+    };
+    let ledger = cida::ledger::Ledger::open(&ledger_dir);
+    let slice = ledger
+        .add_slice("o/r", "t", None, None, &[], Some("b0"), None, class, 1)
+        .expect("slice");
+    let stats = cida::dispatch::Dispatcher::new(cida::dispatch::DispatchOptions {
+        config: cida::dispatch::config::ExecutorConfig::load(&config).expect("config"),
+        ledger_dir: ledger_dir.clone(),
+        state_dir: state.clone(),
+        proc_root: PathBuf::from("/proc"),
+        cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+        systemd_run: "systemd-run".into(),
+        systemctl: "systemctl".into(),
+        current_exe: PathBuf::from(bin()),
+        use_systemd: true,
+        admit_settings: Settings {
+            swapin_gate_per_s: 1e8,
+            pressure_full_gate: 100.0,
+            refault_window_ms: 0,
+            ..Settings::default()
+        },
+        until_idle: true,
+        max_ticks: Some(300),
+        tick_override_ms: Some(100),
+        holder_prefix: "t".into(),
+        test_stall_ready: false,
+    })
+    .run()
+    .expect("run");
+
+    let results = state.join("results");
+    let pids: Vec<String> = std::fs::read_dir(&results)
+        .expect("results")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pid"))
+        .map(|e| std::fs::read_to_string(e.path()).expect("pid file"))
+        .collect();
+    let outcome = ledger
+        .snapshot()
+        .expect("snapshot")
+        .items
+        .values()
+        .find(|i| i.slice_id.as_ref() == Some(&slice.id) && i.outcome.is_some())
+        .and_then(|i| i.outcome.clone());
+    let runs = std::fs::read_to_string(root.join("runs")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(pids.len(), 1, "{pids:?} {stats:?}");
+    assert!(pids[0].trim().parse::<u32>().is_ok(), "{pids:?} {stats:?}");
+    assert!(
+        matches!(outcome, Some(cida::ledger::model::Outcome::Passed { .. })),
+        "{outcome:?} {stats:?}"
+    );
+    assert_eq!(runs.lines().count(), 1, "{stats:?}");
+}
+
 #[test]
 fn real_scope_status_and_repo_peak_learning() {
     if !real_scopes_available() {
