@@ -11,7 +11,7 @@ pub mod cli;
 mod graph;
 pub mod model;
 mod names;
-pub(crate) use names::forge_host;
+pub(crate) use names::{check_person, forge_host};
 mod orders;
 pub mod rules;
 mod stall;
@@ -871,7 +871,12 @@ impl Ledger {
                 "lease ttl_secs must be positive".into(),
             ));
         }
-        let boot_id = current_boot_id(&self.proc_root);
+        // A lease without a process lives by its renewals only: no reboot ends it either.
+        let boot_id = if pid > 0 {
+            current_boot_id(&self.proc_root)
+        } else {
+            String::new()
+        };
         let pid_starttime = if pid > 0 {
             read_pid_stat(&self.proc_root, pid).and_then(|s| s.starttime)
         } else {
@@ -1534,6 +1539,28 @@ impl Ledger {
         self.mutate(|state| apply_outcome_atomic(state, bound, id, outcome, peak_kib, now))
     }
 
+    /// [`Ledger::record_outcome`] for what somebody outside the engine says about an item. What
+    /// a job comes to is taken only from whoever holds its lease, looked at in the same write.
+    /// Giving something up is a decision and needs no lease, and neither does what is said about
+    /// a slice or an order that nobody holds: they are nobody's job.
+    pub fn record_reported(
+        &self,
+        id: &str,
+        holder: Option<&str>,
+        outcome: Outcome,
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
+        let bound = self.repair_bound;
+        self.mutate(|state| {
+            if let Some(item) = state.items.get(id) {
+                if !matches!(outcome, Outcome::Abandoned { .. }) {
+                    reported_by_holder(item, holder)?;
+                }
+            }
+            apply_outcome_atomic(state, bound, id, outcome, None, now)
+        })
+    }
+
     /// [`Ledger::record_outcome_with_peak`] for what the engine's own builder made. Only what it
     /// made from the target's main, or on top of commits that were its own already, may be
     /// rewritten later; a commit recorded any other way never is.
@@ -1544,8 +1571,34 @@ impl Ledger {
         peak_kib: Option<u64>,
         now: i64,
     ) -> Result<OutcomeResult, LedgerError> {
+        self.built(id, None, outcome, peak_kib, now)
+    }
+
+    /// [`Ledger::record_built`] for the commit a worker of our own hands in: only from the holder
+    /// of the lease, looked at in the same write.
+    pub fn record_handed_in(
+        &self,
+        id: &str,
+        holder: &str,
+        outcome: Outcome,
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
+        self.built(id, Some(holder), outcome, None, now)
+    }
+
+    fn built(
+        &self,
+        id: &str,
+        holder: Option<&str>,
+        outcome: Outcome,
+        peak_kib: Option<u64>,
+        now: i64,
+    ) -> Result<OutcomeResult, LedgerError> {
         let bound = self.repair_bound;
         self.mutate(|state| {
+            if let (Some(holder), Some(item)) = (holder, state.items.get(id)) {
+                reported_by_holder(item, Some(holder))?;
+            }
             let ours = state.items.get(id).and_then(|item| {
                 let ItemDetails::Attempt(attempt) = &item.details else {
                     return None;
@@ -2346,6 +2399,30 @@ fn record_late_landing(slice: &mut WorkItem, commit_id: &str, now: i64) -> bool 
     true
 }
 
+/// Whether `holder` may say what `item` came to.
+fn reported_by_holder(item: &WorkItem, holder: Option<&str>) -> Result<(), LedgerError> {
+    // What ended already is told again by whoever lost the first answer: nothing changes by it.
+    if item.state == ItemState::Terminal {
+        return Ok(());
+    }
+    match &item.lease {
+        Some(lease) if item.state == ItemState::Running => match holder {
+            Some(holder) if holder.trim() == lease.holder => Ok(()),
+            _ => Err(LedgerError::LeaseMismatch {
+                id: item.id.clone(),
+                expected: lease.holder.clone(),
+                actual: holder.unwrap_or("nobody").to_string(),
+            }),
+        },
+        _ if matches!(item.kind, ItemKind::Slice | ItemKind::Order) => Ok(()),
+        _ => Err(LedgerError::InvalidTransition(format!(
+            "{} is not leased: its outcome is taken from the holder of its lease only \
+             (`cida ledger lease` takes it)",
+            item.id
+        ))),
+    }
+}
+
 /// Refuse to take a lease from another holder whose process lives. One whose process is gone is
 /// left over from a dispatcher that died, also between two of its writes.
 fn others_lease(
@@ -2604,7 +2681,6 @@ fn next_attempt_number(state: &LedgerState, slice_id: Option<&str>) -> u32 {
         .saturating_add(1)
 }
 
-/// The setting of the order or of any order it was replanned from.
 /// Why `person` may not judge `review`: they built some of the work, by an attempt of its slice or
 /// one it descends from, or none of those attempts says who built.
 fn not_proven_another(state: &LedgerState, review: &WorkItem, person: &str) -> Option<String> {
@@ -2640,6 +2716,7 @@ fn not_proven_another(state: &LedgerState, review: &WorkItem, person: &str) -> O
     }
 }
 
+/// The setting of the order or of any order it was replanned from.
 fn order_requires_other_maker(state: &LedgerState, order_id: Option<&str>) -> bool {
     let mut next = order_id;
     let mut seen = HashSet::new();

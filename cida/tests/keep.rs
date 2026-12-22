@@ -1,6 +1,6 @@
-//! `cida::keep`: what of a worker's repository comes into the kept commits, and the two commands
-//! of our own workers on top of it, `cida brief` and `cida hand-in`, against a local bare
-//! repository as the forge.
+//! `cida::keep`: what of a worker's repository comes into the kept commits, the two commands of
+//! our own workers on top of it, `cida take` and `cida hand-in`, and what `cida ledger outcome`
+//! takes from a caller; against a local bare repository as the forge.
 
 use cida::keep::{keep, kept_repository, Kept, NotKept, Offer};
 use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, SliceClass, WorkItem};
@@ -155,6 +155,25 @@ impl Rig {
     }
 }
 
+/// A copy of `commit` in the worker's repository with one more header line.
+fn with_header(rig: &Rig, commit: &str, header: &str) -> String {
+    let raw = git(&rig.worker(), &["cat-file", "commit", commit]);
+    let (headers, message) = raw.split_once("\n\n").expect("headers");
+    let file = rig.root.join("raw-commit");
+    fs::write(&file, format!("{headers}\n{header}\n\n{message}\n")).expect("raw");
+    git(
+        &rig.worker(),
+        &[
+            "hash-object",
+            "--literally",
+            "-w",
+            "-t",
+            "commit",
+            file.to_str().expect("utf-8 path"),
+        ],
+    )
+}
+
 #[track_caller]
 fn refused(result: Result<Kept, NotKept>, words: &str) {
     match result {
@@ -254,6 +273,9 @@ fn only_a_new_signed_commit_on_main_is_taken() {
     );
     let unsigned = git(&rig.worker(), &["rev-parse", "HEAD"]);
     refused(rig.take(&unsigned), "is not signed");
+    // A header that only begins like a signature is none.
+    let fake = with_header(&rig, &unsigned, "gpgsigfoo nothing");
+    refused(rig.take(&fake), "is not signed");
 
     // Somebody else landed meanwhile: what was built on the old main is not taken.
     git(&rig.worker(), &["reset", "-q", "--hard", &base]);
@@ -357,16 +379,27 @@ impl Rig {
         )
     }
 
-    fn hand_in(&self, id: &str, commit: &str, builder: &str) -> (i32, String, String) {
+    /// `cida take` of the private zone, as JSON where it took.
+    fn piece(&self, args: &[&str]) -> (i32, serde_json::Value, String) {
+        let mut all = vec!["take", "--zone", "private", "--json"];
+        all.extend_from_slice(args);
+        let (code, out, err) = self.cida(&all);
+        let piece = serde_json::from_str(&out).unwrap_or_default();
+        (code, piece, err)
+    }
+
+    fn hand_in(&self, id: &str, commit: &str, holder: &str) -> (i32, String, String) {
         self.cida(&[
             "hand-in",
             id,
+            "--holder",
+            holder,
             "--from",
             &self.worker_dir,
             "--commit",
             commit,
-            "--builder",
-            builder,
+            "--builder-maker",
+            "maker-a",
         ])
     }
 
@@ -375,36 +408,47 @@ impl Rig {
         let items = state.items.into_values();
         items.filter(|item| item.kind == kind).collect()
     }
+
+    fn lease_of(&self, id: &str) -> Option<(String, i64)> {
+        let item = self.ledger().get(id).expect("get").expect("item");
+        item.lease.map(|lease| (lease.holder, lease.expires_at))
+    }
 }
 
 #[test]
-fn a_worker_gets_its_brief_and_hands_its_commit_in() {
-    let rig = Rig::new("hand-in");
+fn a_worker_takes_a_piece_and_hands_its_commit_in() {
+    let rig = Rig::new("take");
     let slice = rig.slice();
 
-    let (code, out, err) = rig.cida(&["brief", &slice, "--json"]);
+    let (code, piece, err) = rig.piece(&["--holder", "agent"]);
     assert_eq!(code, 0, "{err}");
-    let brief: serde_json::Value = serde_json::from_str(&out).expect("json");
-    assert_eq!(brief["base"], rig.main().as_str());
-    assert_eq!(brief["tier"], "standard");
-    assert_eq!(brief["brief"], "add a work file");
-    assert_eq!(brief["repository"], "org/repo");
-    assert!(brief["attempt"].is_null() && brief["start"].is_null());
-    assert!(rig.of_kind(ItemKind::Attempt).is_empty(), "brief wrote");
+    let attempt = piece["attempt"].as_str().expect("attempt").to_string();
+    assert_eq!(piece["slice"], slice.as_str());
+    assert_eq!(piece["base"], rig.main().as_str());
+    assert_eq!(piece["tier"], "standard");
+    assert_eq!(piece["brief"], "add a work file");
+    assert_eq!(piece["repository"], "org/repo");
+    assert!(piece["start"].is_null(), "{piece}");
+    let item = rig.ledger().get(&attempt).expect("get").expect("attempt");
+    let lease = item.lease.expect("lease");
+    assert_eq!((lease.holder.as_str(), lease.pid), ("agent", 0));
+    assert_eq!(piece["lease_expires_at"], lease.expires_at);
+    // Nothing else waits, and what one holds is not given to another.
+    assert_eq!(rig.piece(&["--holder", "other"]).0, 3);
 
     let commit = rig.commit("work");
     let (code, out, err) = rig.hand_in(&slice, &commit, "agent");
     assert_eq!(code, 0, "{err}");
-    let attempt = rig.of_kind(ItemKind::Attempt).remove(0);
-    assert!(out.starts_with(&attempt.id), "{out}");
+    assert!(out.starts_with(&attempt), "{out}");
+    let item = rig.ledger().get(&attempt).expect("get").expect("attempt");
     let Some(Outcome::Passed {
         commit_id,
         commit_ref,
         builder,
         ..
-    }) = &attempt.outcome
+    }) = &item.outcome
     else {
-        panic!("{attempt:?}");
+        panic!("{item:?}");
     };
     assert_eq!((commit_id, builder.as_deref()), (&commit, Some("agent")));
     assert!(rig.kept_refs().contains(commit_ref.as_str()));
@@ -417,12 +461,111 @@ fn a_worker_gets_its_brief_and_hands_its_commit_in() {
     let (code, _, err) = rig.hand_in(&slice, &commit, "agent");
     assert_eq!(code, 1);
     assert!(err.contains("waits for no worker: review"), "{err}");
+    assert_eq!(rig.piece(&["--holder", "agent"]).0, 3);
+}
+
+/// The record closes the attempt, so who made it is asked for before anything is taken; a person
+/// is named by the holder.
+#[test]
+fn who_made_it_is_said_at_hand_in() {
+    let rig = Rig::new("maker");
+    let slice = rig.slice();
+    let (code, _, err) = rig.piece(&["--holder", "cida-run-7:1"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, piece, err) = rig.piece(&["--holder", "agent"]);
+    assert_eq!(code, 0, "{err}");
+    let attempt = piece["attempt"].as_str().expect("attempt").to_string();
+    let held = rig.lease_of(&attempt);
+    let commit = rig.commit("work");
+    let unnamed = |holder: &str| {
+        rig.cida(&[
+            "hand-in",
+            &slice,
+            "--holder",
+            holder,
+            "--from",
+            &rig.worker_dir,
+            "--commit",
+            &commit,
+        ])
+    };
+
+    let (code, _, err) = unnamed("agent");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("say who made it"), "{err}");
+    assert_eq!(rig.lease_of(&attempt), held);
+    assert!(rig.of_kind(ItemKind::Review).is_empty());
+
+    let (code, _, err) = rig.cida(&["ledger", "release", &attempt, "--holder", "agent"]);
+    assert_eq!(code, 0, "{err}");
+    let person = "ana@git.example.org";
+    let (code, _, err) = rig.piece(&["--holder", person]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = unnamed(person);
+    assert_eq!(code, 0, "{err}");
 }
 
 #[test]
-fn a_commit_that_is_not_kept_leaves_the_attempt_waiting() {
+fn a_piece_is_given_only_for_a_zone_the_taker_names() {
+    let rig = Rig::new("zones");
+    let slice = rig.slice();
+    let (code, _, err) = rig.cida(&["take", "--holder", "agent", "--zone", "public"]);
+    assert_eq!(code, 3, "{err}");
+    let (code, _, err) = rig.cida(&["take", &slice, "--holder", "agent", "--zone", "public"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("of zone 'private'"), "{err}");
+    let (code, _, err) = rig.cida(&["take", &slice, "--holder", "agent"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(rig.of_kind(ItemKind::Attempt).is_empty(), "taken");
+}
+
+#[test]
+fn only_the_holder_of_a_piece_hands_it_in() {
+    let rig = Rig::new("holder-only");
+    let slice = rig.slice();
+    let commit = rig.commit("work");
+
+    let (code, _, err) = rig.hand_in(&slice, &commit, "agent");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("take it first"), "{err}");
+
+    let (code, piece, err) = rig.piece(&[&slice, "--holder", "other", "--ttl", "7200"]);
+    assert_eq!(code, 0, "{err}");
+    let attempt = piece["attempt"].as_str().expect("attempt").to_string();
+    let taken = rig.lease_of(&attempt);
+    let (code, _, err) = rig.hand_in(&slice, &commit, "agent");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("is leased by other"), "{err}");
+    let (code, _, err) = rig.piece(&[&slice, "--holder", "agent"]);
+    assert_eq!(code, 1, "{err}");
+
+    // Held by a person meanwhile: no one begins or goes on, what is built still comes in.
+    let (code, _, err) = rig.cida(&["ledger", "hold", &slice, "--reason", "stop"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = rig.piece(&[&attempt, "--holder", "other"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("is held"), "{err}");
+    let (code, _, err) = rig.cida(&["ledger", "unhold", &slice]);
+    assert_eq!(code, 0, "{err}");
+
+    // Taken again by its holder it is renewed and never shortened.
+    let (code, _, err) = rig.piece(&[&attempt, "--holder", "other", "--ttl", "60"]);
+    assert_eq!(code, 0, "{err}");
+    let again = rig.lease_of(&attempt).expect("lease");
+    assert!(again.1 >= taken.expect("lease").1, "{again:?}");
+
+    let (code, _, err) = rig.hand_in(&slice, &commit, "other");
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn a_commit_that_is_not_kept_leaves_the_piece_with_its_holder() {
     let rig = Rig::new("not-taken");
     let slice = rig.slice();
+    let (code, piece, err) = rig.piece(&["--holder", "agent", "--ttl", "7200"]);
+    assert_eq!(code, 0, "{err}");
+    let attempt = piece["attempt"].as_str().expect("attempt").to_string();
+    let held = rig.lease_of(&attempt);
     fs::write(rig.worker().join("work"), "work").expect("file");
     git(&rig.worker(), &["add", "work"]);
     git(&rig.worker(), &["commit", "-qm", "work", "--no-gpg-sign"]);
@@ -431,35 +574,233 @@ fn a_commit_that_is_not_kept_leaves_the_attempt_waiting() {
     let (code, _, err) = rig.hand_in(&slice, &unsigned, "agent");
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("is not signed"), "{err}");
-    let attempt = rig.of_kind(ItemKind::Attempt).remove(0);
-    assert_eq!(attempt.state, ItemState::Ready, "{attempt:?}");
-    assert!(attempt.lease.is_none() && attempt.outcome.is_none());
+    assert_eq!(rig.lease_of(&attempt), held);
+    assert!(rig.of_kind(ItemKind::Review).is_empty());
 
     // A forge that cannot be read says nothing about the commit.
     fs::rename(rig.forge(), rig.root.join("away")).expect("away");
-    let (code, _, err) = rig.hand_in(&attempt.id, &unsigned, "agent");
+    let (code, _, err) = rig.hand_in(&attempt, &unsigned, "agent");
     assert_eq!(code, 75, "{err}");
-    let again = rig.of_kind(ItemKind::Attempt).remove(0);
-    assert_eq!(again.state, ItemState::Ready);
+    assert_eq!(rig.lease_of(&attempt), held);
+}
+
+/// A kept commit, recorded as what a new slice's attempt made; gives the slice, the review that
+/// follows, the base and the commit.
+fn under_review(rig: &Rig) -> (String, String, String, String) {
+    let slice = rig.slice();
+    let ledger = rig.ledger();
+    let attempt = ledger.commission_attempt(&slice, 1000).expect("attempt");
+    let commit = rig.commit("work");
+    let kept = rig
+        .offer(&commit, |offer| offer.item_id = "att-under-review")
+        .expect("kept");
+    let passed = Outcome::Passed {
+        commit_id: commit.clone(),
+        commit_ref: kept.commit_ref,
+        base_commit: Some(kept.base_commit.clone()),
+        builder: Some("agent".to_string()),
+        builder_maker: Some("a".to_string()),
+        builder_session: Some("build".to_string()),
+        peak_kib: None,
+    };
+    let recorded = ledger
+        .record_outcome(&attempt.id, passed, 1001)
+        .expect("passed");
+    (
+        slice,
+        recorded.created[0].id.clone(),
+        kept.base_commit,
+        commit,
+    )
+}
+
+/// `ledger outcome <review>`, a LAND of `tip`, with `--holder` where one is given.
+fn verdict(rig: &Rig, review: &str, base: &str, tip: &str, holder: Option<&str>) -> (i32, String) {
+    let mut args = vec![
+        "ledger",
+        "outcome",
+        review,
+        "--outcome",
+        "land",
+        "--reviewer",
+        "judge",
+        "--reviewer-maker",
+        "b",
+        "--session",
+        "read",
+        "--base",
+        base,
+        "--tip",
+        tip,
+    ];
+    if let Some(holder) = holder {
+        args.extend(["--holder", holder]);
+    }
+    let (code, _, err) = rig.cida(&args);
+    (code, err)
 }
 
 #[test]
-fn a_taken_attempt_is_held_and_left_to_its_holder() {
-    let rig = Rig::new("taken");
+fn an_outcome_is_taken_only_from_the_holder_of_the_lease() {
+    let rig = Rig::new("holder");
+    let (_, review, base, commit) = under_review(&rig);
+
+    let (code, err) = verdict(&rig, &review, &base, &commit, None);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("is not leased"), "{err}");
+
+    let (code, _, err) = rig.cida(&["ledger", "lease", &review, "--holder", "judge"]);
+    assert_eq!(code, 0, "{err}");
+    let item = rig.ledger().get(&review).expect("get").expect("review");
+    assert_eq!(item.lease.map(|lease| lease.pid), Some(0));
+    for other in [None, Some("somebody")] {
+        let (code, err) = verdict(&rig, &review, &base, &commit, other);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("held by judge"), "{err}");
+    }
+
+    let (code, err) = verdict(&rig, &review, &base, &commit, Some("judge"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rig.of_kind(ItemKind::Check).len(), 1);
+}
+
+#[test]
+fn a_build_result_is_not_taken_by_ledger_outcome() {
+    let rig = Rig::new("no-passed");
     let slice = rig.slice();
+    let attempt = rig
+        .ledger()
+        .commission_attempt(&slice, 1000)
+        .expect("attempt");
     let commit = rig.commit("work");
-    let (code, out, err) = rig.cida(&["ledger", "start-slice", &slice]);
+    let (code, _, err) = rig.cida(&["ledger", "lease", &attempt.id, "--holder", "agent"]);
     assert_eq!(code, 0, "{err}");
-    let attempt = out.split_whitespace().next().expect("id").to_string();
 
-    // The command that takes it is gone at once; the lease stays.
-    let (code, _, err) = rig.cida(&["ledger", "lease", &attempt, "--holder", "other"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(rig.cida(&["ledger", "reconcile"]).0, 0);
-    let (code, _, err) = rig.hand_in(&slice, &commit, "agent");
-    assert_eq!(code, 1);
-    assert!(err.contains("is leased by other"), "{err}");
+    let (code, _, err) = rig.cida(&[
+        "ledger",
+        "outcome",
+        &attempt.id,
+        "--outcome",
+        "passed",
+        "--commit",
+        &commit,
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("cida hand-in"), "{err}");
+    assert!(rig.of_kind(ItemKind::Review).is_empty());
+}
 
-    let (code, _, err) = rig.hand_in(&slice, &commit, "other");
+#[test]
+fn an_outcome_names_only_a_commit_that_a_ref_keeps() {
+    let rig = Rig::new("kept-only");
+    // Never anywhere: the ledger was told so by the engine, the repository was not.
+    let slice = rig.slice();
+    let ledger = rig.ledger();
+    let attempt = ledger.commission_attempt(&slice, 1000).expect("attempt");
+    let made_up = "1".repeat(40);
+    let passed = Outcome::Passed {
+        commit_id: made_up.clone(),
+        commit_ref: "refs/cida/attempts/gone".to_string(),
+        base_commit: Some(rig.main()),
+        builder: Some("agent".to_string()),
+        builder_maker: Some("a".to_string()),
+        builder_session: Some("build".to_string()),
+        peak_kib: None,
+    };
+    let recorded = ledger
+        .record_outcome(&attempt.id, passed, 1001)
+        .expect("passed");
+    let review = recorded.created[0].id.clone();
+    let (code, _, err) = rig.cida(&["ledger", "lease", &review, "--holder", "judge"]);
     assert_eq!(code, 0, "{err}");
+    let (code, err) = verdict(&rig, &review, &rig.main(), &made_up, Some("judge"));
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("no ref keeps"), "{err}");
+
+    // A slice recorded as landed by hand: what main holds, and nothing else.
+    let other = rig.slice();
+    let landed = |commit: &str| {
+        let (code, _, err) = rig.cida(&[
+            "ledger",
+            "outcome",
+            &other,
+            "--outcome",
+            "landed",
+            "--commit",
+            commit,
+        ]);
+        (code, err)
+    };
+    let (code, err) = landed(&made_up);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("no ref keeps"), "{err}");
+    let (code, err) = landed(&rig.main());
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn first_hand_ins_of_a_repository_side_by_side_are_all_kept() {
+    let rig = Rig::new("side-by-side");
+    let commit = rig.commit("one");
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let (rig, commit) = (&rig, &commit);
+            scope.spawn(move || {
+                let id = format!("att-{n}");
+                rig.offer(commit, |offer| offer.item_id = &id)
+                    .expect("kept");
+            });
+        }
+    });
+    assert_eq!(rig.kept_refs().lines().count(), 8);
+}
+
+#[test]
+fn a_start_commit_that_is_kept_nowhere_is_refused() {
+    let rig = Rig::new("lost-start");
+    let commit = rig.commit("one");
+    let lost = "0123456789012345678901234567890123456789";
+    refused(
+        rig.offer(&commit, |offer| offer.start_commit = Some(lost)),
+        "is kept nowhere",
+    );
+}
+
+/// ssh is told never to ask: a worker's repository behind ssh fails instead of waiting for a
+/// passphrase.
+#[test]
+fn ssh_is_never_left_asking() {
+    let rig = Rig::new("ssh");
+    let slice = rig.slice();
+    let (code, _, err) = rig.piece(&["--holder", "agent"]);
+    assert_eq!(code, 0, "{err}");
+    let bin = rig.root.join("bin");
+    let asked = rig.root.join("ssh-arguments");
+    fs::create_dir_all(&bin).expect("bin");
+    let ssh = bin.join("ssh");
+    let stub = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\nexit 255\n",
+        asked.display()
+    );
+    fs::write(&ssh, stub).expect("ssh");
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::var("PATH").expect("PATH");
+
+    // A commit that is not here yet, so that git has to go and ask.
+    let commit = "1".repeat(40);
+    let out = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .args(["hand-in", &slice, "--holder", "agent", "--from"])
+        .args(["ssh://example.invalid/work.git", "--commit", &commit])
+        .args(["--session", "s1"])
+        .env("CIDA_FORGE_URL", &rig.forge_url)
+        .env("CIDA_WORK_ROOT", &rig.work_root)
+        .env("CIDA_LEDGER_DIR", rig.root.join("ledger"))
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .output()
+        .expect("cida");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let asked = fs::read_to_string(asked).expect("ssh ran");
+    assert!(asked.contains("-oBatchMode=yes"), "{asked}");
 }

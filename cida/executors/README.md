@@ -4,8 +4,8 @@
 (with commit signing configured for the account the dispatcher runs as, for a replay) and `jq`.
 
 cida starts no worker. An attempt and a review stay ready until somebody does them: a worker of
-our own asks `cida brief` and gives its commit with `cida hand-in`, and a verdict comes in with
-`cida ledger outcome`.
+our own takes a piece with `cida take` and gives its commit with `cida hand-in`, and a verdict
+comes in with `cida ledger outcome` from whoever leased the review.
 
 ```
 export CIDA_FORGE_URL=https://forge.example        # a repository is <url>/<org>/<repo>.git
@@ -38,7 +38,10 @@ logs are in `$CIDA_WORK_ROOT/logs`.
 `cida hand-in` takes it (`cida::keep`): fetched by its id into a repository of cida's own, so that no hook, filter
 or monitor of the worker's repository runs. It has to build on main as it is, bring something
 new, rewrite only what cida may rewrite, and every new commit has to carry a signature that is
-not a bad one. It counts once a ref keeps it.
+not a bad one. Whether a signature is its signer's is only known where the account has a list of
+allowed signers (`gpg.ssh.allowedSignersFile`, or a keyring): without one, a signature git cannot
+check passes. It counts once a ref keeps it. A git command that takes over five minutes is
+stopped, and ssh is never left asking for an answer.
 
 ## Landed and kept
 
@@ -92,8 +95,9 @@ from the builder's own session is refused, and so is a reviewer of the builder's
 either id is missing. For critical work, `cida ledger add-order --require-other-maker` demands
 another maker for every review of that order.
 
-A verdict: `cida ledger outcome <review-id> --outcome land|fix --base <sha> --tip <sha>`, with
-`--reviewer <name> --reviewer-maker <maker> --session <id>` for a model, or with
+A verdict: the reviewer leases the review (`cida ledger lease <review-id> --holder <name>`) and
+says `cida ledger outcome <review-id> --holder <name> --outcome land|fix --base <sha> --tip <sha>`,
+with `--reviewer <name> --reviewer-maker <maker> --session <id>` for a model, or with
 `--reviewer-kind person --reviewer <login>@<forge host>` for a person. A person has no maker, and
 is never the builder: who built has to be on record.
 

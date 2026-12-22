@@ -636,36 +636,50 @@ cida ledger reconcile [--state-dir <dir>] [--json]
 cida ledger rules [--json]
 cida ledger start-slice <slice-id> [--json]
 cida ledger lease <item-id> --holder <name> [--ttl <sec>] [--pid <n>] [--json]
-cida ledger outcome <item-id> --outcome <kind> [...]
+cida ledger outcome <item-id> --outcome <kind> [--holder <name>] [...]
 ```
 
-A lease holds until it runs out (`--ttl`, 300 s; `renew` extends it); with `--pid` it also ends
-when that process is gone.
+A lease without `--pid` lives by its renewals only: it holds until it runs out (`--ttl`, 300 s;
+`renew` extends it), also over a reboot. With `--pid` it also ends when that process is gone.
+
+`outcome` is for what somebody outside the engine says. What a job came to is taken only from the
+holder of its lease (`--holder`); giving something up (`abandoned`) needs no lease, and neither
+does what is said about a slice or an order that nobody holds. A commit it names (`landed`, the
+tip of a verdict) has to be kept by a ref: one of cida's kept refs, or the forge's main. A build
+result is never taken here: that is `cida hand-in`.
 
 A repository is recorded as `<forge host>/<org>/<repo>`; `<org>/<repo>` is completed from
 `CIDA_FORGE_URL`. A person is `<login>@<forge host>` in lower case. An id the ledger gives carries a
 random part of that ledger (`ord-3fa2c1-0001`, kept in `ledger.tag`), so two ledgers never give
 the same one.
 
-## brief and hand-in: our own workers
+## take and hand-in: our own workers
 
-cida starts no worker. A worker of our own asks for a piece of work and gives its commit back:
+cida starts no worker. A worker of our own takes a piece of work and gives its commit back, and
+uses nothing else of cida:
 
 ```text
-cida brief <slice-id|attempt-id> [--json]
-cida hand-in <slice-id|attempt-id> --from <repository> --commit <full id> --builder <name>
+cida take [<slice-id|attempt-id>] --holder <name> --zone <zone>... [--ttl <sec>] [--json]
+cida hand-in <slice-id|attempt-id> --holder <name> --from <repository> --commit <full id>
              [--builder-maker <maker>] [--session <id>] [--json]
 ```
 
-`brief` answers in one go with the repository, the slice's title and brief, tier, zone and kind of
-work, the forge's main to build on, the commit a repair continues from and where it is kept, and
-the review or log that sent it back. It changes nothing; `ledger lease` takes the attempt.
+`take` leases the attempt to the holder (without an id: the oldest one that waits, of the zones
+named) and answers in one go with the repository, the slice's title and brief, tier, zone and
+kind of work, the forge's main to build on, the commit a repair continues from and where it is
+kept, and the review or log that sent it back. The lease lasts an hour unless `--ttl` says
+otherwise; taking the same piece again renews it. Exit 0 taken, 1 refused, 3 nothing waits, 75
+the forge could not be asked.
 
-`hand-in` fetches the commit by its id into a repository of cida's own, so that no hook or filter
-of the worker's repository runs, and takes it only if it builds on main, brings something new,
-rewrites nothing that is not ours and carries signatures that are not bad. It keeps it under a ref
-and records the attempt as passed, as our own worker's: it may be replayed when main moves.
-Exit 0 taken, 1 refused (the attempt goes on waiting), 75 the forge could not be asked.
+`hand-in` is for the holder alone. It fetches the commit by its id into a repository of cida's
+own, so that no hook or filter of the worker's repository runs, and takes it only if it builds on
+main, brings something new, rewrites nothing that is not ours and carries signatures that are not
+bad. It keeps it under a ref and records the attempt as passed, built by the holder, as our own
+worker's: it may be replayed when main moves. Who made it has to be said (`--builder-maker` or
+`--session`), or no model could later be shown to be another than its maker; a person, whose
+holder name is `<login>@<forge host>`, needs neither. Holder names in `cida-run-` are the engine's
+own. Exit 0 taken, 1 refused (the piece stays the holder's), 2 usage, 75 the forge could not be
+asked.
 
 Both need `CIDA_FORGE_URL`; the kept commits are under `CIDA_WORK_ROOT`. Nobody else needs either:
 to the forge a commit is just pushed.
@@ -710,7 +724,7 @@ and starts every ready item that fits until none fits:
 - **Given up**: a build, review or check of a slice abandoned or replaced meanwhile is stopped; a
   landing runs to its end, and `ledger hold` names what still runs.
 - **A person's commit**: a slice that holds one is never rebased. Where main has moved under it,
-  the whole slice is held with that reason and one `executor_refused` event.
+  the landing is refused as a conflict and a new attempt waits for a worker.
 - **Replays are bounded**: from the third replay on, a slice is the next one to land in its
   repository while it is being built, reviewed, checked or landed; only the repair of a red main
   goes before it. Waiting for a planner, a person or a hold, or given up, its place is free.

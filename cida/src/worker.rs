@@ -1,31 +1,68 @@
-//! What a worker of our own asks cida for: the brief of a piece of work, and taking the commit
-//! it made. Nobody else needs either; to the forge a commit is just pushed.
+//! What a worker of our own asks cida for: a piece of work to do, and taking the commit it made.
+//! Nobody else needs either; to the forge a commit is just pushed. A worker uses these two
+//! commands and nothing of the ledger.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::keep::{self, NotKept, Offer};
-use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, WorkItem};
+use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, WorkItem, Zone};
 use crate::ledger::store::LedgerState;
-use crate::ledger::{current_epoch, default_ledger_dir, Ledger};
+use crate::ledger::{check_person, current_epoch, default_ledger_dir, Ledger};
 
-/// How long an attempt is held while its commit is taken.
+/// How long a piece is the taker's without a renewal, unless it says.
+const TAKE_SECS: i64 = 3600;
+/// How long the piece is certainly still held while its commit is taken.
 const HAND_IN_SECS: i64 = 900;
-/// The exit code for "nothing is said about the commit, ask again".
+/// The exit code for "nothing waits for a worker".
+const NOTHING_WAITS: i32 = 3;
+/// The exit code for "nothing is said about it, ask again".
 const TRY_AGAIN: i32 = 75;
 
-const BRIEF_USAGE: &str = "usage: cida brief <slice-id|attempt-id> [--ledger-dir <dir>] [--json]
-  what a worker needs for a piece of work that waits for one (needs CIDA_FORGE_URL)";
-const HAND_IN_USAGE: &str = "usage: cida hand-in <slice-id|attempt-id> --from <repository> \
---commit <full id> --builder <name>
+const TAKE_USAGE: &str = "cida take: take a piece of work that waits for a worker \
+(a task to build, not knowledge)
+usage: cida take [<slice-id|attempt-id>] --holder <name> --zone <zone>... [--ttl <sec>]
+                 [--ledger-dir <dir>] [--json]
+  leases the piece to the holder and says all it needs (needs CIDA_FORGE_URL); without an id the
+  oldest one of the zones named; run again for the same piece, it is renewed
+  0 taken, 1 refused, 2 usage, 3 nothing waits, 75 try again";
+const HAND_IN_USAGE: &str = "cida hand-in: give back the commit of a piece of work you took
+usage: cida hand-in <slice-id|attempt-id> --holder <name> --from <repository> --commit <full id>
                     [--builder-maker <maker>] [--session <id>] [--ledger-dir <dir>] [--json]
-  take a worker's commit, keep it and record the attempt as passed (needs CIDA_FORGE_URL)
+  keeps the commit and records the piece as built (needs CIDA_FORGE_URL)
+  who made it has to be said, or no model could be shown to be another than its maker: give
+  --builder-maker or --session; only a person, --holder <login>@<forge host>, needs neither
   0 taken, 1 refused, 2 usage, 75 try again";
 
-/// The command line of either command: one id, flags with a value, and `--json`.
+/// The holder names of the engine's own jobs: no worker takes a piece under one, or it would take
+/// a job's place while the job runs on.
+fn engines_name(holder: &str) -> bool {
+    holder.starts_with("cida-run-")
+}
+
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|word| word == "--help" || word == "-h")
+}
+
+/// Why a command did not do it, with its exit code.
+type Not = (i32, String);
+
+fn refused(why: impl ToString) -> Not {
+    (1, why.to_string())
+}
+
+fn not_kept(why: NotKept) -> Not {
+    let code = match why {
+        NotKept::Refused(_) => 1,
+        NotKept::Unreachable(_) => TRY_AGAIN,
+    };
+    (code, why.to_string())
+}
+
+/// The command line of either command: an id, flags with a value, and `--json`.
 struct Args {
-    id: String,
+    id: Option<String>,
     values: Vec<(&'static str, String)>,
     ledger_dir: PathBuf,
     json: bool,
@@ -58,18 +95,23 @@ impl Args {
             }
         }
         Ok(Args {
-            id: id.ok_or("a slice or attempt id is required")?,
+            id,
             values,
             ledger_dir: ledger_dir.unwrap_or_else(default_ledger_dir),
             json,
         })
     }
 
-    fn value(&self, flag: &str) -> Option<&str> {
-        let found = self.values.iter().rev().find(|(name, _)| *name == flag);
-        found
-            .map(|(_, v)| v.as_str())
-            .filter(|v| !v.trim().is_empty())
+    /// Every value given for `flag`.
+    fn all<'a>(&'a self, flag: &'a str) -> impl Iterator<Item = &'a str> {
+        let given = self.values.iter().filter(move |(name, _)| *name == flag);
+        given
+            .map(|(_, v)| v.trim())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn value<'a>(&'a self, flag: &'a str) -> Option<&'a str> {
+        self.all(flag).last()
     }
 }
 
@@ -103,26 +145,28 @@ fn work<'a>(
         }
         (kind, _) => return Err(format!("{id} is a {kind}, not a slice or an attempt")),
     };
-    let not_now = |what: &WorkItem| {
-        format!(
-            "{id} waits for no worker: {} {} is {}",
-            what.kind, what.id, what.state
-        )
-    };
     match attempt {
-        Some(open) if open.kind != ItemKind::Attempt => Err(not_now(open)),
+        Some(open) if open.kind != ItemKind::Attempt => Err(not_now(id, open)),
         Some(open) if !matches!(open.state, ItemState::Ready | ItemState::Running) => {
-            Err(not_now(open))
+            Err(not_now(id, open))
         }
-        None if slice.state != ItemState::Ready => Err(not_now(slice)),
+        None if slice.state != ItemState::Ready => Err(not_now(id, slice)),
         _ => Ok((slice, attempt)),
     }
 }
 
+fn not_now(id: &str, what: &WorkItem) -> String {
+    format!(
+        "{id} waits for no worker: {} {} is {}",
+        what.kind, what.id, what.state
+    )
+}
+
+/// Everything about one piece of work, for the one who holds it now.
 #[derive(Debug, Serialize)]
-struct Brief {
+struct Piece {
+    attempt: String,
     slice: String,
-    attempt: Option<String>,
     order: Option<String>,
     repository: String,
     title: String,
@@ -139,140 +183,282 @@ struct Brief {
     log: Option<String>,
     /// Where `start` is fetched from.
     kept: PathBuf,
+    holder: String,
+    /// Unix seconds: taken again before then, it stays the holder's.
+    lease_expires_at: i64,
 }
 
-/// `cida brief`: everything about one piece of work in one answer. It changes nothing.
-pub fn brief_main(args: &[String]) -> i32 {
-    let args = match Args::parse(args, &[]) {
-        Ok(args) => args,
-        Err(why) => {
-            eprintln!("cida brief: {why}\n{BRIEF_USAGE}");
-            return 2;
+/// Who takes, and what.
+struct Taker<'a> {
+    ledger: Ledger,
+    work_root: PathBuf,
+    forge_url: &'a str,
+    holder: &'a str,
+    zones: Vec<Zone>,
+    ttl: i64,
+}
+
+impl Taker<'_> {
+    fn takes(&self, slice: &WorkItem) -> bool {
+        matches!(&slice.details, ItemDetails::Slice(sd)
+            if sd.zone.is_some_and(|zone| self.zones.contains(&zone)))
+    }
+
+    /// Make this piece the holder's and describe it.
+    fn take(&self, slice: &WorkItem, attempt: Option<&WorkItem>) -> Result<Piece, Not> {
+        let ItemDetails::Slice(sd) = &slice.details else {
+            return Err(refused(format!("{} is not a slice", slice.id)));
+        };
+        let zone = sd.zone.map_or("", Zone::as_str);
+        if !self.takes(slice) {
+            return Err(refused(format!(
+                "{} is of zone '{zone}', which you did not name",
+                slice.id
+            )));
         }
-    };
-    let Some(forge_url) = forge_url() else {
-        eprintln!("cida brief: CIDA_FORGE_URL must name the forge");
-        return 2;
-    };
-    let state = match Ledger::open(&args.ledger_dir).snapshot() {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("cida brief: {e}");
-            return 1;
+        // Nothing new is begun on a slice that is held or given up. What is built already may
+        // still be handed in, as a job of the engine's own ends first.
+        if matches!(slice.state, ItemState::Held | ItemState::Terminal) {
+            return Err(refused(not_now(&slice.id, slice)));
         }
-    };
-    let (slice, attempt) = match work(&state, &args.id) {
-        Ok(found) => found,
-        Err(why) => {
-            eprintln!("cida brief: {why}");
-            return 1;
+        // The forge first: no piece is taken and then left without its base.
+        let (name, base) =
+            keep::main_of(&self.work_root, &slice.repo, self.forge_url).map_err(not_kept)?;
+        let attempt = match attempt {
+            Some(attempt) => attempt.clone(),
+            None => self
+                .ledger
+                .commission_attempt(&slice.id, current_epoch())
+                .map_err(refused)?,
+        };
+        let now = current_epoch();
+        let leased = match &attempt.lease {
+            Some(lease) if attempt.state == ItemState::Running => {
+                if lease.holder != self.holder {
+                    let other = &lease.holder;
+                    return Err(refused(format!("{} is leased by {other}", attempt.id)));
+                }
+                // Taken again: renewed, and never shortened.
+                let ttl = self.ttl.max(lease.expires_at - now);
+                self.ledger.renew_lease(&attempt.id, self.holder, ttl, now)
+            }
+            _ => self
+                .ledger
+                .acquire_lease(&attempt.id, self.holder, 0, self.ttl, now),
         }
-    };
-    let ItemDetails::Slice(sd) = &slice.details else {
-        eprintln!("cida brief: {} is not a slice", slice.id);
-        return 1;
-    };
-    let work_root = keep::default_work_root();
-    let (name, base) = match keep::main_of(&work_root, &slice.repo, &forge_url) {
-        Ok(found) => found,
-        Err(why) => {
-            eprintln!("cida brief: {why}");
-            return exit_code(&why);
-        }
-    };
-    let made = attempt.and_then(|a| match &a.details {
-        ItemDetails::Attempt(made) => Some(made),
-        _ => None,
-    });
-    let brief = Brief {
-        slice: slice.id.clone(),
-        attempt: attempt.map(|a| a.id.clone()),
-        order: slice.order_id.clone(),
-        repository: slice.repo.clone(),
-        title: sd.title.clone(),
-        brief: sd.brief.clone().unwrap_or_default(),
-        tier: made.map_or(sd.current_tier, |a| a.source_tier).as_str(),
-        zone: sd.zone.map_or("", |zone| zone.as_str()),
-        work_kind: sd.work_kind.map_or("", |kind| kind.as_str()),
-        base,
-        start: made.and_then(|a| a.start_commit.clone()),
-        required_commits: made.map_or_else(Vec::new, |a| a.required_commits.clone()),
-        review: made.and_then(|a| a.attached_review.clone()),
-        log: made.and_then(|a| a.attached_log.clone()),
-        kept: keep::kept_repository(&work_root, &name),
-    };
-    if args.json {
-        match serde_json::to_string_pretty(&brief) {
-            Ok(text) => println!("{text}"),
-            Err(e) => {
-                eprintln!("cida brief: {e}");
-                return 1;
+        .map_err(refused)?;
+        let ItemDetails::Attempt(made) = &leased.details else {
+            return Err(refused(format!("{} is not an attempt", leased.id)));
+        };
+        Ok(Piece {
+            attempt: leased.id.clone(),
+            slice: slice.id.clone(),
+            order: slice.order_id.clone(),
+            repository: slice.repo.clone(),
+            title: sd.title.clone(),
+            brief: sd.brief.clone().unwrap_or_default(),
+            tier: made.source_tier.as_str(),
+            zone,
+            work_kind: sd.work_kind.map_or("", |kind| kind.as_str()),
+            base,
+            start: made.start_commit.clone(),
+            required_commits: made.required_commits.clone(),
+            review: made.attached_review.clone(),
+            log: made.attached_log.clone(),
+            kept: keep::kept_repository(&self.work_root, &name),
+            holder: self.holder.to_string(),
+            lease_expires_at: leased.lease.as_ref().map_or(now, |lease| lease.expires_at),
+        })
+    }
+
+    /// The oldest piece of the taker's zones that nobody holds.
+    fn oldest(&self, state: &LedgerState) -> Result<Piece, Not> {
+        let mut waiting: Vec<(&WorkItem, Option<&WorkItem>)> = state
+            .items
+            .values()
+            .filter(|item| item.kind == ItemKind::Slice)
+            .filter_map(|slice| work(state, &slice.id).ok())
+            .filter(|(slice, attempt)| {
+                self.takes(slice) && attempt.is_none_or(|a| a.state == ItemState::Ready)
+            })
+            .collect();
+        waiting.sort_by(|a, b| (a.0.created_at, &a.0.id).cmp(&(b.0.created_at, &b.0.id)));
+        let mut unreachable = None;
+        for (slice, attempt) in waiting {
+            match self.take(slice, attempt) {
+                Ok(piece) => return Ok(piece),
+                Err((TRY_AGAIN, why)) => unreachable = Some(why),
+                // Somebody was faster, or it cannot be started yet: the next one.
+                Err(_) => {}
             }
         }
+        match unreachable {
+            Some(why) => Err((TRY_AGAIN, why)),
+            None => Err((NOTHING_WAITS, "nothing waits for a worker".to_string())),
+        }
+    }
+}
+
+/// `cida take`: take a piece of work and say everything about it in one answer.
+pub fn take_main(args: &[String]) -> i32 {
+    if wants_help(args) {
+        println!("{TAKE_USAGE}");
         return 0;
     }
+    let usage = |why: String| {
+        eprintln!("cida take: {why}\n{TAKE_USAGE}");
+        2
+    };
+    let args = match Args::parse(args, &["--holder", "--zone", "--ttl"]) {
+        Ok(args) => args,
+        Err(why) => return usage(why),
+    };
+    let Some(holder) = args.value("--holder") else {
+        return usage("--holder is required".to_string());
+    };
+    if engines_name(holder) {
+        return usage("a holder name in 'cida-run-' is the engine's".to_string());
+    }
+    let mut zones = Vec::new();
+    for zone in args.all("--zone") {
+        match Zone::parse(zone) {
+            Some(zone) => zones.push(zone),
+            None => return usage(format!("'{zone}' is not a zone")),
+        }
+    }
+    if zones.is_empty() {
+        return usage("--zone says what you may take; it is required".to_string());
+    }
+    let ttl = match args.value("--ttl").map(str::parse::<i64>) {
+        None => TAKE_SECS,
+        Some(Ok(ttl)) if ttl > 0 => ttl,
+        Some(_) => return usage("--ttl is a number of seconds".to_string()),
+    };
+    let Some(forge_url) = forge_url() else {
+        eprintln!("cida take: CIDA_FORGE_URL must name the forge");
+        return 2;
+    };
+    let taker = Taker {
+        ledger: Ledger::open(&args.ledger_dir),
+        work_root: keep::default_work_root(),
+        forge_url: &forge_url,
+        holder,
+        zones,
+        ttl,
+    };
+    let taken = taker
+        .ledger
+        .snapshot()
+        .map_err(refused)
+        .and_then(|state| match &args.id {
+            Some(id) => {
+                let (slice, attempt) = work(&state, id).map_err(refused)?;
+                taker.take(slice, attempt)
+            }
+            None => taker.oldest(&state),
+        });
+    match taken {
+        Ok(piece) => say(&piece, args.json),
+        Err((code, why)) => {
+            eprintln!("cida take: {why}");
+            code
+        }
+    }
+}
+
+fn say(piece: &Piece, json: bool) -> i32 {
+    if json {
+        return match serde_json::to_string_pretty(piece) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("cida take: {e}");
+                1
+            }
+        };
+    }
     let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
-    println!("slice: {}", brief.slice);
-    println!("attempt: {}", or_dash(&brief.attempt));
-    println!("order: {}", or_dash(&brief.order));
-    println!("repository: {}", brief.repository);
-    println!("tier: {}", brief.tier);
-    println!("zone: {}", brief.zone);
-    println!("work: {}", brief.work_kind);
-    println!("base: {}", brief.base);
-    println!("start: {}", or_dash(&brief.start));
-    println!("requires: {}", brief.required_commits.join(" "));
-    println!("kept: {}", brief.kept.display());
-    println!("title: {}", brief.title);
-    println!("\n{}", brief.brief);
-    if let Some(review) = &brief.review {
+    println!("attempt: {}", piece.attempt);
+    println!("slice: {}", piece.slice);
+    println!("order: {}", or_dash(&piece.order));
+    println!("repository: {}", piece.repository);
+    println!("tier: {}", piece.tier);
+    println!("zone: {}", piece.zone);
+    println!("work: {}", piece.work_kind);
+    println!("base: {}", piece.base);
+    println!("start: {}", or_dash(&piece.start));
+    println!("requires: {}", piece.required_commits.join(" "));
+    println!("kept: {}", piece.kept.display());
+    println!("held by: {} until {}", piece.holder, piece.lease_expires_at);
+    println!("title: {}", piece.title);
+    println!("\n{}", piece.brief);
+    if let Some(review) = &piece.review {
         println!("\nreview: {review}");
     }
-    if let Some(log) = &brief.log {
+    if let Some(log) = &piece.log {
         println!("\nlog: {log}");
     }
     0
 }
 
-fn exit_code(why: &NotKept) -> i32 {
-    match why {
-        NotKept::Refused(_) => 1,
-        NotKept::Unreachable(_) => TRY_AGAIN,
-    }
-}
-
-/// `cida hand-in`: a commit for a slice, taken through [`keep::keep`] and recorded as what the
-/// attempt made. Recorded so, it may be replayed on a moved main, like every commit of our own
-/// workers. What is not kept is not recorded, and the attempt goes on waiting.
+/// `cida hand-in`: the commit of a piece, from the one who holds it, taken through
+/// [`keep::keep`] and recorded as what the attempt made. Recorded so, it may be replayed on a
+/// moved main, like every commit of our own workers. What is not kept is not recorded, and the
+/// piece stays its holder's.
 pub fn hand_in_main(args: &[String]) -> i32 {
     let flags = [
+        "--holder",
         "--from",
         "--commit",
-        "--builder",
         "--builder-maker",
         "--session",
     ];
+    if wants_help(args) {
+        println!("{HAND_IN_USAGE}");
+        return 0;
+    }
+    let usage = |why: String| {
+        eprintln!("cida hand-in: {why}\n{HAND_IN_USAGE}");
+        2
+    };
     let args = match Args::parse(args, &flags) {
         Ok(args) => args,
-        Err(why) => {
-            eprintln!("cida hand-in: {why}\n{HAND_IN_USAGE}");
-            return 2;
-        }
+        Err(why) => return usage(why),
     };
-    let (Some(from), Some(commit), Some(builder)) = (
+    let (Some(id), Some(holder), Some(from), Some(commit)) = (
+        args.id.as_deref(),
+        args.value("--holder"),
         args.value("--from"),
         args.value("--commit"),
-        args.value("--builder"),
     ) else {
-        eprintln!("cida hand-in: --from, --commit and --builder are required\n{HAND_IN_USAGE}");
-        return 2;
+        return usage("an id, --holder, --from and --commit are required".to_string());
     };
-    let builder = builder.trim();
+    if engines_name(holder) {
+        return usage("a holder name in 'cida-run-' is the engine's".to_string());
+    }
+    let named = args.value("--builder-maker").or(args.value("--session"));
+    // The record closes the attempt: who made it cannot be added afterwards.
+    if named.is_none() && check_person(holder).is_err() {
+        return usage(
+            "say who made it: --builder-maker or --session, or for a person \
+             --holder <login>@<forge host>"
+                .to_string(),
+        );
+    }
     let Some(forge_url) = forge_url() else {
         eprintln!("cida hand-in: CIDA_FORGE_URL must name the forge");
         return 2;
     };
-    match hand_in(&args, &forge_url, from, commit, builder) {
+    let offered = Offered {
+        id,
+        holder,
+        from,
+        commit,
+        forge_url: &forge_url,
+    };
+    match hand_in(&args, &offered) {
         Ok(said) => {
             println!("{said}");
             0
@@ -284,81 +470,79 @@ pub fn hand_in_main(args: &[String]) -> i32 {
     }
 }
 
-fn hand_in(
-    args: &Args,
-    forge_url: &str,
-    from: &str,
-    commit: &str,
-    builder: &str,
-) -> Result<String, (i32, String)> {
+struct Offered<'a> {
+    id: &'a str,
+    holder: &'a str,
+    from: &'a str,
+    commit: &'a str,
+    forge_url: &'a str,
+}
+
+fn hand_in(args: &Args, offered: &Offered) -> Result<String, Not> {
+    let holder = offered.holder;
     let ledger = Ledger::open(&args.ledger_dir);
-    let refused = |why: String| (1, why);
-    let state = ledger.snapshot().map_err(|e| refused(e.to_string()))?;
-    let (slice, attempt) = work(&state, &args.id).map_err(refused)?;
-    let attempt = match attempt {
-        Some(attempt) => attempt.clone(),
-        None => ledger
-            .commission_attempt(&slice.id, current_epoch())
-            .map_err(|e| refused(e.to_string()))?,
+    let state = ledger.snapshot().map_err(refused)?;
+    let (slice, attempt) = work(&state, offered.id).map_err(refused)?;
+    let not_yours = |id: &str| refused(format!("{id} is not yours: take it first (cida take)"));
+    let Some(attempt) = attempt else {
+        return Err(not_yours(offered.id));
     };
     let id = attempt.id.as_str();
-
-    // The attempt is this builder's while its commit is taken: one that somebody else holds is
-    // left to them.
-    let held_before = attempt.state == ItemState::Running;
-    let now = current_epoch();
-    match &attempt.lease {
-        Some(lease) if held_before && lease.holder == builder => {
-            ledger.renew_lease(id, builder, HAND_IN_SECS, now)
-        }
-        Some(lease) if held_before => {
-            return Err(refused(format!("{id} is leased by {}", lease.holder)))
-        }
-        _ => ledger.acquire_lease(id, builder, std::process::id(), HAND_IN_SECS, now),
-    }
-    .map_err(|e| refused(e.to_string()))?;
-    // A lease taken here goes with a refusal; one the builder took before stays theirs.
-    let let_go = |code: i32, why: String| {
-        if !held_before {
-            if let Err(e) = ledger.release_lease(id, builder, current_epoch()) {
-                eprintln!("cida hand-in: {id} stays leased: {e}");
-            }
-        }
-        (code, why)
+    let lease = match &attempt.lease {
+        Some(lease) if attempt.state == ItemState::Running => lease,
+        _ => return Err(not_yours(id)),
     };
+    if lease.holder != holder {
+        return Err(refused(format!("{id} is leased by {}", lease.holder)));
+    }
+    // Still the holder's when the fetching is done; a longer lease stays as it is.
+    let now = current_epoch();
+    if lease.expires_at < now + HAND_IN_SECS {
+        ledger
+            .renew_lease(id, holder, HAND_IN_SECS, now)
+            .map_err(refused)?;
+    }
 
     let ItemDetails::Attempt(made) = &attempt.details else {
-        return Err(let_go(1, format!("{id} is not an attempt")));
+        return Err(refused(format!("{id} is not an attempt")));
     };
     let may_rewrite = matches!(&slice.details, ItemDetails::Slice(sd) if sd.may_rewrite);
-    let work_root = keep::default_work_root();
     let kept = keep::keep(&Offer {
-        work_root: &work_root,
+        work_root: Path::new(&keep::default_work_root()),
         repo: &attempt.repo,
-        forge_url,
-        from,
-        commit,
+        forge_url: offered.forge_url,
+        from: offered.from,
+        commit: offered.commit,
         item_id: id,
         start_commit: made.start_commit.as_deref(),
         may_rewrite,
         required_commits: &made.required_commits,
     })
-    .map_err(|why| let_go(exit_code(&why), why.to_string()))?;
+    .map_err(not_kept)?;
 
     let outcome = Outcome::Passed {
         commit_id: kept.commit_id.clone(),
         commit_ref: kept.commit_ref.clone(),
         base_commit: Some(kept.base_commit.clone()),
-        builder: Some(builder.to_string()),
+        builder: Some(holder.to_string()),
         builder_maker: args.value("--builder-maker").map(str::to_string),
         builder_session: args.value("--session").map(str::to_string),
         peak_kib: None,
     };
     let result = ledger
-        .record_built(id, outcome, None, current_epoch())
-        .map_err(|e| let_go(1, e.to_string()))?;
+        .record_handed_in(id, holder, outcome, current_epoch())
+        .map_err(refused)?;
 
     let next: Vec<&str> = result.created.iter().map(|c| c.id.as_str()).collect();
+    // Given up while the commit was fetched: what follows is abandoned with its slice.
+    let gone: Vec<&str> = next
+        .iter()
+        .filter(|id| {
+            let item = ledger.get(id).ok().flatten();
+            item.is_some_and(|item| item.state == ItemState::Terminal)
+        })
+        .copied()
+        .collect();
     if args.json {
         let doc = serde_json::json!({
             "attempt": id,
@@ -367,9 +551,17 @@ fn hand_in(
             "ref": kept.commit_ref,
             "base": kept.base_commit,
             "created": next,
+            "abandoned": gone,
         });
         return Ok(doc.to_string());
     }
+    let next: Vec<String> = next
+        .iter()
+        .map(|id| match gone.contains(id) {
+            true => format!("{id} (abandoned)"),
+            false => id.to_string(),
+        })
+        .collect();
     Ok(format!(
         "{id}: kept {} under {} on {}; next: {}",
         kept.commit_id,

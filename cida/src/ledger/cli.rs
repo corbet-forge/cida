@@ -2,6 +2,7 @@
 //!
 //! Exit codes follow `cida` conventions: `0` success, `1` operational/ledger error, `2` usage.
 
+use crate::keep;
 use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason,
     ReviewerKind, SliceClass, WorkItem, WorkKind, Zone,
@@ -28,7 +29,10 @@ usage: cida ledger <subcommand> [options]
   unhold <item-id> [--state-dir <dir>] [--json]
   plan-empty <order-id> [--value true|false] [--state-dir <dir>] [--json]
   supersede <slice-id> --by <slice-id>... [--state-dir <dir>] [--json]
-  outcome <item-id> --outcome <kind> [outcome flags] [--state-dir <dir>] [--json]
+  outcome <item-id> --outcome <kind> [outcome flags] [--holder <name>] [--state-dir <dir>] [--json]
+An outcome is taken from the holder of the item's lease only (--holder); a lease without --pid
+lives by its renewals. A build result comes in by `cida hand-in`, never by outcome. A commit an
+outcome names has to be kept by a ref.
 A repository is <forge host>/<org>/<repo>; <org>/<repo> is completed from CIDA_FORGE_URL.
 A verdict (land, fix) is a model's (--reviewer <name> --reviewer-maker <maker>) or a person's
 (--reviewer-kind person --reviewer <login@host>).";
@@ -1199,13 +1203,45 @@ fn cmd_supersede(args: &[String]) -> i32 {
     }
 }
 
+const BUILD_BY_HAND_IN: &str = "a build result comes in by `cida hand-in`, which takes the \
+     commit and keeps it";
+
+/// A commit a caller's outcome names has to exist and be kept by a ref. The exit code when not.
+fn names_a_kept_commit(ledger: &Ledger, id: &str, outcome: &Outcome) -> Result<(), i32> {
+    let commit = match outcome {
+        Outcome::Landed { commit_id } => commit_id,
+        Outcome::Land { reviewed_tip, .. } | Outcome::Fix { reviewed_tip, .. } => reviewed_tip,
+        _ => return Ok(()),
+    };
+    let item = match ledger.get(id) {
+        Ok(Some(item)) => item,
+        Ok(None) => return Err(report_err(LedgerError::NotFound(id.to_string()))),
+        Err(e) => return Err(report_err(e)),
+    };
+    let forge_url = std::env::var("CIDA_FORGE_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty());
+    let work_root = keep::default_work_root();
+    match keep::is_kept(&work_root, &item.repo, forge_url.as_deref(), commit) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            eprintln!(
+                "cida ledger outcome: no ref keeps commit '{commit}' of {}",
+                item.repo
+            );
+            Err(1)
+        }
+        Err(why) => {
+            eprintln!("cida ledger outcome: {why}");
+            Err(1)
+        }
+    }
+}
+
 fn cmd_outcome(args: &[String]) -> i32 {
     let mut item_id = None;
     let mut outcome_kind = None;
     let mut commit_id = None;
-    let mut commit_ref = None;
-    let mut builder = None;
-    let mut builder_maker = None;
     let mut class = None;
     let mut reason = None;
     let mut reviewer = None;
@@ -1219,6 +1255,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
     let mut refusal = None;
     let mut queue_ref = None;
     let mut by = None;
+    let mut holder = None;
     let mut state_dir = None;
     let mut json = false;
 
@@ -1233,18 +1270,14 @@ fn cmd_outcome(args: &[String]) -> i32 {
                 Ok(v) => commit_id = Some(v),
                 Err(c) => return c,
             },
-            "--ref" => match next_val(args, &mut i, "--ref") {
-                Ok(v) => commit_ref = Some(v),
+            "--holder" => match next_val(args, &mut i, "--holder") {
+                Ok(v) => holder = Some(v),
                 Err(c) => return c,
             },
-            "--builder" => match next_val(args, &mut i, "--builder") {
-                Ok(v) => builder = Some(v),
-                Err(c) => return c,
-            },
-            "--builder-maker" => match next_val(args, &mut i, "--builder-maker") {
-                Ok(v) => builder_maker = Some(v),
-                Err(c) => return c,
-            },
+            "--ref" | "--builder" | "--builder-maker" => {
+                eprintln!("cida ledger outcome: {BUILD_BY_HAND_IN}");
+                return 2;
+            }
             "--class" => match next_val(args, &mut i, "--class") {
                 Ok(v) => class = Some(v),
                 Err(c) => return c,
@@ -1333,15 +1366,10 @@ fn cmd_outcome(args: &[String]) -> i32 {
         "landed" => Outcome::Landed {
             commit_id: commit_id.unwrap_or_default(),
         },
-        "passed" => Outcome::Passed {
-            commit_id: commit_id.unwrap_or_default(),
-            commit_ref: commit_ref.unwrap_or_default(),
-            base_commit: reviewed_base,
-            builder,
-            builder_maker,
-            builder_session: session,
-            peak_kib: None,
-        },
+        "passed" => {
+            eprintln!("cida ledger outcome: {BUILD_BY_HAND_IN}");
+            return 2;
+        }
         "failed" => {
             let c_str = class.as_deref().unwrap_or("build");
             let Some(fc) = FailureClass::parse(c_str) else {
@@ -1407,7 +1435,10 @@ fn cmd_outcome(args: &[String]) -> i32 {
     };
 
     let ledger = open_ledger(state_dir);
-    match ledger.record_outcome(&id, outcome, current_epoch()) {
+    if let Err(code) = names_a_kept_commit(&ledger, &id, &outcome) {
+        return code;
+    }
+    match ledger.record_reported(&id, holder.as_deref(), outcome, current_epoch()) {
         Ok(res) => {
             if json {
                 let doc = serde_json::json!({

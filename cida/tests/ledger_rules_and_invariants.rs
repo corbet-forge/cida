@@ -1844,3 +1844,36 @@ fn a_person_judges_without_a_maker_and_never_their_own_work() {
         .record_outcome(&review, land("bob@git.example.org", ""), 104)
         .is_err());
 }
+
+/// A lease taken without a process (`ledger lease` without --pid, `cida take`) ends with its time
+/// and with nothing else: not with the command that took it, and not with a reboot.
+#[test]
+fn a_lease_without_a_process_lives_by_renewal_only() {
+    let dir = temp_dir("lease-no-process");
+    let proc_root = make_fake_proc(&dir, "boot-1", &[]);
+    let ledger = Ledger::with_proc_root(dir.join("store"), &proc_root);
+    let slice = ledger
+        .add_slice(
+            "corbet-forge/cida",
+            "s",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            100,
+        )
+        .unwrap();
+    ledger
+        .acquire_lease(&slice.id, "worker", 0, 60, 100)
+        .unwrap();
+
+    fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-2\n").unwrap();
+    assert!(ledger.reconcile(130).unwrap().is_empty());
+    ledger.renew_lease(&slice.id, "worker", 60, 150).unwrap();
+    assert!(ledger.reconcile(200).unwrap().is_empty());
+
+    let report = ledger.reconcile(211).unwrap();
+    assert_eq!(report.reclaimed_expired, vec![slice.id.clone()]);
+}

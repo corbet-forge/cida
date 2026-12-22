@@ -97,21 +97,77 @@ pub fn kept_repository(work_root: &Path, name: &str) -> PathBuf {
     work_root.join("keep").join(format!("{name}.git"))
 }
 
+/// Whether `commit` exists and a ref keeps it: one of cida's kept refs, or else the forge's
+/// main.
+pub fn is_kept(
+    work_root: &Path,
+    repo: &str,
+    forge_url: Option<&str>,
+    commit: &str,
+) -> Result<bool, NotKept> {
+    full_id(commit)?;
+    let name = on_forge(repo, forge_url.unwrap_or_default())?;
+    let kept = kept_repository(work_root, name);
+    if kept.is_dir() {
+        let refs = git(&kept)
+            .args(["for-each-ref", "--count=1", "--contains", commit, "refs/"])
+            .output()
+            .map_err(|e| Unreachable(format!("cannot start git: {e}")))?;
+        // It fails on a commit that is not there.
+        if refs.status.success() && !refs.stdout.is_empty() {
+            return Ok(true);
+        }
+    }
+    let Some(forge_url) = forge_url else {
+        return Ok(false);
+    };
+    let url = format!("{}/{name}.git", forge_url.trim_end_matches('/'));
+    let own = Own::new(work_root, "kept")?;
+    said(
+        remote_git(&own.0)
+            .args(["fetch", "-q", "--no-tags", "--"])
+            .arg(&url)
+            .arg("+refs/heads/*:refs/remotes/origin/*"),
+    )
+    .map_err(|e| Unreachable(format!("cannot read {name} from the forge: {e}")))?;
+    Ok(commit_of(&own.0, "refs/remotes/origin/main")
+        .is_some_and(|main| is_ancestor(&own.0, commit, &main).unwrap_or(false)))
+}
+
+fn full_id(commit: &str) -> Result<(), NotKept> {
+    if matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b"0123456789abcdef".contains(&b)) {
+        return Ok(());
+    }
+    Err(Refused(format!("'{commit}' is not a full commit id")))
+}
+
 /// `<org>/<repo>` of a repository on the forge, and the commit its main is at, or `EMPTY`.
 pub fn main_of(work_root: &Path, repo: &str, forge_url: &str) -> Result<(String, String), NotKept> {
     let name = on_forge(repo, forge_url)?;
     let url = format!("{}/{name}.git", forge_url.trim_end_matches('/'));
     fs::create_dir_all(work_root)
         .map_err(|e| Unreachable(format!("cannot make {}: {e}", work_root.display())))?;
-    let found = said(git(work_root).args(["ls-remote", "--", &url, "refs/heads/main"]))
+    let found = said(remote_git(work_root).args(["ls-remote", "--", &url, "refs/heads/main"]))
         .map_err(|e| Unreachable(format!("cannot read {name} from the forge: {e}")))?;
     let main = found.split_whitespace().next().unwrap_or("EMPTY");
     Ok((name.to_string(), main.to_string()))
 }
 
+/// How long one git command may take. A hand-in holds its piece for longer than the commands it
+/// sends over the network together.
+const GIT_LIMIT_SECS: u32 = 300;
+
+/// `program` under a time limit, at whose end it and what it started are stopped.
+fn limited(secs: u32, program: &str) -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["--kill-after=10", &secs.to_string(), program]);
+    command.stdin(Stdio::null());
+    command
+}
+
 /// Git that takes no repository from the caller's environment and never asks a terminal.
 fn git(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = limited(GIT_LIMIT_SECS, "git");
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -124,7 +180,19 @@ fn git(dir: &Path) -> Command {
         command.env_remove(key);
     }
     command.env("GIT_TERMINAL_PROMPT", "0");
-    command.arg("-C").arg(dir).stdin(Stdio::null());
+    command.arg("-C").arg(dir);
+    command
+}
+
+/// [`git`] for a command that may go over the network. Where ssh is not set up in a way of its
+/// own, it is told never to ask: a key or a host that needs an answer fails.
+fn remote_git(dir: &Path) -> Command {
+    let mut command = git(dir);
+    let set = |key: &str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    let configured = said(git(dir).args(["config", "--get", "core.sshCommand"])).is_ok();
+    if !set("GIT_SSH_COMMAND") && !set("GIT_SSH") && !configured {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    }
     command
 }
 
@@ -133,6 +201,10 @@ fn said(command: &mut Command) -> Result<String, String> {
     let out = command
         .output()
         .map_err(|e| format!("cannot start git: {e}"))?;
+    // What `timeout` says when the limit struck.
+    if matches!(out.status.code(), Some(124 | 137)) {
+        return Err("git did not finish in time and was stopped".to_string());
+    }
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
     }
@@ -160,6 +232,9 @@ fn is_ancestor(dir: &Path, old: &str, new: &str) -> Result<bool, NotKept> {
     }
 }
 
+/// Tells apart what hand-ins of one process make side by side.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
 /// The kept repository, made if it is not there: aside first and then moved into place, so that
 /// two hand-ins at once never see half a repository.
 fn keep_repository(work_root: &Path, name: &str) -> Result<PathBuf, NotKept> {
@@ -170,7 +245,8 @@ fn keep_repository(work_root: &Path, name: &str) -> Result<PathBuf, NotKept> {
     let cannot = |why: String| Unreachable(format!("cannot make {}: {why}", path.display()));
     let parent = path.parent().ok_or_else(|| cannot("no parent".into()))?;
     fs::create_dir_all(parent).map_err(|e| cannot(e.to_string()))?;
-    let aside = PathBuf::from(format!("{}.new.{}", path.display(), std::process::id()));
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let aside = PathBuf::from(format!("{}.new.{}.{n}", path.display(), std::process::id()));
     said(git(parent).args(["init", "-q", "--bare"]).arg(&aside)).map_err(cannot)?;
     if fs::rename(&aside, &path).is_err() {
         let _ = fs::remove_dir_all(&aside);
@@ -187,7 +263,6 @@ struct Own(PathBuf);
 
 impl Own {
     fn new(work_root: &Path, item_id: &str) -> Result<Own, NotKept> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let cannot = |why: String| Unreachable(format!("cannot make a repository: {why}"));
         let parent = work_root.join("handin");
         fs::create_dir_all(&parent).map_err(|e| cannot(e.to_string()))?;
@@ -212,10 +287,7 @@ impl Drop for Own {
 /// that may be rewritten, and every new commit has to carry a signature that is not a bad one.
 pub fn keep(offer: &Offer) -> Result<Kept, NotKept> {
     let commit = offer.commit;
-    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b"0123456789abcdef".contains(&b))
-    {
-        return Err(Refused(format!("'{commit}' is not a full commit id")));
-    }
+    full_id(commit)?;
     if offer.from.is_empty() || offer.from.starts_with('-') {
         return Err(Refused(format!("'{}' is not a repository", offer.from)));
     }
@@ -232,7 +304,7 @@ pub fn keep(offer: &Offer) -> Result<Kept, NotKept> {
     )
     .map_err(|e| Unreachable(format!("cannot read the kept commits: {e}")))?;
     said(
-        git(own)
+        remote_git(own)
             .args(["fetch", "-q", "--no-tags", "--"])
             .arg(&url)
             .arg("+refs/heads/*:refs/remotes/origin/*"),
@@ -254,7 +326,7 @@ pub fn keep(offer: &Offer) -> Result<Kept, NotKept> {
     // The worker's repository is only read, by id. A relative directory is relative to the
     // caller, not to cida's own repository.
     let local = fs::canonicalize(offer.from).ok().filter(|p| p.is_dir());
-    let mut fetch = git(own);
+    let mut fetch = remote_git(own);
     if local.is_some() || offer.from.starts_with("file:") {
         fetch
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -283,8 +355,12 @@ pub fn keep(offer: &Offer) -> Result<Kept, NotKept> {
     }
 
     if let Some(start) = offer.start_commit {
+        // All that is kept and all the forge holds is here: what is not was kept nowhere.
+        if said(git(own).args(["cat-file", "-e", &format!("{start}^{{commit}}")])).is_err() {
+            return Err(Refused(format!("the start commit {start} is kept nowhere")));
+        }
         let new = said(git(own).args(["rev-list", "--count", &format!("{start}..{commit}")]))
-            .map_err(|e| Unreachable(format!("start commit {start} is not kept: {e}")))?;
+            .map_err(|e| Unreachable(format!("cannot list {start}..{commit}: {e}")))?;
         if new == "0" {
             return Err(Refused(format!("no new commit on top of {start}")));
         }
@@ -314,7 +390,9 @@ pub fn keep(offer: &Offer) -> Result<Kept, NotKept> {
         let raw = said(git(own).args(["cat-file", "commit", one]))
             .map_err(|e| Unreachable(format!("cannot read {one}: {e}")))?;
         let header = raw.split("\n\n").next().unwrap_or_default();
-        if !header.lines().any(|line| line.starts_with("gpgsig")) {
+        let signature =
+            |line: &str| line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ");
+        if !header.lines().any(signature) {
             return Err(Refused(format!("commit {one} is not signed")));
         }
         if said(git(own).args(["log", "-1", "--format=%G?", one])).as_deref() == Ok("B") {
@@ -339,4 +417,19 @@ pub fn keep(offer: &Offer) -> Result<Kept, NotKept> {
         commit_ref,
         base_commit: main.unwrap_or_else(|| "EMPTY".to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{limited, said};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_command_that_does_not_end_is_stopped_with_what_it_started() {
+        let started = Instant::now();
+        // The shell's child holds the output open: it has to be stopped too.
+        let why = said(limited(1, "sh").args(["-c", "sleep 30; true"])).expect_err("stopped");
+        assert!(why.contains("did not finish in time"), "{why}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 }
