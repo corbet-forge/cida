@@ -231,9 +231,26 @@ fn inside(path: &str, scope: &str) -> bool {
     path == scope || path.starts_with(&format!("{scope}/"))
 }
 
+/// Why nothing may be sent for a reservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unverified {
+    /// `systemctl` gave no answer: nothing is known, and it is asked again.
+    Unknown(String),
+    /// The scope is not the recorded one.
+    Differs(String),
+}
+
+impl std::fmt::Display for Unverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unverified::Unknown(why) | Unverified::Differs(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The identity check at the moment of every signal. `Ok(())` only when every recorded fact
-/// still matches the live unit and the watcher's own situation; otherwise `Err(what differs)`
-/// and nothing may be sent for this reservation.
+/// still matches the live unit and the watcher's own situation; otherwise nothing may be sent
+/// for this reservation.
 pub fn verify_identity(
     res: &Reservation,
     units: &dyn Units,
@@ -241,28 +258,31 @@ pub fn verify_identity(
     current_boot: &str,
     watcher_uid: u32,
     own_cgroup: &str,
-) -> Result<(), String> {
+) -> Result<(), Unverified> {
+    use Unverified::Differs;
     if res.state != ResState::Armed {
-        return Err("reservation is not armed".to_string());
+        return Err(Differs("reservation is not armed".to_string()));
     }
     if res.boot_id != current_boot {
-        return Err("boot id differs".to_string());
+        return Err(Differs("boot id differs".to_string()));
     }
     if res.unit != reservations::unit_for(&res.id) {
-        return Err("unit is not cida-admit-<id>.scope for its own id".to_string());
+        return Err(Differs(
+            "unit is not cida-admit-<id>.scope for its own id".to_string(),
+        ));
     }
     let Some(recorded_invocation) = res.invocation_id.as_deref() else {
-        return Err("no invocation id recorded".to_string());
+        return Err(Differs("no invocation id recorded".to_string()));
     };
     let Some(recorded_cgroup) = res.cgroup.as_deref() else {
-        return Err("no cgroup recorded".to_string());
+        return Err(Differs("no cgroup recorded".to_string()));
     };
     let Some(recorded_inode) = res.cgroup_inode else {
-        return Err("no cgroup inode recorded".to_string());
+        return Err(Differs("no cgroup inode recorded".to_string()));
     };
-    let facts = units.show(&res.unit)?;
+    let facts = units.show(&res.unit).map_err(Unverified::Unknown)?;
     if facts.invocation_id != recorded_invocation {
-        return Err("invocation id differs".to_string());
+        return Err(Differs("invocation id differs".to_string()));
     }
     let last = facts
         .control_group
@@ -271,26 +291,28 @@ pub fn verify_identity(
         .unwrap_or_default()
         .to_string();
     if last != res.unit || facts.control_group != recorded_cgroup {
-        return Err("control group differs".to_string());
+        return Err(Differs("control group differs".to_string()));
     }
     if facts.description != reservations::expected_description(&res.id, &res.class) {
-        return Err("description differs".to_string());
+        return Err(Differs("description differs".to_string()));
     }
     if facts.active_state != "active" {
-        return Err(format!("active state is '{}'", facts.active_state));
+        return Err(Differs(format!("active state is '{}'", facts.active_state)));
     }
     let dir = reservations::cgroup_dir(cgroup_root, recorded_cgroup);
     let inode = std::fs::metadata(&dir)
         .map(|m| m.ino())
-        .map_err(|_| "cgroup directory differs (gone)".to_string())?;
+        .map_err(|_| Differs("cgroup directory differs (gone)".to_string()))?;
     if inode != recorded_inode {
-        return Err("cgroup inode differs".to_string());
+        return Err(Differs("cgroup inode differs".to_string()));
     }
     if res.owner_uid != watcher_uid {
-        return Err("owner uid differs".to_string());
+        return Err(Differs("owner uid differs".to_string()));
     }
     if inside(own_cgroup, recorded_cgroup) {
-        return Err("the watcher is inside the target scope".to_string());
+        return Err(Differs(
+            "the watcher is inside the target scope".to_string(),
+        ));
     }
     Ok(())
 }
@@ -321,6 +343,8 @@ pub struct Engine<'a> {
     over: HashMap<String, u32>,
     confirm_at: HashMap<String, Instant>,
     pending_kills: Vec<PendingKill>,
+    /// How often the KILL of a reservation could not be verified.
+    kill_retries: HashMap<String, u32>,
     /// Per reservation id, the watch descriptors of its `memory.events` and
     /// `pids.events` files (either may be absent when that watch failed).
     watch_wd: HashMap<String, (Option<i32>, Option<i32>)>,
@@ -369,6 +393,7 @@ impl<'a> Engine<'a> {
             over: HashMap::new(),
             confirm_at: HashMap::new(),
             pending_kills: Vec::new(),
+            kill_retries: HashMap::new(),
             watch_wd: HashMap::new(),
             watch_failed: std::collections::HashSet::new(),
             rolling,
@@ -446,11 +471,11 @@ impl<'a> Engine<'a> {
             // verifies (and later signals) the reservation's unit, so a
             // mismatched event unit is never trusted or stored.
             let survives = match res {
+                // An unanswered question drops nothing: a dropped pause stays stopped for ever.
                 Some(res) => {
                     ev.unit == res.unit
                         && res.state == ResState::Armed
-                        && self.units.show(&res.unit).is_ok()
-                        && self.verify(res).is_ok()
+                        && !matches!(self.verify(res), Err(Unverified::Differs(_)))
                 }
                 None => false,
             };
@@ -490,7 +515,14 @@ impl<'a> Engine<'a> {
         reservations::own_cgroup(&self.watcher.proc_root)
     }
 
-    fn verify(&self, res: &Reservation) -> Result<(), String> {
+    /// Whether the reservation's cgroup is there: its absence is certain, no question needed.
+    fn scope_exists(&self, res: &Reservation) -> bool {
+        res.cgroup.as_deref().is_some_and(|cgroup| {
+            reservations::cgroup_dir(&self.watcher.cgroup_root, cgroup).exists()
+        })
+    }
+
+    fn verify(&self, res: &Reservation) -> Result<(), Unverified> {
         verify_identity(
             res,
             self.units,
@@ -600,13 +632,19 @@ impl<'a> Engine<'a> {
             Ok(()) => {}
             Err(why) => {
                 self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
-                self.over.insert(res.id.clone(), 0);
-                self.confirm_at.remove(&res.id);
-                // A unit systemctl can no longer show is gone: drop the reservation.
-                if self.units.show(&res.unit).is_err() {
-                    self.remove(&res.id);
-                    self.forget(&res.id);
-                    return (None, true);
+                match why {
+                    // Nothing is known: the samples counted so far stand, and it is asked again.
+                    Unverified::Unknown(_) => {
+                        self.confirm_at.insert(
+                            res.id.clone(),
+                            Instant::now()
+                                + Duration::from_millis(self.watcher.settings.confirm_interval_ms),
+                        );
+                    }
+                    Unverified::Differs(_) => {
+                        self.over.insert(res.id.clone(), 0);
+                        self.confirm_at.remove(&res.id);
+                    }
                 }
                 return (None, false);
             }
@@ -674,12 +712,11 @@ impl<'a> Engine<'a> {
             // Re-verify identity immediately before the signal.
             match self.verify(&res) {
                 Ok(()) => {}
-                Err(msg) => {
-                    self.log_line(&format!("cida-admit: not stopping {}: {msg}", res.id));
-                    if self.units.show(&res.unit).is_err() {
-                        self.remove(&res.id);
+                Err(why) => {
+                    self.log_line(&format!("cida-admit: not stopping {}: {why}", res.id));
+                    if matches!(why, Unverified::Differs(_)) {
+                        self.forget(&res.id);
                     }
-                    self.forget(&res.id);
                     continue;
                 }
             }
@@ -852,11 +889,24 @@ impl<'a> Engine<'a> {
         for p in due {
             match self.verify(&p.res) {
                 Ok(()) => {
+                    self.kill_retries.remove(&p.res.id);
                     if let Err(e) = self.units.kill(&p.res.unit, Signal::Kill) {
                         let _ = writeln!(self.log, "cida admit: KILL for {} failed: {e}", p.res.id);
                     }
                 }
+                // Told to end and perhaps still there: asked again, after a growing wait.
+                Err(Unverified::Unknown(why)) if self.scope_exists(&p.res) => {
+                    let tries = self.kill_retries.entry(p.res.id.clone()).or_insert(0);
+                    *tries += 1;
+                    let wait = Duration::from_secs(1 << (*tries).min(6));
+                    self.log_line(&format!("cida-admit: not stopping {} yet: {why}", p.res.id));
+                    self.pending_kills.push(PendingKill {
+                        deadline: Instant::now() + wait,
+                        ..p
+                    });
+                }
                 Err(why) => {
+                    self.kill_retries.remove(&p.res.id);
                     self.log_line(&format!("cida-admit: not stopping {}: {why}", p.res.id));
                 }
             }
@@ -1058,7 +1108,7 @@ impl<'a> Engine<'a> {
                 ));
                 continue;
             }
-            if res.state != ResState::Armed || self.units.show(&res.unit).is_err() {
+            if res.state != ResState::Armed || !self.scope_exists(res) {
                 self.paused.remove(&id);
                 self.log_line(&format!(
                     "cida-guard: paused scope {} is gone; dropping it without a signal",
@@ -1075,13 +1125,23 @@ impl<'a> Engine<'a> {
             // scope that no longer verifies is dropped without a signal —
             // identity drift (a reused unit, a moved cgroup) must never be
             // SIGCONTed on faith.
-            if let Err(why) = self.verify(res) {
-                self.paused.remove(&id);
-                self.log_line(&format!(
-                    "cida-guard: paused scope {} no longer verifies ({why}); dropping it without a signal",
-                    res.unit
-                ));
-                continue;
+            match self.verify(res) {
+                Ok(()) => {}
+                Err(Unverified::Unknown(why)) => {
+                    self.log_line(&format!(
+                        "cida-guard: paused scope {} cannot be verified yet ({why}); it stays paused and is asked about again",
+                        res.unit
+                    ));
+                    continue;
+                }
+                Err(Unverified::Differs(why)) => {
+                    self.paused.remove(&id);
+                    self.log_line(&format!(
+                        "cida-guard: paused scope {} no longer verifies ({why}); dropping it without a signal",
+                        res.unit
+                    ));
+                    continue;
+                }
             }
             if self.watcher.dry_run {
                 self.log_line(&format!(
@@ -1268,64 +1328,65 @@ impl<'a> Engine<'a> {
             ));
             return false;
         }
+        // Written down before the signal, and kept whatever `systemctl` says about it: a guard
+        // that dies right after, or a signal that was sent and not confirmed, must never leave a
+        // stopped scope nobody resumes. Resuming one that was never stopped does nothing.
+        self.paused.insert(
+            candidate.id.clone(),
+            PausedInfo {
+                unit: candidate.unit.clone(),
+                ts: now,
+                work_id: candidate.work_id.clone(),
+                class: candidate.class.clone(),
+                repo: candidate.repo.clone(),
+                committed_kib: committed,
+            },
+        );
+        let detail = format!(
+            "swap active for over {}s ({:.0} pages/s read back, PSI full {:.2} %); youngest worker waits so older ones can finish",
+            self.watcher.settings.guard_swapin_window_s,
+            rate,
+            snap.psi_full_avg10
+        );
+        let mut event = requeue::new_event(
+            &candidate.id,
+            &candidate.unit,
+            &candidate.class,
+            candidate.repo.clone(),
+            candidate.work_id.clone(),
+            StopReason::PausedActiveSwap,
+            detail.clone(),
+            committed,
+            candidate.peak_kib,
+        );
+        if let Some(dir) = cg_dir.as_deref() {
+            event.memory_current_kib = reservations::memory_current_kib(dir);
+            event.memory_peak_kib = reservations::memory_peak_kib(dir);
+            event.pids_current = reservations::pids_current(dir);
+            event.pids_max = reservations::pids_max(dir).unwrap_or(candidate.tasks_max);
+        }
+        event.requeued = false;
+        event.restart_blocked = false;
+        let events_path =
+            requeue::stops_events_path(&self.watcher.settings, &self.watcher.state_dir);
+        if let Err(e) = requeue::append_stop_event(&events_path, &event) {
+            let _ = writeln!(
+                self.log,
+                "cida guard: cannot append to {}: {e}",
+                events_path.display()
+            );
+        }
         match self.units.kill(&candidate.unit, Signal::Stop) {
-            Ok(()) => {
-                let info = PausedInfo {
-                    unit: candidate.unit.clone(),
-                    ts: now,
-                    work_id: candidate.work_id.clone(),
-                    class: candidate.class.clone(),
-                    repo: candidate.repo.clone(),
-                    committed_kib: committed,
-                };
-                self.paused.insert(candidate.id.clone(), info);
-                let detail = format!(
-                    "swap active for over {}s ({:.0} pages/s read back, PSI full {:.2} %); youngest worker waits so older ones can finish",
-                    self.watcher.settings.guard_swapin_window_s,
-                    rate,
-                    snap.psi_full_avg10
-                );
-                self.log_line(&format!("cida-guard: paused {} ({detail})", candidate.unit));
-                let mut event = requeue::new_event(
-                    &candidate.id,
-                    &candidate.unit,
-                    &candidate.class,
-                    candidate.repo.clone(),
-                    candidate.work_id.clone(),
-                    StopReason::PausedActiveSwap,
-                    detail,
-                    committed,
-                    candidate.peak_kib,
-                );
-                if let Some(dir) = cg_dir.as_deref() {
-                    event.memory_current_kib = reservations::memory_current_kib(dir);
-                    event.memory_peak_kib = reservations::memory_peak_kib(dir);
-                    event.pids_current = reservations::pids_current(dir);
-                    event.pids_max = reservations::pids_max(dir).unwrap_or(candidate.tasks_max);
-                }
-                event.requeued = false;
-                event.restart_blocked = false;
-                let events_path =
-                    requeue::stops_events_path(&self.watcher.settings, &self.watcher.state_dir);
-                if let Err(e) = requeue::append_stop_event(&events_path, &event) {
-                    let _ = writeln!(
-                        self.log,
-                        "cida guard: cannot append to {}: {e}",
-                        events_path.display()
-                    );
-                }
-                true
-            }
+            Ok(()) => self.log_line(&format!("cida-guard: paused {} ({detail})", candidate.unit)),
             Err(e) => {
                 let _ = writeln!(
                     self.log,
-                    "cida-guard: pausing {} failed: {e}",
+                    "cida-guard: pausing {} was not confirmed ({e}); it counts as paused and is resumed like one",
                     candidate.unit
                 );
-                // Clears nothing; the cooldown still applies to the next attempt.
-                false
             }
         }
+        true
     }
 
     /// The next real deadline: pending expiry, confirm re-check, or grace expiry.
@@ -1930,6 +1991,11 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    fn write_swap_reading_and_snapshot(w: &World, eng: &mut Engine<'_>) -> Snapshot {
+        write_swap_reading(w, 0, 0, 0.0);
+        eng.fresh_snapshot().expect("snapshot")
     }
 
     fn two_sample_engine<'a>(
@@ -4126,6 +4192,58 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&log)
         );
+    }
+
+    /// A `systemctl` that gives no answer says nothing: the pause is neither dropped nor lifted,
+    /// and the next guard that gets an answer resumes the scope.
+    #[test]
+    fn a_pause_is_kept_while_systemctl_gives_no_answer_and_resumed_later() {
+        let (w, r) = one_builder_world("recover-no-answer");
+        meminfo(&w, 512 * 1024);
+        seed_pause(&w, &r, 111_000);
+        write_swap_reading(&w, 0, 0, 0.0);
+        let watcher = pause_watcher(&w, false);
+        let mut units = FakeUnits::new();
+        units.fail_show = Some("Failed to connect to bus".to_string());
+        let mut log: Vec<u8> = Vec::new();
+        {
+            let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+            eng.run_once(&mut FakeWaiter::new(), false);
+            assert!(eng.paused.contains_key(&r.id), "kept for the next question");
+        }
+        assert!(units.kill_calls().is_empty(), "{:?}", units.kill_calls());
+        assert_eq!(
+            reservations::peek_reservations(&w.state, "boot-test")
+                .items
+                .len(),
+            1
+        );
+        units.fail_show = None;
+        units.set(&r.unit, w.facts_for(&r));
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        eng.run_once(&mut FakeWaiter::new(), false);
+        assert_eq!(units.kill_calls(), vec![(r.unit.clone(), Signal::Cont)]);
+    }
+
+    /// The pause is written down before the signal, and a signal `systemctl` does not confirm
+    /// counts as sent: the scope is resumed like any paused one.
+    #[test]
+    fn an_unconfirmed_pause_is_recorded_and_resumed() {
+        let (w, r) = one_builder_world("pause-unconfirmed");
+        meminfo(&w, 512 * 1024);
+        let watcher = pause_watcher(&w, false);
+        let mut units = FakeUnits::new();
+        units.set(&r.unit, w.facts_for(&r));
+        units.fail_kill = Some("timed out".to_string());
+        let mut log: Vec<u8> = Vec::new();
+        let (mut eng, _clock) = guard_engine(&w, &watcher, &units, &mut log);
+        let snap = write_swap_reading_and_snapshot(&w, &mut eng);
+        assert!(eng.pause_candidate(&r, 5000.0, &snap, Instant::now()));
+        assert!(eng.paused.contains_key(&r.id));
+        let events = requeue::read_stop_events(&w.state.join("stops.jsonl"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].why, StopReason::PausedActiveSwap);
     }
 
     #[test]
