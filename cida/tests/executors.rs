@@ -39,6 +39,9 @@ if [ "${STANDIN_MODE:-}" = env ]; then
   pid=$$
   while [ "$pid" -gt 1 ]; do
     tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null >> "$STANDIN_DIR/env.$n" || echo "closed $pid" >> "$STANDIN_DIR/env.$n"
+    # Where a system hides from an account what it may not read (ProtectProc), a closed process has
+    # no entry at all, and what stands above it cannot be learned.
+    [ -r "/proc/$pid/stat" ] || break
     pid=$(sed 's/.*) . //' "/proc/$pid/stat" | cut -d' ' -f1)
   done
 fi
