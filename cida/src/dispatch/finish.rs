@@ -345,12 +345,16 @@ impl Dispatcher {
             payload.filter(|p| done.exit_code == 0 && p.outcome.as_deref() == Some("held"))
         {
             let why = refusal.reason.clone().unwrap_or_default();
+            let target = match (refusal.scope.as_deref(), &item.slice_id) {
+                (Some("slice"), Some(slice)) => slice,
+                _ => &id,
+            };
             let now = now_epoch();
             self.release(job);
-            match self.ledger.hold(&id, &why, Some("cida-run"), None, now) {
+            match self.ledger.hold(target, &why, Some("cida-run"), None, now) {
                 Ok(_) => {
                     self.stats.faults += 1;
-                    let fault = event("executor_refused", &id, job.kind, &job.repo, &why, now);
+                    let fault = event("executor_refused", target, job.kind, &job.repo, &why, now);
                     self.emit_fault(&fault);
                 }
                 Err(e) => eprintln!("cida run: cannot hold {id}: {e}"),

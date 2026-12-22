@@ -765,23 +765,45 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
 
     // The repair of a commit a person wrote is not rebased either: it waits for a person.
     let result = rig.root.join("attempt-result.json");
-    let status = Command::new("bash")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/attempt.sh"))
-        .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
-        .env("CIDA_ITEM_REPO", "org/repo")
-        .env("CIDA_ITEM_ID", "att-2")
-        .env("CIDA_ITEM_ZONE", "private")
-        .env("CIDA_ITEM_START_COMMIT", &tip)
-        .env("CIDA_ITEM_MAY_REWRITE", "0")
-        .env("CIDA_RESULT_FILE", &result)
-        .status()
-        .expect("script");
-    assert!(status.success());
-    let said = fs::read_to_string(&result).expect("result");
+    let repair = |builder: Option<&Path>| {
+        let _ = fs::remove_file(&result);
+        let mut script = Command::new("bash");
+        script
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/attempt.sh"))
+            .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+            .env("CIDA_ITEM_REPO", "org/repo")
+            .env("CIDA_ITEM_ID", "att-2")
+            .env("CIDA_ITEM_ZONE", "private")
+            .env("CIDA_ITEM_START_COMMIT", &tip)
+            .env("CIDA_ITEM_MAY_REWRITE", "0")
+            .env("CIDA_RESULT_FILE", &result);
+        if let Some(builder) = builder {
+            script.env("CIDA_CLAUDE_CMD", builder);
+        }
+        assert!(script.status().expect("script").success());
+        fs::read_to_string(&result).expect("result")
+    };
+    let said = repair(None);
     assert!(
-        said.contains("\"held\"") && said.contains("not rebased without a person"),
+        said.contains("\"held\"")
+            && said.contains("\"slice\"")
+            && said.contains("not rebased without a person"),
         "{said}"
     );
+    // Nor may the builder of a repair rewrite it on its own.
+    rig.git(
+        &author,
+        &["push", "-qf", "origin", &format!("{base}:refs/heads/main")],
+    );
+    let amends = rig.root.join("amends.sh");
+    write(
+        &amends,
+        "#!/usr/bin/env bash\ncat > /dev/null\ngit commit -q --amend --allow-empty -m rewritten\n\
+         echo '{\"is_error\":false,\"result\":\"done\",\"session_id\":\"s\"}'\n",
+    );
+    fs::set_permissions(&amends, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let said = repair(Some(&amends));
+    assert!(said.contains("the builder rewrote"), "{said}");
 
     // A reviewed commit that is no longer kept is not waited for.
     fs::remove_dir_all(&keep).expect("lose the kept commits");
