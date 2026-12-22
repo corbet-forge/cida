@@ -627,14 +627,19 @@ holder, PID, boot id, and expiry; `cida ledger reconcile` returns expired or dea
 to `ready` and repairs any missing successor idempotently.
 
 ```text
-cida ledger add-order --repo <org/repo> [--title <text>] [--id <id>] [--state-dir <dir>] [--json]
-cida ledger add-slice --repo <org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--path <dir-or-file>]... [--repairs <red commit>] [--state-dir <dir>] [--json]
+cida ledger add-order --repo <host/org/repo> --requested-by <login@host> [--title <text>] [--id <id>] [--state-dir <dir>] [--json]
+cida ledger add-slice --repo <host/org/repo> [--title <text>] [--order <id>] [--after <prereq>]... [--path <dir-or-file>]... [--repairs <red commit>] [--state-dir <dir>] [--json]
 cida ledger show <item-id> [--state-dir <dir>] [--json]
-cida ledger list [--state <waiting|ready|running|held|terminal>] [--kind <kind>] [--repo <org/repo>] [--json]
+cida ledger list [--state <waiting|ready|running|held|terminal>] [--kind <kind>] [--repo <host/org/repo>] [--json]
 cida ledger why <item-id> [--state-dir <dir>] [--json]
 cida ledger reconcile [--state-dir <dir>] [--json]
 cida ledger rules [--json]
 ```
+
+A repository is recorded as `<forge host>/<org>/<repo>`; `<org>/<repo>` is completed from
+`CIDA_FORGE_URL`. A person is `<login>@<forge host>` in lower case. An id the ledger gives carries a
+random part of that ledger (`ord-3fa2c1-0001`, kept in `ledger.tag`), so two ledgers never give
+the same one.
 
 ## run (dispatcher loop)
 
@@ -709,7 +714,7 @@ An operator needs four commands to run and observe the factory:
 
 1. **Add or inspect work in the durable ledger** (`add-order`, `add-slice`, `list`, `why`, `reconcile`):
    ```text
-   cida ledger add-slice --repo <org/repo> --title "<slice>" [--order <id>] [--after <prereq>]
+   cida ledger add-slice --repo <host/org/repo> --title "<slice>" [--order <id>] [--after <prereq>]
    cida ledger why <item-id>
    ```
 2. **Run the self-regulating dispatcher loop** with an executors file (the shipped one is

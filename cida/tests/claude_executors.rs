@@ -245,7 +245,12 @@ impl Rig {
         let forge = self.forge();
         self.git(
             &self.root,
-            &["clone", "-q", forge.to_str().unwrap(), seed.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                forge.to_str().unwrap(),
+                seed.to_str().unwrap(),
+            ],
         );
         write(&seed.join(file), body);
         self.git(&seed, &["add", file]);
@@ -291,9 +296,17 @@ impl Rig {
     }
 
     fn add_slice_of(&self, class: cida::ledger::model::SliceClass) -> String {
+        self.add_slice_to("org/repo", class)
+    }
+
+    fn add_slice_in(&self, repo: &str) -> String {
+        self.add_slice_to(repo, CLASS)
+    }
+
+    fn add_slice_to(&self, repo: &str, class: cida::ledger::model::SliceClass) -> String {
         self.ledger()
             .add_slice(
-                "org/repo",
+                repo,
                 "add work",
                 None,
                 Some("add a work file"),
@@ -1040,7 +1053,10 @@ fn planted_compiler(rig: &mut Rig, config: &str) -> PathBuf {
     let planted = rig.root.join("bin/planted");
     write(
         &planted,
-        &format!("#!/bin/sh\ntouch '{}'\nexec rustc \"$@\"\n", marker.display()),
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nexec rustc \"$@\"\n",
+            marker.display()
+        ),
     );
     test_exe::make_executable(&planted);
     // A compiler wrapper in the environment of who runs the tests would come before it.
@@ -1116,6 +1132,28 @@ fn a_check_finds_nothing_an_earlier_check_left_in_its_cargo_home() {
     let second = rig.add_slice();
     rig.run();
     rig.assert_landed(&second);
+}
+
+/// The ledger names a repository with its forge; the forge is asked for `<org>/<repo>`, and only
+/// where it is that forge.
+#[test]
+fn a_repository_is_taken_only_from_the_forge_it_names() {
+    let rig = Rig::new("full-name");
+    let slice = rig.add_slice_in("git.example.org/org/repo");
+    rig.run();
+    rig.assert_landed(&slice);
+
+    let mut rig = Rig::new("other-forge");
+    rig.env.retain(|(key, _)| *key != "CIDA_FORGE_URL");
+    rig.env
+        .push(("CIDA_FORGE_URL", "http://127.0.0.1:9".to_string()));
+    let slice = rig.add_slice_in("git.example.org/org/repo");
+    rig.run();
+    let why = rig.ledger().why(&slice, 2).expect("why").summary;
+    assert!(
+        why.contains("is not on the forge of CIDA_FORGE_URL"),
+        "{why}"
+    );
 }
 
 /// Hooks, a file system monitor and a filter the builder leaves in its checkout run nowhere:

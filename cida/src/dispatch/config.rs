@@ -875,6 +875,7 @@ pub fn resolve_execution_outcome(
             match (reviewer, reviewer_maker, reviewed_base, reviewed_tip) {
                 (Some(r), Some(rm), Some(rb), Some(rt)) => Ok(Outcome::Land {
                     reviewer: r,
+                    reviewer_kind: Default::default(),
                     reviewer_maker: rm,
                     reviewed_base: rb,
                     reviewed_tip: rt,
@@ -902,6 +903,7 @@ pub fn resolve_execution_outcome(
             // The ledger refuses a verdict that names another range, or none.
             Ok(Outcome::Fix {
                 reviewer,
+                reviewer_kind: Default::default(),
                 reviewer_maker,
                 feedback,
                 reviewed_base: payload

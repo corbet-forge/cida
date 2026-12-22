@@ -167,6 +167,30 @@ impl fmt::Display for FailureClass {
     }
 }
 
+/// Who gave a verdict. A model is told apart from the builder by its maker and its session, a
+/// person only by not being the builder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewerKind {
+    #[default]
+    Model,
+    Person,
+}
+
+impl ReviewerKind {
+    pub fn parse(s: &str) -> Option<ReviewerKind> {
+        match s {
+            "model" => Some(ReviewerKind::Model),
+            "person" => Some(ReviewerKind::Person),
+            _ => None,
+        }
+    }
+
+    pub fn is_model(&self) -> bool {
+        *self == ReviewerKind::Model
+    }
+}
+
 /// Reason a landing publication was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -251,9 +275,14 @@ pub enum Outcome {
     Failed { class: FailureClass, reason: String },
     /// Attempt exceeded its execution timeout.
     TimedOut { reason: String },
-    /// Review approved an exact `base..tip` by a named reviewer of an independent maker.
+    /// Review approved an exact `base..tip` by a named reviewer independent of the builder.
     Land {
+        /// A model's name, or a person as `<login>@<forge host>`.
         reviewer: String,
+        #[serde(default, skip_serializing_if = "ReviewerKind::is_model")]
+        reviewer_kind: ReviewerKind,
+        /// Of a model only; empty for a person.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         reviewer_maker: String,
         reviewed_base: String,
         reviewed_tip: String,
@@ -263,6 +292,9 @@ pub enum Outcome {
     /// Review requested changes; triggers a repair attempt with the review attached.
     Fix {
         reviewer: String,
+        #[serde(default, skip_serializing_if = "ReviewerKind::is_model")]
+        reviewer_kind: ReviewerKind,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         reviewer_maker: String,
         feedback: String,
         /// The range that was judged, as in `Land`. Empty only in records written before it
@@ -388,6 +420,10 @@ pub struct OrderDetails {
     /// session ids say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_other_maker: bool,
+    /// Who asked for the work, as `<login>@<forge host>`; a replan order has its order's. Absent
+    /// in records written before it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
 }
 
 /// Who may compute a piece of work, from the widest circle to the narrowest.

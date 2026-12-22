@@ -51,6 +51,13 @@ pub fn complete_successor(state: &LedgerState, succ: &mut WorkItem) {
     let parent = succ.parent_id.as_deref().and_then(|id| state.items.get(id));
     match &mut succ.details {
         ItemDetails::Attempt(a) => a.required_commits = required_commits(state, &slice_id),
+        // A replan order is asked for by whoever asked for its order.
+        ItemDetails::Order(o) => {
+            let order = succ.order_id.as_ref().and_then(|id| state.items.get(id));
+            if let Some(ItemDetails::Order(asked)) = order.map(|p| &p.details) {
+                o.requested_by.clone_from(&asked.requested_by);
+            }
+        }
         ItemDetails::Review(r)
             if matches!(parent.map(|p| &p.details), Some(ItemDetails::Landing(_))) =>
         {

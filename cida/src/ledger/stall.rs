@@ -183,6 +183,7 @@ mod tests {
             Outcome::Land {
                 reviewer_session: None,
                 reviewer: "r".to_string(),
+                reviewer_kind: Default::default(),
                 reviewer_maker: "other".to_string(),
                 reviewed_base: "b0".to_string(),
                 reviewed_tip: "c1".to_string(),

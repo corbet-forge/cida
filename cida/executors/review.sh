@@ -31,6 +31,7 @@ done
 
 invalid() { result outcome invalid reason "$1"; }
 zone_gate
+forge_gate
 if [ -n "${CIDA_REVIEW_CMD:-}" ]; then
   [ -n "${CIDA_REVIEW_NAME:-}" ] && [ -n "${CIDA_REVIEW_MAKER:-}" ] ||
     invalid "CIDA_REVIEW_CMD needs CIDA_REVIEW_NAME and CIDA_REVIEW_MAKER"

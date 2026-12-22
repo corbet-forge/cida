@@ -10,6 +10,7 @@ here=$(dirname "${BASH_SOURCE[0]}")
 
 commit=${CIDA_ITEM_COMMIT_ID:?}
 url=$(forge_url)
+forge_gate
 refused() {
   result outcome refused refusal "$1" reason "$2"
 }

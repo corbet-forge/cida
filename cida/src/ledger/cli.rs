@@ -4,18 +4,19 @@
 
 use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason,
-    SliceClass, WorkItem, WorkKind, Zone,
+    ReviewerKind, SliceClass, WorkItem, WorkKind, Zone,
 };
+use crate::ledger::names;
 use crate::ledger::rules::{format_rules_markdown, SUCCESSOR_TABLE};
 use crate::ledger::{current_epoch, default_ledger_dir, Ledger};
 use std::path::PathBuf;
 
 const USAGE: &str = "\
 usage: cida ledger <subcommand> [options]
-  add-order --repo <org/repo> [--title <text>] [--id <id>] [--require-other-maker] [--state-dir <dir>] [--json]
-  add-slice --repo <org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--path <dir-or-file>]... [--repairs <red commit>] [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
+  add-order --repo <host/org/repo> --requested-by <login@host> [--title <text>] [--id <id>] [--require-other-maker] [--state-dir <dir>] [--json]
+  add-slice --repo <host/org/repo> --zone <public|private|confidential> --work-kind <act|agentic-coding|closed-set-decision|code-review|planning> [--title <text>] [--order <order-id>] [--brief <text>] [--after <id>]... [--path <dir-or-file>]... [--repairs <red commit>] [--base <sha>] [--id <id>] [--state-dir <dir>] [--json]
   show <item-id> [--state-dir <dir>] [--json]
-  list [--state <waiting|ready|running|held|terminal>] [--kind <order|slice|attempt|review|check|landing>] [--repo <org/repo>] [--order <order-id>] [--state-dir <dir>] [--json]
+  list [--state <waiting|ready|running|held|terminal>] [--kind <order|slice|attempt|review|check|landing>] [--repo <host/org/repo>] [--order <order-id>] [--state-dir <dir>] [--json]
   why <item-id> [--state-dir <dir>] [--json]
   reconcile [--state-dir <dir>] [--json]
   rules [--json]
@@ -27,7 +28,10 @@ usage: cida ledger <subcommand> [options]
   unhold <item-id> [--state-dir <dir>] [--json]
   plan-empty <order-id> [--value true|false] [--state-dir <dir>] [--json]
   supersede <slice-id> --by <slice-id>... [--state-dir <dir>] [--json]
-  outcome <item-id> --outcome <kind> [outcome flags] [--state-dir <dir>] [--json]";
+  outcome <item-id> --outcome <kind> [outcome flags] [--state-dir <dir>] [--json]
+A repository is <forge host>/<org>/<repo>; <org>/<repo> is completed from CIDA_FORGE_URL.
+A verdict (land, fix) is a model's (--reviewer <name> --reviewer-maker <maker>) or a person's
+(--reviewer-kind person --reviewer <login@host>).";
 
 pub fn ledger_main(args: &[String]) -> i32 {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -99,6 +103,11 @@ fn print_json<T: serde::Serialize>(val: &T) -> i32 {
     }
 }
 
+/// `repo` as a record carries it, completed from the forge this command is set up for.
+fn full_repo(repo: &str) -> Result<String, String> {
+    names::full_repo(repo, std::env::var("CIDA_FORGE_URL").ok().as_deref())
+}
+
 fn cmd_add_order(args: &[String]) -> i32 {
     let mut repo = None;
     let mut title = None;
@@ -107,6 +116,7 @@ fn cmd_add_order(args: &[String]) -> i32 {
     let mut json = false;
 
     let mut require_other_maker = false;
+    let mut requested_by = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -128,6 +138,10 @@ fn cmd_add_order(args: &[String]) -> i32 {
             },
             "--json" => json = true,
             "--require-other-maker" => require_other_maker = true,
+            "--requested-by" => match next_val(args, &mut i, "--requested-by") {
+                Ok(v) => requested_by = Some(v),
+                Err(c) => return c,
+            },
             other => {
                 eprintln!("cida ledger add-order: unexpected argument '{other}'");
                 return 2;
@@ -137,13 +151,33 @@ fn cmd_add_order(args: &[String]) -> i32 {
     }
 
     let Some(repo) = repo else {
-        eprintln!("cida ledger add-order: --repo <org/repo> is required");
+        eprintln!("cida ledger add-order: --repo <host/org/repo> is required");
         return 2;
+    };
+    let Some(requested_by) = requested_by else {
+        eprintln!("cida ledger add-order: --requested-by <login@host> is required");
+        return 2;
+    };
+    let repo = match full_repo(&repo).and_then(|repo| {
+        names::check_person(&requested_by)?;
+        Ok(repo)
+    }) {
+        Ok(repo) => repo,
+        Err(e) => {
+            eprintln!("cida ledger add-order: {e}");
+            return 2;
+        }
     };
     let title = title.unwrap_or_else(|| format!("work order for {repo}"));
     let ledger = open_ledger(state_dir);
     let added = ledger
-        .add_order(&repo, &title, explicit_id.as_deref(), current_epoch())
+        .add_order_asked_by(
+            &repo,
+            &title,
+            explicit_id.as_deref(),
+            Some(&requested_by),
+            current_epoch(),
+        )
         .and_then(|item| {
             if require_other_maker {
                 ledger.set_order_require_other_maker(&item.id, true, current_epoch())
@@ -247,8 +281,15 @@ fn cmd_add_slice(args: &[String]) -> i32 {
     }
 
     let Some(repo) = repo else {
-        eprintln!("cida ledger add-slice: --repo <org/repo> is required");
+        eprintln!("cida ledger add-slice: --repo <host/org/repo> is required");
         return 2;
+    };
+    let repo = match full_repo(&repo) {
+        Ok(repo) => repo,
+        Err(e) => {
+            eprintln!("cida ledger add-slice: {e}");
+            return 2;
+        }
     };
     // Only a person opens a red main: no planner and no builder runs outside a job.
     if repairs.is_some() && std::env::var_os("CIDA_ITEM_ID").is_some() {
@@ -385,6 +426,9 @@ fn print_item_human(item: &WorkItem) {
             }
             if let Some(r) = &d.replan_of {
                 println!("replan_of: {r}");
+            }
+            if let Some(r) = &d.requested_by {
+                println!("requested_by: {r}");
             }
         }
         ItemDetails::Slice(d) => {
@@ -533,6 +577,8 @@ fn cmd_list(args: &[String]) -> i32 {
         i += 1;
     }
 
+    // A short name stands for the full one; what an older line holds is found as it is written.
+    let repo_filter = repo_filter.map(|repo| full_repo(&repo).unwrap_or(repo));
     let ledger = open_ledger(state_dir);
     match ledger.list(
         state_filter,
@@ -1162,6 +1208,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
     let mut reason = None;
     let mut reviewer = None;
     let mut reviewer_maker = None;
+    let mut reviewer_kind = ReviewerKind::Model;
     let mut reviewed_base = None;
     let mut reviewed_tip = None;
     let mut session = None;
@@ -1210,6 +1257,16 @@ fn cmd_outcome(args: &[String]) -> i32 {
             },
             "--reviewer-maker" => match next_val(args, &mut i, "--reviewer-maker") {
                 Ok(v) => reviewer_maker = Some(v),
+                Err(c) => return c,
+            },
+            "--reviewer-kind" => match next_val(args, &mut i, "--reviewer-kind") {
+                Ok(v) => match ReviewerKind::parse(&v) {
+                    Some(k) => reviewer_kind = k,
+                    None => {
+                        eprintln!("cida ledger outcome: --reviewer-kind is person or model");
+                        return 2;
+                    }
+                },
                 Err(c) => return c,
             },
             "--base" => match next_val(args, &mut i, "--base") {
@@ -1301,6 +1358,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
         },
         "land" => Outcome::Land {
             reviewer: reviewer.unwrap_or_default(),
+            reviewer_kind,
             reviewer_maker: reviewer_maker.unwrap_or_default(),
             reviewed_base: reviewed_base.unwrap_or_default(),
             reviewed_tip: reviewed_tip.unwrap_or_default(),
@@ -1308,6 +1366,7 @@ fn cmd_outcome(args: &[String]) -> i32 {
         },
         "fix" => Outcome::Fix {
             reviewer: reviewer.unwrap_or_default(),
+            reviewer_kind,
             reviewer_maker: reviewer_maker.unwrap_or_default(),
             reviewed_base: reviewed_base.unwrap_or_default(),
             reviewed_tip: reviewed_tip.unwrap_or_default(),

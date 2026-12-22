@@ -6,11 +6,15 @@ logged in.
 
 ```
 export CIDA_FORGE_URL=https://forge.example        # a repository is <url>/<org>/<repo>.git
-cida ledger add-order --repo org/repo --title "..."
+cida ledger add-order --repo org/repo --requested-by you@forge.example --title "..."
 cida ledger add-slice --repo org/repo --order ord-... --title "..." --brief "..." \
   --zone private --work-kind agentic-coding
 cida run --executors claude.toml --until-idle
 ```
+
+The ledger names that repository `forge.example/org/repo`, completed from `CIDA_FORGE_URL`. One
+named with another host than the URL's is held: it is never taken for the repository of the same
+name here.
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -107,6 +111,10 @@ from the builder's own session is refused, and so is a reviewer of the builder's
 either id is missing. So a separate Claude session may review what Claude built. For critical
 work, `cida ledger add-order --require-other-maker` demands another maker for every review of
 that order.
+
+A person may give the verdict: `cida ledger outcome <review-id> --outcome land|fix
+--reviewer-kind person --reviewer <login>@<forge host> --base <sha> --tip <sha>`. They have no
+maker, and are never the builder: who built has to be on record.
 
 The default reviewer is `claude-opus-5-6` at medium effort (arguments in `claude.toml`), started
 new for each review in the read-only checkout, with the range and the brief.

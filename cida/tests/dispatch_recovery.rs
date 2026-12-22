@@ -387,6 +387,7 @@ fn an_old_result_file_is_not_taken_as_a_verdict() {
             Outcome::Land {
                 reviewer_session: None,
                 reviewer: "r".into(),
+                reviewer_kind: Default::default(),
                 reviewer_maker: "b".into(),
                 reviewed_base: "b0".into(),
                 reviewed_tip: "c".into(),
@@ -498,6 +499,7 @@ fn one_ledger_has_one_dispatcher() {
                 Outcome::Land {
                     reviewer_session: None,
                     reviewer: "r".into(),
+                    reviewer_kind: Default::default(),
                     reviewer_maker: "b".into(),
                     reviewed_base: "b0".into(),
                     reviewed_tip: t,
@@ -917,9 +919,12 @@ fn a_job_that_was_never_started_counts_nothing() {
 #[test]
 fn a_planner_that_adds_a_slice_at_every_run_comes_to_an_end() {
     let h = H::new("planner-bound");
-    let o = h.l().add_order("o/r", "t", None, 1).unwrap();
+    let o = h
+        .l()
+        .add_order("git.example.org/o/r", "t", None, 1)
+        .unwrap();
     let add = format!(
-        r#"{} ledger add-slice --repo o/r --title s --order "$CIDA_ITEM_ID" --zone private --work-kind agentic-coding --state-dir "$CIDA_LEDGER_DIR" >/dev/null 2>&1 || echo refused >> $R/refused"#,
+        r#"{} ledger add-slice --repo "$CIDA_ITEM_REPO" --title s --order "$CIDA_ITEM_ID" --zone private --work-kind agentic-coding --state-dir "$CIDA_LEDGER_DIR" >/dev/null 2>&1 || echo refused >> $R/refused"#,
         env!("CARGO_BIN_EXE_cida")
     );
     let c = h.cfg("", &[("order", &add, 30)]);

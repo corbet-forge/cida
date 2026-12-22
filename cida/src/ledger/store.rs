@@ -35,6 +35,9 @@ pub struct LedgerState {
     pub seq: u64,
     pub next_id: u64,
     pub items: BTreeMap<String, WorkItem>,
+    /// The ledger's own random part of the ids it gives, set for writing only (see [`id_tag`]).
+    #[serde(skip)]
+    pub tag: String,
 }
 
 impl Default for LedgerState {
@@ -44,6 +47,7 @@ impl Default for LedgerState {
             seq: 0,
             next_id: 1,
             items: BTreeMap::new(),
+            tag: String::new(),
         }
     }
 }
@@ -82,6 +86,40 @@ pub fn snapshot_path(dir: &Path) -> PathBuf {
 
 pub fn log_path(dir: &Path) -> PathBuf {
     dir.join("ledger.log")
+}
+
+pub fn tag_path(dir: &Path) -> PathBuf {
+    dir.join("ledger.tag")
+}
+
+/// Six random hex digits that are this ledger's own and go into every id it gives: a second or a
+/// fresh ledger does not repeat the ids of another, which the runner of the jobs would answer with
+/// the old job. Made at the first write; the caller holds the write lock.
+pub(crate) fn id_tag(dir: &Path) -> Result<String, LedgerError> {
+    let path = tag_path(dir);
+    let failed =
+        |what: &str, e: std::io::Error| LedgerError::Io(format!("{what} {}: {e}", path.display()));
+    match fs::read_to_string(&path) {
+        Ok(read) => {
+            let tag = read.trim();
+            if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(tag.to_string());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(failed("cannot read", e)),
+    }
+    let mut random = [0u8; 3];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .map_err(|e| failed("no random part for", e))?;
+    let tag: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let aside = path.with_extension("tag.tmp");
+    File::create(&aside)
+        .and_then(|mut f| writeln!(f, "{tag}").and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&aside, &path))
+        .map_err(|e| failed("cannot write", e))?;
+    Ok(tag)
 }
 
 pub fn seq_path(dir: &Path) -> PathBuf {

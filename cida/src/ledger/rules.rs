@@ -5,9 +5,10 @@
 
 use crate::ledger::model::{
     AttemptDetails, CheckDetails, CommitRange, FailureClass, ItemDetails, ItemKind, ItemState,
-    LandingDetails, LedgerError, OrderDetails, Outcome, RefusalReason, ReviewDetails, SourceTier,
-    WorkItem, UNKNOWN_MAKER,
+    LandingDetails, LedgerError, OrderDetails, Outcome, RefusalReason, ReviewDetails, ReviewerKind,
+    SourceTier, WorkItem, UNKNOWN_MAKER,
 };
+use crate::ledger::names;
 
 /// Normalized trigger key indexing [`SUCCESSOR_TABLE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -517,20 +518,19 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             ItemKind::Review,
             Outcome::Land {
                 reviewer,
+                reviewer_kind,
                 reviewer_maker,
                 reviewed_base,
                 reviewed_tip,
                 reviewer_session,
             },
         ) => {
-            if reviewer.trim().is_empty() || reviewer_maker.trim().is_empty() {
-                return Err(LedgerError::InvalidInput(
-                    "review land requires non-empty reviewer and reviewer_maker".to_string(),
-                ));
-            }
+            check_reviewer("land", reviewer, *reviewer_kind, reviewer_maker)?;
             if let ItemDetails::Review(rev) = &item.details {
                 check_reviewed_range(rev, reviewed_base, reviewed_tip)?;
-                check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
+                if reviewer_kind.is_model() {
+                    check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
+                }
             }
             Ok(RuleTrigger::ReviewLand)
         }
@@ -538,6 +538,7 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             ItemKind::Review,
             Outcome::Fix {
                 reviewer,
+                reviewer_kind,
                 reviewer_maker,
                 reviewer_session,
                 reviewed_base,
@@ -545,14 +546,12 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
                 ..
             },
         ) => {
-            if reviewer.trim().is_empty() || reviewer_maker.trim().is_empty() {
-                return Err(LedgerError::InvalidInput(
-                    "review fix requires non-empty reviewer and reviewer_maker".to_string(),
-                ));
-            }
+            check_reviewer("fix", reviewer, *reviewer_kind, reviewer_maker)?;
             if let ItemDetails::Review(rev) = &item.details {
                 check_reviewed_range(rev, reviewed_base, reviewed_tip)?;
-                check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
+                if reviewer_kind.is_model() {
+                    check_independence(rev, reviewer_maker, reviewer_session.as_deref())?;
+                }
             }
             Ok(RuleTrigger::ReviewFix)
         }
@@ -614,6 +613,28 @@ pub fn unproven_maker<'a>(review: &'a ReviewDetails, reviewer_maker: &str) -> Op
     builder
         .eq_ignore_ascii_case(reviewer_maker.trim())
         .then_some(builder)
+}
+
+/// A model names itself and its maker; a person is spelled out and has no maker. That a person
+/// is not the builder is judged by the ledger, which knows who built.
+fn check_reviewer(
+    verdict: &str,
+    reviewer: &str,
+    kind: ReviewerKind,
+    maker: &str,
+) -> Result<(), LedgerError> {
+    match kind {
+        ReviewerKind::Model if reviewer.trim().is_empty() || maker.trim().is_empty() => {
+            Err(LedgerError::InvalidInput(format!(
+                "review {verdict} requires non-empty reviewer and reviewer_maker"
+            )))
+        }
+        ReviewerKind::Model => Ok(()),
+        ReviewerKind::Person if !maker.is_empty() => Err(LedgerError::InvalidInput(
+            "a person has no reviewer_maker".to_string(),
+        )),
+        ReviewerKind::Person => names::check_person(reviewer).map_err(LedgerError::InvalidInput),
+    }
 }
 
 /// A verdict binds to exactly the range that was asked about.
@@ -834,6 +855,7 @@ pub fn build_single_successor(
                     replan_of: Some(target_slice),
                     // Inherited through the parent order (see `order_requires_other_maker`).
                     require_other_maker: false,
+                    requested_by: None,
                 }),
             ))
         }

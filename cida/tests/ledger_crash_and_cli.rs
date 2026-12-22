@@ -264,15 +264,24 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
             .arg("ledger")
             .args(args)
             .env("CIDA_LEDGER_DIR", &dir)
+            .env("CIDA_FORGE_URL", "https://git.example.org")
             .output()
             .expect("run cida ledger")
     };
+
+    // An order names who asked for it, spelled out.
+    for asked in [&[][..], &["--requested-by", "Ada@git.example.org"][..]] {
+        let out = run(&[&["add-order", "--repo", "corbet-forge/cida"][..], asked].concat());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
 
     // add-order
     let out = run(&[
         "add-order",
         "--repo",
         "corbet-forge/cida",
+        "--requested-by",
+        "ada@git.example.org",
         "--title",
         "engine core",
         "--id",
@@ -283,7 +292,13 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("ord-1 order ready corbet-forge/cida"));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("ord-1 order ready git.example.org/corbet-forge/cida"));
+    let out = run(&["show", "ord-1"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("requested_by: ada@git.example.org"),
+        "{out:?}"
+    );
 
     // add-slice (prereq in another repo)
     let out = run(&[

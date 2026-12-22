@@ -113,6 +113,7 @@ fn setup_check(ledger: &Ledger, base: &str, tip: &str) -> (String, String, Strin
             Outcome::Land {
                 reviewer_session: None,
                 reviewer: "reviewer-b".to_string(),
+                reviewer_kind: Default::default(),
                 reviewer_maker: "maker-b".to_string(),
                 reviewed_base: base.to_string(),
                 reviewed_tip: tip.to_string(),
@@ -635,6 +636,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 Outcome::Land {
                     reviewer_session: None,
                     reviewer: "rev-a".into(),
+                    reviewer_kind: Default::default(),
                     reviewer_maker: "maker-a".into(),
                     reviewed_base: "base1".into(),
                     reviewed_tip: "tip1".into(),
@@ -650,6 +652,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 Outcome::Land {
                     reviewer_session: None,
                     reviewer: "rev-b".into(),
+                    reviewer_kind: Default::default(),
                     reviewer_maker: "maker-b".into(),
                     reviewed_base: "base1".into(),
                     reviewed_tip: "wrongtip".into(),
@@ -665,6 +668,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 Outcome::Land {
                     reviewer_session: None,
                     reviewer: "rev-b".into(),
+                    reviewer_kind: Default::default(),
                     reviewer_maker: "maker-b".into(),
                     reviewed_base: "base1".into(),
                     reviewed_tip: "tip1".into(),
@@ -695,6 +699,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
                 Outcome::Fix {
                     reviewer_session: None,
                     reviewer: "rev-b".into(),
+                    reviewer_kind: Default::default(),
                     reviewer_maker: "maker-b".into(),
                     reviewed_base: "base1".into(),
                     reviewed_tip: "tip1".into(),
@@ -1022,6 +1027,7 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
         let land = Outcome::Land {
             reviewer_session: None,
             reviewer: "reviewer-b".into(),
+            reviewer_kind: Default::default(),
             reviewer_maker: "maker-b".into(),
             reviewed_base: "base1".into(),
             reviewed_tip: "tip1".into(),
@@ -1502,6 +1508,7 @@ fn repair_attempt_keeps_start_commit_and_review_uses_resolved_base() {
             Outcome::Fix {
                 reviewer_session: None,
                 reviewer: "reviewer-b".to_string(),
+                reviewer_kind: Default::default(),
                 reviewer_maker: "maker-b".to_string(),
                 reviewed_base: "base0".to_string(),
                 reviewed_tip: "tip1".to_string(),
@@ -1597,6 +1604,7 @@ fn verdict(maker: &str, session: Option<&str>, fix: bool) -> Outcome {
     if fix {
         Outcome::Fix {
             reviewer: "r".into(),
+            reviewer_kind: Default::default(),
             reviewer_maker: maker.into(),
             reviewed_base: "base1".into(),
             reviewed_tip: "tip1".into(),
@@ -1606,6 +1614,7 @@ fn verdict(maker: &str, session: Option<&str>, fix: bool) -> Outcome {
     } else {
         Outcome::Land {
             reviewer: "r".into(),
+            reviewer_kind: Default::default(),
             reviewer_maker: maker.into(),
             reviewed_base: "base1".into(),
             reviewed_tip: "tip1".into(),
@@ -1707,4 +1716,131 @@ fn an_order_may_demand_another_maker_also_after_a_replan() {
     let review = review_in_order(&ledger, &replan.id, a);
     let got = refusal(ledger.record_outcome(&review, verdict("maker-a", b, false), 130));
     assert_eq!(got, Some("maker"));
+}
+
+/// Two ledgers never give the same id: what runs jobs would answer a second ledger's `att-0003`
+/// with the first one's job. A ledger keeps its random part, and a given name stays as given.
+#[test]
+fn every_ledger_has_its_own_part_in_every_id() {
+    let add = |dir: &Path, id: Option<&str>| {
+        Ledger::open(dir)
+            .add_order("o/r", "work", id, 100)
+            .expect("order")
+            .id
+    };
+    let (one, other) = (temp_dir("tag-one"), temp_dir("tag-other"));
+    let (first, second) = (add(&one, None), add(&one, None));
+    let elsewhere = add(&other, None);
+    let parts: Vec<&str> = first.split('-').collect();
+    assert_eq!((parts.len(), parts[0], parts[2]), (3, "ord", "0001"));
+    assert!(parts[1].len() == 6 && parts[1].bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(second, format!("ord-{}-0002", parts[1]));
+    assert_ne!(first, elsewhere);
+    assert_eq!(add(&one, Some("ord-mine")), "ord-mine");
+}
+
+/// Who asked for an order is in it, and in the order that replans one of its slices.
+#[test]
+fn a_replan_order_is_asked_for_by_whoever_asked_for_the_order() {
+    let dir = temp_dir("asked-by");
+    let l = Ledger::open(&dir);
+    let asker = "ada@git.example.org";
+    assert!(l
+        .add_order_asked_by("o/r", "work", None, Some("Ada"), 100)
+        .is_err());
+    let order = l
+        .add_order_asked_by("o/r", "work", None, Some(asker), 100)
+        .expect("order");
+    let slice = l
+        .add_slice(
+            "o/r",
+            "s",
+            Some(&order.id),
+            None,
+            &[],
+            None,
+            None,
+            CLASS,
+            101,
+        )
+        .expect("slice");
+    let mut attempt = l.commission_attempt(&slice.id, 102).expect("attempt");
+    for at in [103, 104, 105] {
+        let failed = Outcome::Failed {
+            class: FailureClass::Build,
+            reason: format!("broke at {at}"),
+        };
+        attempt = l
+            .record_outcome(&attempt.id, failed, at)
+            .expect("outcome")
+            .created
+            .remove(0);
+    }
+    let ItemDetails::Order(replan) = attempt.details else {
+        panic!("not a replan order: {attempt:?}");
+    };
+    assert_eq!(replan.requested_by.as_deref(), Some(asker));
+}
+
+/// A person's verdict needs no maker. They are spelled out, and never the builder.
+#[test]
+fn a_person_judges_without_a_maker_and_never_their_own_work() {
+    use cida::ledger::model::ReviewerKind;
+    let land = |reviewer: &str, maker: &str| Outcome::Land {
+        reviewer: reviewer.to_string(),
+        reviewer_kind: ReviewerKind::Person,
+        reviewer_maker: maker.to_string(),
+        reviewed_base: "b0".to_string(),
+        reviewed_tip: "c1".to_string(),
+        reviewer_session: None,
+    };
+    let review_of = |label: &str, builder: Option<&str>| {
+        let dir = temp_dir(label);
+        let l = Ledger::open(&dir);
+        let (order, _slice, attempt) = setup_attempt(&l, "b0");
+        l.set_order_require_other_maker(&order, true, 102)
+            .expect("critical");
+        let passed = Outcome::Passed {
+            commit_id: "c1".to_string(),
+            commit_ref: String::new(),
+            base_commit: None,
+            builder: builder.map(str::to_string),
+            builder_maker: None,
+            builder_session: None,
+            peak_kib: None,
+        };
+        let review = l
+            .record_outcome(&attempt, passed, 103)
+            .expect("passed")
+            .created
+            .remove(0);
+        (l, review.id)
+    };
+
+    let (l, review) = review_of("person-own", Some("ada@git.example.org"));
+    for refused in [
+        land("ada@git.example.org", ""),
+        land("Bob", ""),
+        land("bob@git.example.org", "anthropic"),
+    ] {
+        assert!(
+            l.record_outcome(&review, refused.clone(), 104).is_err(),
+            "{refused:?}"
+        );
+    }
+    let done = l
+        .record_outcome(&review, land("bob@git.example.org", ""), 104)
+        .expect("another person");
+    assert_eq!(done.created[0].kind, ItemKind::Check);
+    let ItemDetails::Review(judged) = l.get(&review).unwrap().unwrap().details else {
+        panic!("not a review");
+    };
+    assert_eq!(judged.reviewer.as_deref(), Some("bob@git.example.org"));
+    assert_eq!(judged.reviewer_maker, None);
+
+    // Where nobody says who built, nobody can be told apart from the builder.
+    let (l, review) = review_of("person-unknown", None);
+    assert!(l
+        .record_outcome(&review, land("bob@git.example.org", ""), 104)
+        .is_err());
 }

@@ -28,6 +28,7 @@ model=$model_standard
 transport() { result outcome failed class transport reason "$1"; }
 build_failure() { result outcome failed class build reason "$1"; }
 zone_gate
+forge_gate
 
 url=$(forge_url)
 mkdir -p "$WORK_ROOT/attempts"

@@ -10,6 +10,7 @@ pub(crate) use chain::{dropped, path_holder, worked_on};
 pub mod cli;
 mod graph;
 pub mod model;
+mod names;
 mod orders;
 pub mod rules;
 mod stall;
@@ -20,7 +21,8 @@ pub use bounds::{BoundReached, Notice, DEFAULT_REPAIR_BOUND};
 use model::{
     AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
     NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
-    RefusalReason, SliceClass, SliceDetails, SourceTier, WhyReason, WhyReport, WorkItem,
+    RefusalReason, ReviewerKind, SliceClass, SliceDetails, SourceTier, WhyReason, WhyReport,
+    WorkItem,
 };
 use rules::{
     build_single_successor, classify_outcome, lookup_rule, unproven_maker, SuccessorAction,
@@ -337,6 +339,21 @@ impl Ledger {
         explicit_id: Option<&str>,
         now: i64,
     ) -> Result<WorkItem, LedgerError> {
+        self.add_order_asked_by(repo, title, explicit_id, None, now)
+    }
+
+    /// [`Ledger::add_order`] with who asked for the work, as `<login>@<forge host>`.
+    pub fn add_order_asked_by(
+        &self,
+        repo: &str,
+        title: &str,
+        explicit_id: Option<&str>,
+        requested_by: Option<&str>,
+        now: i64,
+    ) -> Result<WorkItem, LedgerError> {
+        if let Some(person) = requested_by {
+            names::check_person(person).map_err(LedgerError::InvalidInput)?;
+        }
         if repo.trim().is_empty() {
             return Err(LedgerError::InvalidInput("repo must not be empty".into()));
         }
@@ -368,6 +385,7 @@ impl Ledger {
                     slice_bound: None,
                     replan_of: None,
                     require_other_maker: false,
+                    requested_by: requested_by.map(str::to_string),
                 }),
             };
             Ok((
@@ -1846,6 +1864,7 @@ impl Ledger {
         let _lock = acquire_write_lock(&self.dir)?;
         let loaded = load_store(&self.dir)?;
         let mut state = loaded.state;
+        state.tag = store::id_tag(&self.dir)?;
         let (patch, result) = f(&mut state)?;
         if !patch.upserts.is_empty() {
             let next_seq = state.seq + 1;
@@ -1904,13 +1923,28 @@ fn apply_outcome_atomic(
         other => other,
     };
 
-    // Critical work (a setting of its order) still demands a reviewer of another maker.
     if let (
         ItemDetails::Review(review),
-        Outcome::Land { reviewer_maker, .. } | Outcome::Fix { reviewer_maker, .. },
+        Outcome::Land {
+            reviewer,
+            reviewer_kind,
+            reviewer_maker,
+            ..
+        }
+        | Outcome::Fix {
+            reviewer,
+            reviewer_kind,
+            reviewer_maker,
+            ..
+        },
     ) = (&existing.details, &outcome)
     {
-        if order_requires_other_maker(state, existing.order_id.as_deref()) {
+        if *reviewer_kind == ReviewerKind::Person {
+            if let Some(why) = not_proven_another(state, &existing, reviewer.trim()) {
+                return Err(LedgerError::InvalidInput(why));
+            }
+        } else if order_requires_other_maker(state, existing.order_id.as_deref()) {
+            // Critical work (a setting of its order) still demands a reviewer of another maker.
             if let Some(maker) = unproven_maker(review, reviewer_maker) {
                 return Err(LedgerError::SameMakerReview {
                     builder_maker: maker.to_string(),
@@ -2406,7 +2440,7 @@ fn apply_outcome_fields_to_item(item: &mut WorkItem, outcome: &Outcome, now: i64
             },
         ) => {
             rd.reviewer = Some(reviewer.clone());
-            rd.reviewer_maker = Some(reviewer_maker.clone());
+            rd.reviewer_maker = Some(reviewer_maker.clone()).filter(|m| !m.is_empty());
         }
         _ => {}
     }
@@ -2544,7 +2578,8 @@ fn allocate_id(
     loop {
         let n = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
-        let candidate = format!("{}-{n:04}", kind.prefix());
+        // The number stays last: ages and orders are read from it.
+        let candidate = format!("{}-{}-{n:04}", kind.prefix(), state.tag);
         if !state.items.contains_key(&candidate) {
             return Ok(candidate);
         }
@@ -2569,6 +2604,41 @@ fn next_attempt_number(state: &LedgerState, slice_id: Option<&str>) -> u32 {
 }
 
 /// The setting of the order or of any order it was replanned from.
+/// Why `person` may not judge `review`: they built some of the work, by an attempt of its slice or
+/// one it descends from, or none of those attempts says who built.
+fn not_proven_another(state: &LedgerState, review: &WorkItem, person: &str) -> Option<String> {
+    let mut chain: Vec<&WorkItem> = state
+        .items
+        .values()
+        .filter(|i| i.slice_id.is_some() && i.slice_id == review.slice_id)
+        .collect();
+    let mut at = review;
+    while let Some(parent) = at.parent_id.as_ref().and_then(|id| state.items.get(id)) {
+        chain.push(parent);
+        at = parent;
+    }
+    let builders: Vec<&str> = chain
+        .iter()
+        .filter_map(|i| match &i.details {
+            ItemDetails::Attempt(a) => a.builder.as_deref().map(str::trim),
+            _ => None,
+        })
+        .filter(|b| !b.is_empty())
+        .collect();
+    if builders.iter().any(|b| b.eq_ignore_ascii_case(person)) {
+        Some(format!(
+            "{person} built some of this work: a person never judges their own"
+        ))
+    } else if builders.is_empty() {
+        Some(format!(
+            "{}: nobody says who built this, so {person} cannot be told apart from the builder",
+            review.id
+        ))
+    } else {
+        None
+    }
+}
+
 fn order_requires_other_maker(state: &LedgerState, order_id: Option<&str>) -> bool {
     let mut next = order_id;
     let mut seen = HashSet::new();

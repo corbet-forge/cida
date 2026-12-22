@@ -1,7 +1,8 @@
 # Shared helpers of the executors in this directory (sourced, not run).
 #
 # Environment (all optional unless marked):
-#   CIDA_FORGE_URL   (required) base URL or path of the forge; a repository is $CIDA_FORGE_URL/<org/repo>.git
+#   CIDA_FORGE_URL   (required) base URL or path of the forge; a repository is $CIDA_FORGE_URL/<org/repo>.git.
+#                    The ledger names it <forge host>/<org>/<repo>; the host must be this URL's
 #   CIDA_WORK_ROOT   clones, logs and the kept commits (default: ~/.local/state/cida/work)
 #
 # No script waits before reporting a failure: the engine spaces the retries.
@@ -15,7 +16,10 @@ fi
 unset CIDA_FORGE_TOKEN CIDA_FORGE_TOKEN_STDIN
 
 WORK_ROOT=${CIDA_WORK_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/cida/work}
+# The ledger's name without its forge host, where it has one: what the forge is asked for.
 REPO=${CIDA_ITEM_REPO:?}
+REPO_HOST=
+case $REPO in */*/*) REPO_HOST=${REPO%%/*} REPO=${REPO#*/} ;; esac
 ID=${CIDA_ITEM_ID:?}
 KEEP=$WORK_ROOT/keep/$REPO.git
 LOGS=$WORK_ROOT/logs
@@ -37,6 +41,27 @@ result() {
   jq -n "${args[@]}" "$filter" > "$CIDA_RESULT_FILE.tmp"
   mv "$CIDA_RESULT_FILE.tmp" "$CIDA_RESULT_FILE"
   exit 0
+}
+
+# Whether the repository is on the forge set up here: one of another forge is never taken for the
+# one of the same name. A forge that is a directory has no host to compare.
+forge_host=
+our_forge() {
+  case ${CIDA_FORGE_URL:-} in
+    http://* | https://*) ;;
+    *) return 0 ;;
+  esac
+  # Without the login an address may carry.
+  forge_host=${CIDA_FORGE_URL#*://}
+  forge_host=${forge_host%%/*}
+  forge_host=${forge_host##*@}
+  forge_host=${forge_host,,}
+  [ -z "$REPO_HOST" ] || [ "$REPO_HOST" = "$forge_host" ]
+}
+
+# Asked before anything goes to the forge.
+forge_gate() {
+  our_forge || result outcome held reason "$CIDA_ITEM_REPO is not on the forge of CIDA_FORGE_URL ($forge_host)"
 }
 
 # Which work may go to a Claude session: the slice's zone, asked before anything starts. Anything

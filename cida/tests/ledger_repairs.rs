@@ -44,6 +44,7 @@ fn passed(commit: &str) -> Outcome {
 fn land(base: &str, tip: &str) -> Outcome {
     Outcome::Land {
         reviewer: "r".into(),
+        reviewer_kind: Default::default(),
         reviewer_maker: "b".into(),
         reviewed_base: base.into(),
         reviewed_tip: tip.into(),
@@ -496,6 +497,7 @@ fn assert_bounded(name: &str, mut round: impl FnMut(&Ledger, &WorkItem, usize) -
 fn fix(base: &str, tip: &str) -> Outcome {
     Outcome::Fix {
         reviewer: "r".into(),
+        reviewer_kind: Default::default(),
         reviewer_maker: "b".into(),
         reviewed_base: base.into(),
         reviewed_tip: tip.into(),
@@ -1025,7 +1027,13 @@ fn replacements_named_by_supersede_slice_keep_zone_and_kind() {
 fn a_new_slice_must_say_its_zone_and_kind_of_work() {
     let state_dir = dir("cli-class");
     let ledger_dir = state_dir.to_str().unwrap().to_string();
-    let base = ["add-slice", "--repo", "o/r", "--state-dir", &ledger_dir];
+    let base = [
+        "add-slice",
+        "--repo",
+        "git.example.org/o/r",
+        "--state-dir",
+        &ledger_dir,
+    ];
     let with = |extra: &[&str]| run(&[&base[..], extra].concat());
     assert_eq!(with(&[]), 2);
     assert_eq!(with(&["--zone", "private"]), 2);
@@ -1671,7 +1679,7 @@ fn a_job_cannot_mark_a_repair() {
             "ledger",
             "add-slice",
             "--repo",
-            "o/r",
+            "git.example.org/o/r",
             "--zone",
             "private",
             "--work-kind",
