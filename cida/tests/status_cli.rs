@@ -434,3 +434,53 @@ fn textfile_carries_the_two_gauges_and_keeps_the_old_file_when_the_ledger_is_gon
     std::fs::remove_dir_all(&ledger).expect("remove");
     assert_eq!(status("1797836500"), (Some(1), Some(text)));
 }
+
+/// What the dispatcher last wrote about a ready order says nothing once a person holds it.
+#[test]
+fn a_held_order_is_told_as_held_and_not_as_waiting_for_a_planner() {
+    let fx = Fixture::new();
+    let ledger_dir = fx.root.join("ledger");
+    let ledger = cida::ledger::Ledger::open(&ledger_dir);
+    let order = ledger.add_order("o/r", "work", None, 100).expect("order");
+    let mut holds = cida::dispatch::holds::HoldStore::new(&fx.state);
+    holds
+        .record_hold(cida::dispatch::holds::HoldEntry {
+            item: order.id.clone(),
+            kind: "order".to_string(),
+            repo: "o/r".to_string(),
+            reason: "no_executor".to_string(),
+            since: 100,
+            recorded_at: 100,
+            free_bytes: 0,
+            reservations_bytes: 0,
+            requested_bytes: 0,
+            waiting_on: "a person: no planner is configured (executors.order)".to_string(),
+            owner: None,
+            psi_full_pct: 0.0,
+            swapout_mib_per_s: None,
+            swapin_mib_per_s: None,
+            next_wakeup_epoch: 0,
+        })
+        .expect("record");
+    holds
+        .sync_active(&std::iter::once(order.id.clone()).collect(), 100)
+        .expect("sync");
+    let oldest = || {
+        let report = cida::admit::status::collect_status_with_ledger(
+            &cida::admit::Settings::default(),
+            &fx.state,
+            Some(&ledger_dir),
+            &fx.proc,
+            &fx.cgroup,
+            200,
+        );
+        report.engine.oldest_hold.expect("a hold")
+    };
+    assert_eq!(oldest().reason, "no_executor");
+    ledger
+        .hold(&order.id, "not yet", None, None, 150)
+        .expect("hold");
+    let held = oldest();
+    assert_eq!((held.reason.as_str(), held.since), ("not yet", 150));
+    assert!(!held.waiting_on.contains("planner"), "{}", held.waiting_on);
+}

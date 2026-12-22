@@ -489,7 +489,19 @@ fn collect_engine_status(
     now_epoch: i64,
     today_utc: &str,
 ) -> EngineStatus {
-    let active_holds: Vec<HoldEntry> = holds::load_active_holds(state_dir);
+    let ledger = ledger_dir.and_then(|dir| load_store(dir).ok());
+    // A hold of the dispatcher is about a ready item it did not start. Once the ledger says
+    // otherwise (a person held it, it runs, it ended), what was last written about it is stale: a
+    // held order would still be told as waiting for a planner.
+    let active_holds: Vec<HoldEntry> = holds::load_active_holds(state_dir)
+        .into_iter()
+        .filter(|h| {
+            ledger
+                .as_ref()
+                .and_then(|l| l.state.items.get(&h.item))
+                .is_none_or(|item| item.state == ItemState::Ready)
+        })
+        .collect();
     let hold_by_item: HashMap<&str, &HoldEntry> =
         active_holds.iter().map(|h| (h.item.as_str(), h)).collect();
     let faults_today: Vec<EngineFaultEvent> = holds::load_engine_faults(state_dir)
@@ -530,112 +542,110 @@ fn collect_engine_status(
         });
     }
 
-    if let Some(dir) = ledger_dir {
-        if let Ok(loaded) = load_store(dir) {
-            let state = loaded.state;
-            for item in state.items.values() {
-                items_by_state.total += 1;
-                match item.state {
-                    ItemState::Waiting => items_by_state.waiting += 1,
-                    ItemState::Ready => items_by_state.ready += 1,
-                    ItemState::Running => items_by_state.running += 1,
-                    ItemState::Held => items_by_state.held += 1,
-                    ItemState::Terminal => items_by_state.terminal += 1,
-                }
+    if let Some(loaded) = ledger {
+        let state = loaded.state;
+        for item in state.items.values() {
+            items_by_state.total += 1;
+            match item.state {
+                ItemState::Waiting => items_by_state.waiting += 1,
+                ItemState::Ready => items_by_state.ready += 1,
+                ItemState::Running => items_by_state.running += 1,
+                ItemState::Held => items_by_state.held += 1,
+                ItemState::Terminal => items_by_state.terminal += 1,
+            }
 
-                // Landed throughput: count landed Slices plus standalone Landings (no owning slice).
-                let is_landed_unit = matches!(item.outcome, Some(Outcome::Landed { .. }))
-                    && (item.kind == ItemKind::Slice
-                        || (item.kind == ItemKind::Landing && item.slice_id.is_none()));
-                if is_landed_unit {
-                    let age = now_epoch.saturating_sub(item.updated_at);
-                    if (0..=3600).contains(&age) {
-                        landed_1h += 1;
-                    }
-                    if (0..=6 * 3600).contains(&age) {
-                        landed_6h += 1;
-                    }
-                    if (0..=24 * 3600).contains(&age) {
-                        landed_24h += 1;
-                    }
+            // Landed throughput: count landed Slices plus standalone Landings (no owning slice).
+            let is_landed_unit = matches!(item.outcome, Some(Outcome::Landed { .. }))
+                && (item.kind == ItemKind::Slice
+                    || (item.kind == ItemKind::Landing && item.slice_id.is_none()));
+            if is_landed_unit {
+                let age = now_epoch.saturating_sub(item.updated_at);
+                if (0..=3600).contains(&age) {
+                    landed_1h += 1;
                 }
+                if (0..=6 * 3600).contains(&age) {
+                    landed_6h += 1;
+                }
+                if (0..=24 * 3600).contains(&age) {
+                    landed_24h += 1;
+                }
+            }
 
-                // Unfinished work by reason (skip `Waiting` slices that are simply waiting on an
-                // active child work item so we don't double-count the same in-flight slice).
-                if item.state != ItemState::Terminal {
-                    let is_container_waiting_on_child = item.state == ItemState::Waiting
-                        && matches!(
-                            &item.details,
-                            ItemDetails::Slice(sd) if sd.active_work_id.is_some()
-                        );
-                    if !is_container_waiting_on_child {
-                        let reason_key = match item.state {
-                            ItemState::Running => "running".to_string(),
-                            ItemState::Held => {
-                                let r = item
-                                    .hold
-                                    .as_ref()
-                                    .map(|h| h.reason.as_str())
-                                    .unwrap_or("held");
-                                if let Some(h) = &item.hold {
-                                    consider_hold(OldestHoldSummary {
-                                        item: item.id.clone(),
-                                        kind: item.kind.as_str().to_string(),
-                                        repo: item.repo.clone(),
-                                        reason: h.reason.clone(),
-                                        since: h.since,
-                                        age_secs: now_epoch.saturating_sub(h.since).max(0),
-                                        waiting_on: h
-                                            .detail
-                                            .clone()
-                                            .or_else(|| h.owner.clone())
-                                            .unwrap_or_else(|| "manual_hold".to_string()),
-                                        free_bytes: None,
-                                        reservations_bytes: None,
-                                    });
-                                }
-                                format!("held:{r}")
-                            }
-                            ItemState::Waiting => {
-                                if !item.prerequisites.is_empty() {
-                                    "waiting:prerequisite".to_string()
-                                } else {
-                                    "waiting:other".to_string()
-                                }
-                            }
-                            ItemState::Ready => {
-                                let held_back = hold_by_item.get(item.id.as_str());
-                                // A replan order no planner can or will take up again.
-                                let unattended = matches!(
-                                    &item.details,
-                                    ItemDetails::Order(od) if od.replan_of.is_some()
-                                ) && held_back.is_none_or(|h| {
-                                    matches!(h.reason.as_str(), "no_executor" | "order_unchanged")
+            // Unfinished work by reason (skip `Waiting` slices that are simply waiting on an
+            // active child work item so we don't double-count the same in-flight slice).
+            if item.state != ItemState::Terminal {
+                let is_container_waiting_on_child = item.state == ItemState::Waiting
+                    && matches!(
+                        &item.details,
+                        ItemDetails::Slice(sd) if sd.active_work_id.is_some()
+                    );
+                if !is_container_waiting_on_child {
+                    let reason_key = match item.state {
+                        ItemState::Running => "running".to_string(),
+                        ItemState::Held => {
+                            let r = item
+                                .hold
+                                .as_ref()
+                                .map(|h| h.reason.as_str())
+                                .unwrap_or("held");
+                            if let Some(h) = &item.hold {
+                                consider_hold(OldestHoldSummary {
+                                    item: item.id.clone(),
+                                    kind: item.kind.as_str().to_string(),
+                                    repo: item.repo.clone(),
+                                    reason: h.reason.clone(),
+                                    since: h.since,
+                                    age_secs: now_epoch.saturating_sub(h.since).max(0),
+                                    waiting_on: h
+                                        .detail
+                                        .clone()
+                                        .or_else(|| h.owner.clone())
+                                        .unwrap_or_else(|| "manual_hold".to_string()),
+                                    free_bytes: None,
+                                    reservations_bytes: None,
                                 });
-                                if unattended {
-                                    consider_hold(OldestHoldSummary {
-                                        item: item.id.clone(),
-                                        kind: item.kind.as_str().to_string(),
-                                        repo: item.repo.clone(),
-                                        reason: "replan waits for a person".to_string(),
-                                        since: item.created_at,
-                                        age_secs: now_epoch.saturating_sub(item.created_at).max(0),
-                                        waiting_on: "person".to_string(),
-                                        free_bytes: None,
-                                        reservations_bytes: None,
-                                    });
-                                    "waiting:person".to_string()
-                                } else {
-                                    match held_back {
-                                        Some(h) => format!("ready:{}", h.reason),
-                                        None => "ready:eligible".to_string(),
-                                    }
+                            }
+                            format!("held:{r}")
+                        }
+                        ItemState::Waiting => {
+                            if !item.prerequisites.is_empty() {
+                                "waiting:prerequisite".to_string()
+                            } else {
+                                "waiting:other".to_string()
+                            }
+                        }
+                        ItemState::Ready => {
+                            let held_back = hold_by_item.get(item.id.as_str());
+                            // A replan order no planner can or will take up again.
+                            let unattended = matches!(
+                                &item.details,
+                                ItemDetails::Order(od) if od.replan_of.is_some()
+                            ) && held_back.is_none_or(|h| {
+                                matches!(h.reason.as_str(), "no_executor" | "order_unchanged")
+                            });
+                            if unattended {
+                                consider_hold(OldestHoldSummary {
+                                    item: item.id.clone(),
+                                    kind: item.kind.as_str().to_string(),
+                                    repo: item.repo.clone(),
+                                    reason: "replan waits for a person".to_string(),
+                                    since: item.created_at,
+                                    age_secs: now_epoch.saturating_sub(item.created_at).max(0),
+                                    waiting_on: "person".to_string(),
+                                    free_bytes: None,
+                                    reservations_bytes: None,
+                                });
+                                "waiting:person".to_string()
+                            } else {
+                                match held_back {
+                                    Some(h) => format!("ready:{}", h.reason),
+                                    None => "ready:eligible".to_string(),
                                 }
                             }
-                            ItemState::Terminal => unreachable!(),
-                        };
-                        *unfinished_by_reason.entry(reason_key).or_insert(0) += 1;
-                    }
+                        }
+                        ItemState::Terminal => unreachable!(),
+                    };
+                    *unfinished_by_reason.entry(reason_key).or_insert(0) += 1;
                 }
             }
         }
