@@ -53,6 +53,8 @@ if [ -z "$start" ]; then
 elif [ -n "$base" ] && ! git -C "$clone" merge-base --is-ancestor "$base" "$start"; then
   # Repair: continue from the reviewed tip; main moved meanwhile, so rebase onto it.
   rebase_onto=$base
+  [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] ||
+    result outcome held reason "main moved, and $start was not built by one of our builders: it is not rebased without a person"
 fi
 
 if [ -n "$start" ]; then
