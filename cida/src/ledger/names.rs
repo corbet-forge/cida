@@ -44,7 +44,7 @@ pub fn full_repo(repo: &str, forge_url: Option<&str>) -> Result<String, String> 
 }
 
 /// The host of an `http` or `https` address.
-fn forge_host(url: &str) -> Option<String> {
+pub(crate) fn forge_host(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;

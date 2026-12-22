@@ -11,6 +11,7 @@ pub mod cli;
 mod graph;
 pub mod model;
 mod names;
+pub(crate) use names::forge_host;
 mod orders;
 pub mod rules;
 mod stall;
