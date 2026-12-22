@@ -647,7 +647,8 @@ holder of its lease (`--holder`); giving something up (`abandoned`) needs no lea
 does what is said about a slice or an order that nobody holds. A commit said to be `landed` has
 to be on the forge's main (`CIDA_FORGE_URL`); the tip of a verdict has to be kept by a ref: one
 of cida's kept refs, or the forge's main. A build result is never taken here: that is
-`cida hand-in`.
+`cida hand-in`. Exit 1: the forge's main does not hold the commit; 75: the forge could not be
+asked.
 
 A repository is recorded as `<forge host>/<org>/<repo>`; `<org>/<repo>` is completed from
 `CIDA_FORGE_URL`. A person is `<login>@<forge host>` in lower case. An id the ledger gives carries a

@@ -743,7 +743,14 @@ fn an_outcome_names_only_a_commit_that_a_ref_keeps() {
     assert!(err.contains("main does not hold"), "{err}");
     let item = rig.ledger().get(&other).expect("get").expect("slice");
     assert_ne!(item.state, ItemState::Terminal);
-    let (code, err) = landed(&rig.main());
+    // A forge that cannot be read says nothing about the commit: try again. A commit it does
+    // not hold, above, is an answer.
+    let main = rig.main();
+    fs::rename(rig.forge(), rig.root.join("away")).expect("away");
+    let (code, err) = landed(&main);
+    assert_eq!(code, 75, "{err}");
+    fs::rename(rig.root.join("away"), rig.forge()).expect("back");
+    let (code, err) = landed(&main);
     assert_eq!(code, 0, "{err}");
 }
 

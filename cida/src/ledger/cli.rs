@@ -1250,9 +1250,13 @@ fn names_a_kept_commit(ledger: &Ledger, id: &str, outcome: &Outcome) -> Result<(
             );
             Err(1)
         }
+        // Nothing is said about the commit: ask again, as after `take` and `hand-in`.
         Err(why) => {
             eprintln!("cida ledger outcome: {why}");
-            Err(1)
+            Err(match why {
+                keep::NotKept::Unreachable(_) => 75,
+                keep::NotKept::Refused(_) => 1,
+            })
         }
     }
 }
