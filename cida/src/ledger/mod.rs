@@ -6,7 +6,7 @@
 
 mod bounds;
 mod chain;
-pub(crate) use chain::{dropped, path_holder};
+pub(crate) use chain::{dropped, path_holder, worked_on};
 pub mod cli;
 mod graph;
 pub mod model;

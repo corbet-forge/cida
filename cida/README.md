@@ -678,8 +678,8 @@ and starts every ready item that fits until none fits:
 - **A person's commit**: a slice that holds one is never rebased. Where main has moved under it,
   the whole slice is held with that reason and one `executor_refused` event.
 - **Replays are bounded**: from the third replay on, a slice is the next one to land in its
-  repository, whatever it is doing; only the repair of a red main goes before it. Held or given
-  up, its place is free.
+  repository while it is being built, reviewed, checked or landed; only the repair of a red main
+  goes before it. Waiting for a planner, a person or a hold, or given up, its place is free.
 - **A lost commit**: the landing is tried `check_transport_limit` times; then the slice is held
   (`commit_lost`) and nothing is built again by itself.
 - **No answer is no verdict**: a job whose program never ran (systemd did not start it, or

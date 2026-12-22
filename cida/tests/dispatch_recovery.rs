@@ -1265,6 +1265,54 @@ echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RE
     );
 }
 
+/// Replayed three times and then left to a planner nobody configured, a slice holds nothing up:
+/// the others of its repository land.
+#[test]
+fn a_replayed_slice_that_waits_for_a_planner_lets_the_others_land() {
+    let h = H::new("replay-planner");
+    let often = h.slice("o/r");
+    let other = h.slice("o/r");
+    // The other one is built only once the first has been replayed three times and then refused;
+    // from then on every build of the first fails, until it is to be replanned.
+    let build = format!(
+        r#"if [ "$CIDA_ITEM_SLICE_ID" = {} ]; then [ ! -e $R/refused ] || exit 3
+else for i in $(seq 200); do [ -e $R/refused ] && break; sleep 0.05; done; fi
+{PASS}"#,
+        often.id
+    );
+    let landing = format!(
+        r#"if [ "$CIDA_ITEM_SLICE_ID" = {} ]; then
+  echo x >> $R/often; n=$(wc -l < $R/often)
+  if [ $n -le 3 ]; then
+    echo '{{"outcome":"replayed","base_commit":"m'$n'","commit_id":"r'$n'","identical":"no"}}' > "$CIDA_RESULT_FILE"
+  else
+    touch $R/refused; echo '{{"outcome":"refused","refusal":"conflict","reason":"c"}}' > "$CIDA_RESULT_FILE"
+  fi
+  exit 0
+fi
+echo "$CIDA_ITEM_SLICE_ID" >> $R/landed
+echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RESULT_FILE""#,
+        often.id
+    );
+    let c = h.cfg(
+        "retry_wait_secs = 0",
+        &[
+            ("attempt", &build, 30),
+            ("review", LAND, 30),
+            ("check", "true", 30),
+            ("landing", &landing, 30),
+        ],
+    );
+    let st = h.run(&c, 400);
+    let why = h.l().why(&often.id, 9).unwrap().summary;
+    assert!(why.contains("order"), "{why}");
+    assert_eq!(
+        fs::read_to_string(h.p("landed")).unwrap_or_default().trim(),
+        other.id,
+        "{why} {st:?}"
+    );
+}
+
 /// The later of two slices on the same paths starts from the main that holds the earlier one.
 #[test]
 fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {

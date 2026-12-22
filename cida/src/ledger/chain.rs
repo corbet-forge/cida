@@ -1,7 +1,7 @@
 //! A slice and its chain: the attempt, review, check, landing and replan items worked for it.
 
 use crate::ledger::model::{
-    HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Outcome, WorkItem,
+    HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Outcome, SliceDetails, WorkItem,
 };
 use crate::ledger::restored_non_held_state;
 use crate::ledger::store::LedgerState;
@@ -80,14 +80,21 @@ pub fn path_holder<'a>(state: &'a LedgerState, slice: &WorkItem) -> Option<&'a W
             && other.repo == slice.repo
             && other.state != ItemState::Terminal
             && matches!(&other.details, ItemDetails::Slice(sd)
-            if paths_overlap(&mine.paths, &sd.paths)
-                && sd.active_work_id.as_ref().and_then(|id| state.items.get(id)).is_some_and(
-                    |work| {
-                        work.kind != ItemKind::Order
-                            && !matches!(work.state, ItemState::Held | ItemState::Terminal)
-                    },
-                ))
+            if paths_overlap(&mine.paths, &sd.paths) && worked_on(state, sd).is_some())
     })
+}
+
+/// The job a slice is being worked on with: none while it waits for a planner (its active work is
+/// an order), for a person or on a hold.
+pub fn worked_on<'a>(state: &'a LedgerState, slice: &SliceDetails) -> Option<&'a WorkItem> {
+    slice
+        .active_work_id
+        .as_ref()
+        .and_then(|id| state.items.get(id))
+        .filter(|work| {
+            work.kind != ItemKind::Order
+                && !matches!(work.state, ItemState::Held | ItemState::Terminal)
+        })
 }
 
 /// The slice a chain item (attempt, review, check, landing, replan order) works for.

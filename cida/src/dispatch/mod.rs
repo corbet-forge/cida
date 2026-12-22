@@ -32,8 +32,8 @@ use crate::dispatch::holds::{
 use crate::ledger::model::{
     ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, REPLAYS_BEFORE_FIRST,
 };
-use crate::ledger::path_holder;
 use crate::ledger::{measured_peak_for, Ledger};
+use crate::ledger::{path_holder, worked_on};
 use jobs::JobRecord;
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -615,19 +615,22 @@ impl Dispatcher {
                     .or_insert_with(|| item.id.clone());
             }
         }
-        // A slice replayed often enough lands next, whatever it is doing now: nothing else of its
-        // repository lands before it, unless it is held or given up. The oldest, should there be
-        // several.
+        // A slice replayed often enough lands next: nothing else of its repository lands before it,
+        // for as long as all it waits for is on the way to that landing. Once it waits for a
+        // planner, a person or a hold, its place is free. The oldest, should there be several.
         let mut first_in_repo: HashMap<String, (u64, String)> = HashMap::new();
         for slice in state.items.values() {
             let ItemDetails::Slice(sd) = &slice.details else {
                 continue;
             };
-            let held = |id: &String| state.items.get(id).is_some_and(|i| i.hold.is_some());
+            // A hold put while its job runs ends the way there as well.
+            let on_its_way = |work: &WorkItem| {
+                work.hold.is_none() && self.opts.config.executor_for(work.kind).is_some()
+            };
             if sd.replays < REPLAYS_BEFORE_FIRST
                 || slice.state == ItemState::Terminal
                 || slice.hold.is_some()
-                || sd.active_work_id.as_ref().is_some_and(held)
+                || !worked_on(&state, sd).is_some_and(on_its_way)
             {
                 continue;
             }
