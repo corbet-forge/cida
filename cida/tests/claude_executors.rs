@@ -763,6 +763,26 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
     let said = land("1");
     assert!(said.contains("\"conflict\""), "{said}");
 
+    // The repair of a commit a person wrote is not rebased either: it waits for a person.
+    let result = rig.root.join("attempt-result.json");
+    let status = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/attempt.sh"))
+        .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+        .env("CIDA_ITEM_REPO", "org/repo")
+        .env("CIDA_ITEM_ID", "att-2")
+        .env("CIDA_ITEM_ZONE", "private")
+        .env("CIDA_ITEM_START_COMMIT", &tip)
+        .env("CIDA_ITEM_MAY_REWRITE", "0")
+        .env("CIDA_RESULT_FILE", &result)
+        .status()
+        .expect("script");
+    assert!(status.success());
+    let said = fs::read_to_string(&result).expect("result");
+    assert!(
+        said.contains("\"held\"") && said.contains("not rebased without a person"),
+        "{said}"
+    );
+
     // A reviewed commit that is no longer kept is not waited for.
     fs::remove_dir_all(&keep).expect("lose the kept commits");
     let said = land("1");
