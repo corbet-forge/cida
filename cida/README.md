@@ -644,9 +644,10 @@ A lease without `--pid` lives by its renewals only: it holds until it runs out (
 
 `outcome` is for what somebody outside the engine says. What a job came to is taken only from the
 holder of its lease (`--holder`); giving something up (`abandoned`) needs no lease, and neither
-does what is said about a slice or an order that nobody holds. A commit it names (`landed`, the
-tip of a verdict) has to be kept by a ref: one of cida's kept refs, or the forge's main. A build
-result is never taken here: that is `cida hand-in`.
+does what is said about a slice or an order that nobody holds. A commit said to be `landed` has
+to be on the forge's main (`CIDA_FORGE_URL`); the tip of a verdict has to be kept by a ref: one
+of cida's kept refs, or the forge's main. A build result is never taken here: that is
+`cida hand-in`.
 
 A repository is recorded as `<forge host>/<org>/<repo>`; `<org>/<repo>` is completed from
 `CIDA_FORGE_URL`. A person is `<login>@<forge host>` in lower case. An id the ledger gives carries a

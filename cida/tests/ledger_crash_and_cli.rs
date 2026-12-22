@@ -254,14 +254,14 @@ fn reconcile_reclaims_lease_of_real_sigkilled_os_process() {
     );
 }
 
-/// A commit under a ref of cida's kept repository of `name`.
-fn kept_commit(work_root: &std::path::Path, name: &str) -> String {
-    let kept = cida::keep::kept_repository(work_root, name);
-    std::fs::create_dir_all(&kept).expect("kept");
+/// A commit on main of the repository `name` of a forge in `forge`.
+fn landed_commit(forge: &std::path::Path, name: &str) -> String {
+    let repository = forge.join(format!("{name}.git"));
+    std::fs::create_dir_all(&repository).expect("repository");
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")
-            .arg(&kept)
+            .arg(&repository)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -277,7 +277,7 @@ fn kept_commit(work_root: &std::path::Path, name: &str) -> String {
     git(&["init", "-q", "--bare"]);
     let tree = git(&["hash-object", "-w", "-t", "tree", "/dev/null"]);
     let commit = git(&["commit-tree", &tree, "-m", name]);
-    git(&["update-ref", "refs/cida/lane", &commit]);
+    git(&["update-ref", "refs/heads/main", &commit]);
     commit
 }
 
@@ -285,10 +285,11 @@ fn kept_commit(work_root: &std::path::Path, name: &str) -> String {
 fn cli_add_order_add_slice_show_list_why_and_order_guard() {
     let dir = temp_dir("cli-e2e");
     let bin = cida_bin();
-    // What is recorded as landed by hand has to be a commit that a ref keeps.
+    // What is recorded as landed by hand has to be on the forge's main.
     let work_root = dir.join("work");
-    let landed_lib = kept_commit(&work_root, "corbet-forge/cidl");
-    let landed_core = kept_commit(&work_root, "corbet-forge/cida");
+    let forge = dir.join("forge");
+    let landed_lib = landed_commit(&forge, "corbet-forge/cidl");
+    let landed_core = landed_commit(&forge, "corbet-forge/cida");
 
     let run = |args: &[&str]| {
         Command::new(&bin)
@@ -297,6 +298,12 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
             .env("CIDA_LEDGER_DIR", &dir)
             .env("CIDA_WORK_ROOT", &work_root)
             .env("CIDA_FORGE_URL", "https://git.example.org")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.{}/.insteadOf", forge.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", "https://git.example.org/")
             .output()
             .expect("run cida ledger")
     };

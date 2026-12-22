@@ -118,9 +118,21 @@ pub fn is_kept(
             return Ok(true);
         }
     }
-    let Some(forge_url) = forge_url else {
-        return Ok(false);
-    };
+    match forge_url {
+        Some(forge_url) => on_main(work_root, repo, forge_url, commit),
+        None => Ok(false),
+    }
+}
+
+/// Whether the forge's main holds `commit`. A commit that is only kept does not count.
+pub fn on_main(
+    work_root: &Path,
+    repo: &str,
+    forge_url: &str,
+    commit: &str,
+) -> Result<bool, NotKept> {
+    full_id(commit)?;
+    let name = on_forge(repo, forge_url)?;
     let url = format!("{}/{name}.git", forge_url.trim_end_matches('/'));
     let own = Own::new(work_root, "kept")?;
     said(

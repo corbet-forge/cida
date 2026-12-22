@@ -1206,7 +1206,8 @@ fn cmd_supersede(args: &[String]) -> i32 {
 const BUILD_BY_HAND_IN: &str = "a build result comes in by `cida hand-in`, which takes the \
      commit and keeps it";
 
-/// A commit a caller's outcome names has to exist and be kept by a ref. The exit code when not.
+/// A commit a caller's outcome names has to exist: what is said to have landed on the forge's
+/// main, the tip of a verdict kept by a ref. The exit code when not.
 fn names_a_kept_commit(ledger: &Ledger, id: &str, outcome: &Outcome) -> Result<(), i32> {
     let commit = match outcome {
         Outcome::Landed { commit_id } => commit_id,
@@ -1222,11 +1223,23 @@ fn names_a_kept_commit(ledger: &Ledger, id: &str, outcome: &Outcome) -> Result<(
         .ok()
         .filter(|url| !url.trim().is_empty());
     let work_root = keep::default_work_root();
-    match keep::is_kept(&work_root, &item.repo, forge_url.as_deref(), commit) {
+    let found = match (outcome, &forge_url) {
+        (Outcome::Landed { .. }, None) => {
+            eprintln!("cida ledger outcome: CIDA_FORGE_URL must name the forge");
+            return Err(2);
+        }
+        (Outcome::Landed { .. }, Some(url)) => keep::on_main(&work_root, &item.repo, url, commit),
+        _ => keep::is_kept(&work_root, &item.repo, forge_url.as_deref(), commit),
+    };
+    match found {
         Ok(true) => Ok(()),
         Ok(false) => {
+            let missing = match outcome {
+                Outcome::Landed { .. } => "main does not hold",
+                _ => "no ref keeps",
+            };
             eprintln!(
-                "cida ledger outcome: no ref keeps commit '{commit}' of {}",
+                "cida ledger outcome: {missing} commit '{commit}' of {}",
                 item.repo
             );
             Err(1)

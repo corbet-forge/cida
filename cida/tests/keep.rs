@@ -733,7 +733,16 @@ fn an_outcome_names_only_a_commit_that_a_ref_keeps() {
     };
     let (code, err) = landed(&made_up);
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("no ref keeps"), "{err}");
+    assert!(err.contains("main does not hold"), "{err}");
+    // Kept by cida and not on main: it has not landed, and what waits for the slice goes on
+    // waiting.
+    let commit = rig.commit("kept-only");
+    rig.take(&commit).expect("kept");
+    let (code, err) = landed(&commit);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("main does not hold"), "{err}");
+    let item = rig.ledger().get(&other).expect("get").expect("slice");
+    assert_ne!(item.state, ItemState::Terminal);
     let (code, err) = landed(&rig.main());
     assert_eq!(code, 0, "{err}");
 }
