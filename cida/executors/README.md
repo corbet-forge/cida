@@ -1,5 +1,8 @@
 # Executors
 
+A release carries this directory as `cida-executors-v<version>.tar.gz`; unpack it and give
+`cida run --executors executors/engine.toml`.
+
 `engine.toml` and the scripts beside it check a commit and publish it. Needed: `bash`, `git`
 (with commit signing configured for the account the dispatcher runs as, for a replay) and `jq`.
 

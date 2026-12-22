@@ -3,6 +3,7 @@
 #   cida-v<version>-x86_64-unknown-linux-musl       the push queue client (`cida push|main-push|wait`), one static executable (musl, linked by the
 #                                                   toolchain's own rust-lld)
 #   fleet-wait-v<version>-x86_64-unknown-linux-musl the wait-for-a-fact program (`cida wait` under its released name), static the same way
+#   cida-executors-v<version>.tar.gz                the directory executors/ (engine.toml and its scripts)
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
@@ -51,3 +52,8 @@ for name in cida fleet-wait; do
   [ "$(env -i "$out" --version)" = "$name $CIDR_RELEASE_VERSION" ] || { echo "$name --version does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
   if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $out" >&2; exit 1; fi
 done
+
+# The executors `cida run --executors` reads, of the same commit as the program. Order, owner, mode and time are fixed, so that the
+# same commit gives the same bytes.
+tar -C "$work/cida" --sort=name --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --mtime="@$(git -C "$root" log -1 --format=%ct)" \
+  -cf - executors | gzip -n -9 > "$CIDR_RELEASE_DIR/cida-executors-v${CIDR_RELEASE_VERSION}.tar.gz"
