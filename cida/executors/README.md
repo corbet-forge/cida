@@ -90,10 +90,11 @@ When main moved and no longer is part of the checked commit, `landing.sh` publis
 commits of our own builder (`CIDA_ITEM_MAY_REWRITE=1`) without a merge among them it rebases them
 on the new main, keeps the result under `refs/cida/replays/`, and reports
 `outcome = "replayed"` with `base_commit` (the new main), `commit_id` and `identical`
-(`yes` when every commit's author, date and message are what they were and it takes the same
-files from the same content to the same content; a file main changed too goes to review). The rebase signs as the account's git configuration says; an unsigned result is
-refused. Anything else is a `conflict`, and a reviewed commit that is no longer kept is `lost`: it is
-built again from main.
+(`yes` when main has left every file of the change alone since the reviewed base and every
+commit's author, date and message are what they were and it takes the same files from the same
+content to the same content; otherwise the replayed change goes to review). The rebase signs as the account's git configuration says; an unsigned result is
+refused. Anything else is a `conflict`, and a reviewed commit that is no longer kept is `lost`: the
+dispatcher looks a few times and then holds that slice alone for a person.
 
 ## Who may review
 

@@ -750,6 +750,15 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
         let said = land("1");
         assert!(said.contains("\"identical\": \"no\""), "{line}: {said}");
     }
+    // Changed and changed back: the content is what it was, the file was touched all the same.
+    rig.git(&author, &["reset", "-q", "--hard", &base]);
+    write_line(25, "theirs");
+    commit("theirs");
+    write_line(25, "25");
+    commit("back");
+    rig.git(&author, &["push", "-qf", "origin", "HEAD:main"]);
+    let said = land("1");
+    assert!(said.contains("\"identical\": \"no\""), "{said}");
     main_changes(10);
     let said = land("1");
     assert!(said.contains("\"conflict\""), "{said}");

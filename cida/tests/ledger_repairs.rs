@@ -1446,6 +1446,11 @@ fn a_replay_checks_again_or_reviews_again_and_only_our_commits_are_replayed() {
         (was.base_commit.as_str(), was.tip_commit.as_str()),
         ("b0", "c1")
     );
+    let why = l.why(&check.id, 4).unwrap().summary;
+    assert!(
+        why.contains("reviewed as c1, replayed as c2, files untouched"),
+        "{why}"
+    );
 
     let other = slice(&l, "o/other", &[], Some("b0"));
     let mut built = passed("c1");
