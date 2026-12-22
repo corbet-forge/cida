@@ -965,10 +965,30 @@ fn cmd_hold(args: &[String]) -> i32 {
                 0
             } else {
                 println!("held {}: {}", item.id, reason);
+                say_still_running(&ledger, &item.id);
                 0
             }
         }
         Err(e) => report_err(e),
+    }
+}
+
+/// What a stop order does not reach: the jobs below `id` that run right now.
+fn say_still_running(ledger: &Ledger, id: &str) {
+    let Ok(state) = ledger.snapshot() else {
+        return;
+    };
+    for item in state.items.values().filter(|item| {
+        item.state == ItemState::Running
+            && item.kind != ItemKind::Order
+            && (item.slice_id.as_deref() == Some(id) || item.order_id.as_deref() == Some(id))
+    }) {
+        let end = if item.kind == ItemKind::Landing {
+            "it may still publish, and the ledger then says landed"
+        } else {
+            "it ends first"
+        };
+        println!("{} {} is still running: {end}", item.kind.as_str(), item.id);
     }
 }
 

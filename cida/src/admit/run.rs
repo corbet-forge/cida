@@ -19,7 +19,10 @@
 use crate::admit::peaks;
 use crate::admit::probe::{parse_proc_self_cgroup, Probe};
 use crate::admit::reservations::{self, ResState};
-use crate::admit::units::{SystemctlUnits, Units as _};
+use crate::admit::units::{SystemctlUnits, UnitFacts, Units as _};
+
+/// How often `enter` asks `systemctl` about its scope before it gives up.
+const SHOW_TRIES: u32 = 4;
 use crate::admit::Request;
 use crate::admit::{
     cooldown_remaining, decide_with_reserved_and_cooldown, format_json, format_text,
@@ -522,7 +525,7 @@ pub fn enter_scope_with_peak_out(
     // (2) Ask systemctl and stat the cgroup directory.
     let units = SystemctlUnits::new(systemctl.to_string());
     let unit = reservations::unit_for(id);
-    let facts = match units.show(&unit) {
+    let facts = match show_patiently(&units, &unit) {
         Ok(f) => f,
         Err(e) => return refuse(&e),
     };
@@ -643,6 +646,20 @@ pub fn enter_scope_with_peak_out(
 /// Whether `<dir>/memory.high` holds the stop threshold: a number equal to
 /// `stop_kib * 1024` rounded to the page size (any value within 4096 bytes of it).
 /// Absent, `max`, or a different number: not applied.
+/// A `systemctl` that is slow or fails has not answered: it is asked again after a growing wait,
+/// and only then is the job left unstarted.
+fn show_patiently(units: &SystemctlUnits, unit: &str) -> Result<UnitFacts, String> {
+    let mut wait = std::time::Duration::from_secs(1);
+    for _ in 1..SHOW_TRIES {
+        if let Ok(facts) = units.show(unit) {
+            return Ok(facts);
+        }
+        std::thread::sleep(wait);
+        wait *= 2;
+    }
+    units.show(unit)
+}
+
 /// Whether `<dir>/pids.max` parses as exactly `tasks_max`.
 fn pids_max_applied(dir: &Path, tasks_max: u64) -> bool {
     reservations::pids_max(dir) == Some(tasks_max)

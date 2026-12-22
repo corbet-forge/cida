@@ -330,6 +330,7 @@ impl Dispatcher {
                 }
 
                 self.close_lost_leases();
+                self.stop_dropped_work();
 
                 // Periodic reconciliation (recovers externally expired leases / released prereqs).
                 let _ = self.ledger.reconcile(tick_now);
@@ -506,6 +507,30 @@ impl Dispatcher {
                     );
                     self.close_job(&job);
                 }
+            }
+        }
+    }
+
+    /// Builds, reviews and checks of a slice that was given up meanwhile are stopped: nothing
+    /// will use them. A landing runs to its end, because it may publish.
+    fn stop_dropped_work(&mut self) {
+        let unwanted: Vec<String> = self
+            .active_jobs
+            .iter()
+            .filter(|(_, job)| {
+                matches!(
+                    job.kind,
+                    ItemKind::Attempt | ItemKind::Review | ItemKind::Check
+                )
+            })
+            .filter(|(id, _)| {
+                matches!(self.ledger.get(id), Ok(Some(item)) if self.slice_dropped(&item))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in unwanted {
+            if let Some(job) = self.active_jobs.get(&id) {
+                job.kill_flag.store(true, Ordering::Release);
             }
         }
     }
@@ -1512,6 +1537,8 @@ fn spawn_job_watcher(
             }
             Watched::Adopted { record, systemctl } => loop {
                 if kill_flag.load(Ordering::Acquire) && record.exit_code().is_none() {
+                    // A wrapper that is gone writes no status any more: lost, not timed out.
+                    done.lost = !record.wrapper_alive();
                     record.stop(&systemctl);
                     done.exit_code = 137;
                     break;
@@ -1529,7 +1556,9 @@ fn spawn_job_watcher(
                     done.exit_code = code;
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                // Without its wrapper the question goes to `systemctl`, not that often.
+                let pause = if record.wrapper_alive() { 100 } else { 1000 };
+                thread::sleep(Duration::from_millis(pause));
             },
         }
         done.timed_out = timed_out_flag.load(Ordering::Acquire);

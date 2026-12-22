@@ -4,12 +4,17 @@
 //! Each job runs under a small `sh` wrapper that writes its pid when it starts and its exit
 //! status when it ends. A job is therefore identified without being the dispatcher's child.
 
+use crate::admit::units::run_with_timeout;
 use rustix::process::{kill_process_group, Pid, Signal};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const IS_ACTIVE_LIMIT: Duration = Duration::from_secs(10);
+const STOP_LIMIT: Duration = Duration::from_secs(30);
 
 /// `$0` is the exit file, `$1` the pid file, the rest is the job. A pid file that exists means the
 /// start was taken back: the job does not run.
@@ -105,29 +110,51 @@ impl JobRecord {
         Some((pid, group))
     }
 
-    /// Whether the job still runs: its unit, or without systemd its wrapper.
-    pub fn alive(&self, systemctl: &str) -> bool {
+    /// Whether the job's own wrapper process is alive.
+    pub fn wrapper_alive(&self) -> bool {
         self.wrapper().is_some()
-            || (self.scoped
-                && Command::new(systemctl)
-                    .args(["--user", "is-active", "--quiet", &self.unit])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success()))
+    }
+
+    /// Whether the wrapper never ran: it records its pid before anything else.
+    pub fn never_started(&self) -> bool {
+        fs::read_to_string(&self.pid_file).map_or(true, |pid| pid.trim().parse::<u32>().is_err())
+    }
+
+    /// Whether the job still runs: its unit, or without systemd its wrapper. Only a `systemctl`
+    /// that answers says a unit is gone; one that fails or is too slow says nothing.
+    pub fn alive(&self, systemctl: &str) -> bool {
+        if self.wrapper_alive() {
+            return true;
+        }
+        if !self.scoped {
+            return false;
+        }
+        let mut cmd = Command::new(systemctl);
+        cmd.args(["--user", "is-active", "--quiet", &self.unit])
+            .stdin(Stdio::null());
+        // 3: not running; 4: no such unit. Anything else is not an answer.
+        !matches!(
+            run_with_timeout(&mut cmd, IS_ACTIVE_LIMIT),
+            Ok((Some(3 | 4), ..))
+        )
+    }
+
+    /// Stop the unit and whatever is left in it. A slow `systemctl` is not waited for: the stop it
+    /// asked for goes on without it.
+    pub fn stop_unit(&self, systemctl: &str) {
+        if self.scoped {
+            let mut cmd = Command::new(systemctl);
+            cmd.args(["--user", "stop", &self.unit])
+                .stdin(Stdio::null());
+            if let Err(e) = run_with_timeout(&mut cmd, STOP_LIMIT) {
+                eprintln!("cida run: cannot stop {}: {e}", self.unit);
+            }
+        }
     }
 
     /// Stop the job and everything it started.
     pub fn stop(&self, systemctl: &str) {
-        if self.scoped {
-            let _ = Command::new(systemctl)
-                .args(["--user", "stop", &self.unit])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        self.stop_unit(systemctl);
         if let Some((_, group)) = self.wrapper() {
             if let Some(group) = Pid::from_raw(group) {
                 let _ = kill_process_group(group, Signal::KILL);
@@ -172,12 +199,8 @@ pub fn load_all(ledger_dir: &Path) -> Vec<JobRecord> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_claimed_start_never_runs_and_a_started_job_cannot_be_claimed() {
-        let dir = std::env::temp_dir().join(format!("cida-claim-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        let record = JobRecord {
+    fn record(dir: &Path) -> JobRecord {
+        JobRecord {
             item_id: "att-1".into(),
             holder: "h".into(),
             reservation_id: "r".into(),
@@ -188,7 +211,38 @@ mod tests {
             exit_file: dir.join("exit"),
             pid_file: dir.join("pid"),
             started_epoch: 0,
+        }
+    }
+
+    /// Only a `systemctl` that answers says a unit is gone.
+    #[test]
+    fn a_unit_is_gone_only_when_systemctl_says_so() {
+        let dir = std::env::temp_dir().join(format!("cida-alive-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let ask = |code: u8| {
+            let program = dir.join(format!("systemctl-{code}"));
+            fs::write(&program, format!("#!/bin/sh\nexit {code}\n")).expect("script");
+            crate::test_exe::make_executable(&program);
+            let record = JobRecord {
+                scoped: true,
+                ..record(&dir)
+            };
+            record.alive(&program.to_string_lossy())
         };
+        assert!(ask(0), "active");
+        assert!(!ask(3), "not running");
+        assert!(!ask(4), "no such unit");
+        assert!(ask(1), "no answer");
+        assert!(record(&dir).never_started());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_claimed_start_never_runs_and_a_started_job_cannot_be_claimed() {
+        let dir = std::env::temp_dir().join(format!("cida-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let record = record(&dir);
         let ran = dir.join("ran");
         let run = || {
             let argv = record.wrap("touch", &[ran.to_string_lossy().into_owned()]);

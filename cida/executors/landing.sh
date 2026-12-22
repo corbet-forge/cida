@@ -67,6 +67,21 @@ changes() {
   done
 }
 
+# names <log arguments>: the files the commits of a range touch, one per line. -m: merges too.
+names() {
+  local out
+  out=$(git -C "$dir/repo" log -m --no-renames --name-only --format= "$1") || return 1
+  printf '%s\n' "$out" | sed '/^$/d'
+}
+
+# untouched: main has left every file of the change alone since the reviewed base. A file it
+# changed and changed back was touched too.
+untouched() {
+  local ours theirs
+  ours=$(names "$base..$commit") && theirs=$(names "$base..$before") && [ -n "$ours" ] || return 1
+  ! printf '%s\n' "$ours" | grep -qxF -f <(printf '%s\n' "$theirs" | sed '/^$/d')
+}
+
 # Main moved under the reviewed change. Our own builders' commits are replayed on it, without a
 # session, and checked again; anybody else's are never rewritten.
 if [ -n "$before" ] && ! git -C "$dir/repo" merge-base --is-ancestor "$before" "$commit" 2>/dev/null; then
@@ -85,7 +100,8 @@ if [ -n "$before" ] && ! git -C "$dir/repo" merge-base --is-ancestor "$before" "
   git -C "$dir/repo" push -q "$KEEP" "HEAD:refs/cida/replays/$ID-${new:0:16}" >> "$log" 2>&1 ||
     refused transport "cannot keep the replayed $new, see $log"
   identical=no
-  if was=$(changes "$base" "$commit") && now=$(changes "$before" "$new") && [ "$was" = "$now" ]; then
+  if untouched && was=$(changes "$base" "$commit") && now=$(changes "$before" "$new") &&
+    [ "$was" = "$now" ]; then
     identical=yes
   fi
   result outcome replayed base_commit "$before" commit_id "$new" identical "$identical"

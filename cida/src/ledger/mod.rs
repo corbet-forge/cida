@@ -315,6 +315,10 @@ impl Ledger {
             }
         };
 
+        let summary = match replayed_note(&state, item) {
+            Some(note) => format!("{summary}; {note}"),
+            None => summary,
+        };
         Ok(WhyReport {
             id: item.id.clone(),
             kind: item.kind,
@@ -2578,6 +2582,25 @@ fn order_requires_other_maker(state: &LedgerState, order_id: Option<&str>) -> bo
         next = order.order_id.as_deref();
     }
     false
+}
+
+/// A check or landing of a replayed change keeps the verdict of the reviewed one: both ids.
+fn replayed_note(state: &LedgerState, item: &WorkItem) -> Option<String> {
+    let (replayed, review) = match &item.details {
+        ItemDetails::Check(c) if c.replayed_from.is_some() => (&c.commit_id, &c.review_id),
+        ItemDetails::Landing(l) if l.replayed_from.is_some() => (&l.commit_id, &l.review_id),
+        _ => return None,
+    };
+    let reviewed = review
+        .as_deref()
+        .and_then(|id| state.items.get(id))
+        .and_then(|review| match &review.details {
+            ItemDetails::Review(r) => Some(r.tip_commit.clone()),
+            _ => None,
+        })?;
+    Some(format!(
+        "reviewed as {reviewed}, replayed as {replayed}, files untouched"
+    ))
 }
 
 fn item_is_landed(state: &LedgerState, id: &str) -> bool {

@@ -44,13 +44,13 @@ pub trait Units {
     fn kill(&self, unit: &str, signal: Signal) -> Result<(), String>;
 }
 
+/// What a command ended with: its exit status (none when a signal ended it), stdout, stderr.
+type Ended = (Option<i32>, String, String);
+
 /// Run a command with a timeout using only std: spawn, then `try_wait` in a short-sleep loop,
 /// killing the child when the deadline passes. Stdout/stderr are piped and read after exit
 /// (the outputs here are a few lines, far under a pipe buffer, so this cannot deadlock).
-fn run_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> Result<(bool, String, String), String> {
+pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Ended, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -82,7 +82,7 @@ fn run_with_timeout(
     if let Some(mut se) = child.stderr.take() {
         let _ = se.read_to_string(&mut err);
     }
-    Ok((status.success(), out, err))
+    Ok((status.code(), out, err))
 }
 
 /// Parse `systemctl show` output in `Key=Value` form (or `--value` with one key at a time).
@@ -118,8 +118,8 @@ impl SystemctlUnits {
     fn show_one(&self, unit: &str, prop: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.program);
         cmd.args(["--user", "show", unit, "-p", prop, "--value"]);
-        let (ok, out, err) = run_with_timeout(&mut cmd, Duration::from_secs(10))?;
-        if !ok {
+        let (code, out, err) = run_with_timeout(&mut cmd, Duration::from_secs(10))?;
+        if code != Some(0) {
             return Err(format!(
                 "systemctl show {unit} -p {prop} failed: {}",
                 err.trim()
@@ -148,8 +148,8 @@ impl Units for SystemctlUnits {
             "--kill-whom=all",
             unit,
         ]);
-        let (ok, _out, err) = run_with_timeout(&mut cmd, Duration::from_secs(10))?;
-        if ok {
+        let (code, _out, err) = run_with_timeout(&mut cmd, Duration::from_secs(10))?;
+        if code == Some(0) {
             Ok(())
         } else {
             Err(format!("systemctl kill {unit} failed: {}", err.trim()))
@@ -162,6 +162,7 @@ impl Units for SystemctlUnits {
 pub struct FakeUnits {
     pub answers: HashMap<String, UnitFacts>,
     pub fail_show: Option<String>,
+    pub fail_kill: Option<String>,
     pub calls: std::sync::Mutex<Vec<String>>,
     pub kills: std::sync::Mutex<Vec<(String, Signal)>>,
 }
@@ -193,10 +194,15 @@ impl Units for FakeUnits {
         if let Some(e) = &self.fail_show {
             return Err(e.clone());
         }
-        self.answers
+        // As systemd answers for a unit it does not know: inactive, and no error.
+        Ok(self
+            .answers
             .get(unit)
             .cloned()
-            .ok_or_else(|| format!("no such unit {unit}"))
+            .unwrap_or_else(|| UnitFacts {
+                active_state: "inactive".to_string(),
+                ..UnitFacts::default()
+            }))
     }
 
     fn kill(&self, unit: &str, signal: Signal) -> Result<(), String> {
@@ -208,7 +214,10 @@ impl Units for FakeUnits {
             .lock()
             .expect("lock")
             .push((unit.to_string(), signal));
-        Ok(())
+        match &self.fail_kill {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
     }
 }
 
