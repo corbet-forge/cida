@@ -1749,7 +1749,17 @@ fn claimed_before_publish(gate: &Path) -> bool {
     }
 }
 
-fn acquire_dispatch_lock(ledger_dir: &Path) -> Result<File, String> {
+/// The lock of the one dispatcher of a ledger. It is released by name when dropped: closing the
+/// file is not enough, because a child being started shares it until it has replaced itself.
+struct DispatchLock(File);
+
+impl Drop for DispatchLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_dispatch_lock(ledger_dir: &Path) -> Result<DispatchLock, String> {
     fs::create_dir_all(ledger_dir)
         .map_err(|e| format!("cannot create {}: {e}", ledger_dir.display()))?;
     let path = ledger_dir.join("dispatch.lock");
@@ -1766,5 +1776,24 @@ fn acquire_dispatch_lock(ledger_dir: &Path) -> Result<File, String> {
             path.display()
         )
     })?;
-    Ok(file)
+    Ok(DispatchLock(file))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_copy_of_the_lock_file_does_not_keep_the_lock() {
+        let dir = std::env::temp_dir().join(format!("cida-lock-{}", std::process::id()));
+        let lock = acquire_dispatch_lock(&dir).expect("lock");
+        // What a child has between its start and its exec.
+        let shared = lock.0.try_clone().expect("clone");
+        assert!(acquire_dispatch_lock(&dir).is_err());
+        drop(lock);
+        let again = acquire_dispatch_lock(&dir);
+        drop(shared);
+        let _ = fs::remove_dir_all(&dir);
+        again.expect("free once dropped");
+    }
 }
