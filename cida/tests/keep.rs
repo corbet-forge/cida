@@ -804,3 +804,52 @@ fn ssh_is_never_left_asking() {
     let asked = fs::read_to_string(asked).expect("ssh ran");
     assert!(asked.contains("-oBatchMode=yes"), "{asked}");
 }
+
+/// The lease is looked at again in the write that records the result: who lost the piece while
+/// its commit was fetched records nothing, and whoever holds it now hands theirs in.
+#[test]
+fn a_piece_lost_while_its_commit_is_fetched_takes_no_result() {
+    let rig = Rig::new("lost-lease");
+    let slice = rig.slice();
+    let (code, piece, err) = rig.piece(&["--holder", "agent"]);
+    assert_eq!(code, 0, "{err}");
+    let attempt = piece["attempt"].as_str().expect("attempt").to_string();
+    let commit = rig.commit("work");
+
+    // A git that passes the piece on to somebody else when the worker's commit is fetched.
+    let bin = rig.root.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("sh");
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let cida = env!("CARGO_BIN_EXE_cida");
+    let stub = format!(
+        "#!/bin/sh\ncase \"$*\" in *protocol.ext*)\n\
+         '{cida}' ledger release {attempt} --holder agent >/dev/null || exit 1\n\
+         '{cida}' take {attempt} --holder other --zone private >/dev/null || exit 1\n\
+         esac\nexec '{real}' \"$@\"\n"
+    );
+    fs::write(bin.join("git"), stub).expect("git");
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::var("PATH").expect("PATH");
+    let out = Command::new(cida)
+        .args(["hand-in", &slice, "--holder", "agent", "--session", "s1"])
+        .args(["--from", &rig.worker_dir, "--commit", &commit])
+        .env("CIDA_FORGE_URL", &rig.forge_url)
+        .env("CIDA_WORK_ROOT", &rig.work_root)
+        .env("CIDA_LEDGER_DIR", rig.root.join("ledger"))
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .expect("cida");
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("held by other"), "{err}");
+    assert_eq!(rig.lease_of(&attempt).expect("lease").0, "other");
+    assert!(rig.of_kind(ItemKind::Review).is_empty());
+
+    let (code, _, err) = rig.hand_in(&attempt, &commit, "other");
+    assert_eq!(code, 0, "{err}");
+}
