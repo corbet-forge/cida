@@ -862,3 +862,92 @@ fn a_piece_lost_while_its_commit_is_fetched_takes_no_result() {
     let (code, _, err) = rig.hand_in(&attempt, &commit, "other");
     assert_eq!(code, 0, "{err}");
 }
+
+/// `cida take` of the private zone with a git that answers `ls-remote` as `answer` says for
+/// each argument list; the repositories it was asked about.
+fn take_asking(rig: &Rig, answer: &str) -> (i32, String, String, Vec<String>) {
+    let bin = rig.root.join("bin");
+    let asked = rig.root.join("asked");
+    fs::create_dir_all(&bin).expect("bin");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("sh");
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let stub = format!(
+        "#!/bin/sh\ncase \"$*\" in *ls-remote*)\necho \"$*\" >> '{}'\n{answer}\nesac\n\
+         exec '{real}' \"$@\"\n",
+        asked.display()
+    );
+    fs::write(bin.join("git"), stub).expect("git");
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = std::env::var("PATH").expect("PATH");
+    let out = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .args(["take", "--holder", "agent", "--zone", "private"])
+        .env("CIDA_FORGE_URL", &rig.forge_url)
+        .env("CIDA_WORK_ROOT", &rig.work_root)
+        .env("CIDA_LEDGER_DIR", rig.root.join("ledger"))
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .expect("cida");
+    let asked = fs::read_to_string(asked).unwrap_or_default();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        asked.lines().map(str::to_string).collect(),
+    )
+}
+
+/// A forge that hangs costs its time limit once, however many pieces wait. 124 is what the
+/// limit of a git command ends with.
+#[test]
+fn a_forge_that_hangs_is_asked_once() {
+    let rig = Rig::new("hangs");
+    for _ in 0..3 {
+        rig.slice();
+    }
+    let (code, _, err, asked) = take_asking(&rig, "exit 124");
+    assert_eq!(code, 75, "{err}");
+    assert!(err.contains("the forge does not answer"), "{err}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(rig.of_kind(ItemKind::Attempt).is_empty(), "taken");
+}
+
+/// One repository that cannot be read is asked once and holds up no other.
+#[test]
+fn a_repository_that_cannot_be_read_is_asked_once() {
+    let rig = Rig::new("gone");
+    let class = SliceClass {
+        zone: cida::ledger::model::Zone::Private,
+        work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+    };
+    for at in 0..3 {
+        rig.ledger()
+            .add_slice(
+                "org/gone",
+                "add work",
+                None,
+                Some("add a work file"),
+                &[],
+                None,
+                None,
+                class,
+                500 + at,
+            )
+            .expect("slice");
+    }
+    let gone = "case \"$*\" in *org/gone*) exit 128;; esac";
+    let (code, _, err, asked) = take_asking(&rig, gone);
+    assert_eq!(code, 75, "{err}");
+    assert!(err.contains("cannot read org/gone"), "{err}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+
+    rig.slice();
+    fs::remove_file(rig.root.join("asked")).expect("asked");
+    let (code, out, err, asked) = take_asking(&rig, gone);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("repository: org/repo"), "{out}");
+    assert!(err.contains("its pieces were passed over"), "{err}");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+}

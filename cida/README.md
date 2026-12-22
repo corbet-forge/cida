@@ -666,7 +666,8 @@ cida hand-in <slice-id|attempt-id> --holder <name> --from <repository> --commit 
 ```
 
 `take` leases the attempt to the holder (without an id: the oldest one that waits, of the zones
-named) and answers in one go with the repository, the slice's title and brief, tier, zone and
+named; a repository the forge cannot show is asked once and its pieces passed over, and a forge
+that does not answer is not asked a second time) and answers in one go with the repository, the slice's title and brief, tier, zone and
 kind of work, the forge's main to build on, the commit a repair continues from and where it is
 kept, and the review or log that sent it back. The lease lasts an hour unless `--ttl` says
 otherwise; taking the same piece again renews it. Exit 0 taken, 1 refused, 3 nothing waits, 75

@@ -2,6 +2,7 @@
 //! Nobody else needs either; to the forge a commit is just pushed. A worker uses these two
 //! commands and nothing of the ledger.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -58,6 +59,29 @@ fn not_kept(why: NotKept) -> Not {
         NotKept::Unreachable(_) => TRY_AGAIN,
     };
     (code, why.to_string())
+}
+
+/// Why a piece was not taken.
+enum Miss {
+    /// The piece itself.
+    Piece(Not),
+    /// The forge's main of its repository could not be had.
+    Forge(NotKept),
+}
+
+impl From<Not> for Miss {
+    fn from(not: Not) -> Miss {
+        Miss::Piece(not)
+    }
+}
+
+impl From<Miss> for Not {
+    fn from(miss: Miss) -> Not {
+        match miss {
+            Miss::Piece(not) => not,
+            Miss::Forge(why) => not_kept(why),
+        }
+    }
 }
 
 /// The command line of either command: an id, flags with a value, and `--json`.
@@ -205,25 +229,26 @@ impl Taker<'_> {
     }
 
     /// Make this piece the holder's and describe it.
-    fn take(&self, slice: &WorkItem, attempt: Option<&WorkItem>) -> Result<Piece, Not> {
+    fn take(&self, slice: &WorkItem, attempt: Option<&WorkItem>) -> Result<Piece, Miss> {
         let ItemDetails::Slice(sd) = &slice.details else {
-            return Err(refused(format!("{} is not a slice", slice.id)));
+            return Err(refused(format!("{} is not a slice", slice.id)).into());
         };
         let zone = sd.zone.map_or("", Zone::as_str);
         if !self.takes(slice) {
             return Err(refused(format!(
                 "{} is of zone '{zone}', which you did not name",
                 slice.id
-            )));
+            ))
+            .into());
         }
         // Nothing new is begun on a slice that is held or given up. What is built already may
         // still be handed in, as a job of the engine's own ends first.
         if matches!(slice.state, ItemState::Held | ItemState::Terminal) {
-            return Err(refused(not_now(&slice.id, slice)));
+            return Err(refused(not_now(&slice.id, slice)).into());
         }
         // The forge first: no piece is taken and then left without its base.
         let (name, base) =
-            keep::main_of(&self.work_root, &slice.repo, self.forge_url).map_err(not_kept)?;
+            keep::main_of(&self.work_root, &slice.repo, self.forge_url).map_err(Miss::Forge)?;
         let attempt = match attempt {
             Some(attempt) => attempt.clone(),
             None => self
@@ -236,7 +261,7 @@ impl Taker<'_> {
             Some(lease) if attempt.state == ItemState::Running => {
                 if lease.holder != self.holder {
                     let other = &lease.holder;
-                    return Err(refused(format!("{} is leased by {other}", attempt.id)));
+                    return Err(refused(format!("{} is leased by {other}", attempt.id)).into());
                 }
                 // Taken again: renewed, and never shortened.
                 let ttl = self.ttl.max(lease.expires_at - now);
@@ -248,7 +273,7 @@ impl Taker<'_> {
         }
         .map_err(refused)?;
         let ItemDetails::Attempt(made) = &leased.details else {
-            return Err(refused(format!("{} is not an attempt", leased.id)));
+            return Err(refused(format!("{} is not an attempt", leased.id)).into());
         };
         Ok(Piece {
             attempt: leased.id.clone(),
@@ -271,7 +296,8 @@ impl Taker<'_> {
         })
     }
 
-    /// The oldest piece of the taker's zones that nobody holds.
+    /// The oldest piece of the taker's zones that nobody holds. A repository that cannot be
+    /// read is asked once, and a forge that does not answer at all is not asked again.
     fn oldest(&self, state: &LedgerState) -> Result<Piece, Not> {
         let mut waiting: Vec<(&WorkItem, Option<&WorkItem>)> = state
             .items
@@ -283,19 +309,37 @@ impl Taker<'_> {
             })
             .collect();
         waiting.sort_by(|a, b| (a.0.created_at, &a.0.id).cmp(&(b.0.created_at, &b.0.id)));
-        let mut unreachable = None;
+        let mut unread: BTreeMap<&str, String> = BTreeMap::new();
         for (slice, attempt) in waiting {
+            if unread.contains_key(slice.repo.as_str()) {
+                continue;
+            }
             match self.take(slice, attempt) {
-                Ok(piece) => return Ok(piece),
-                Err((TRY_AGAIN, why)) => unreachable = Some(why),
+                Ok(piece) => {
+                    for why in unread.values() {
+                        eprintln!("cida take: {why}; its pieces were passed over");
+                    }
+                    return Ok(piece);
+                }
+                Err(Miss::Forge(NotKept::Unreachable(why))) => {
+                    if why.ends_with(keep::STOPPED) {
+                        let why = format!(
+                            "the forge does not answer, asked once and not again for the other \
+                             pieces: {why}"
+                        );
+                        return Err((TRY_AGAIN, why));
+                    }
+                    unread.insert(&slice.repo, why);
+                }
                 // Somebody was faster, or it cannot be started yet: the next one.
                 Err(_) => {}
             }
         }
-        match unreachable {
-            Some(why) => Err((TRY_AGAIN, why)),
-            None => Err((NOTHING_WAITS, "nothing waits for a worker".to_string())),
+        if unread.is_empty() {
+            return Err((NOTHING_WAITS, "nothing waits for a worker".to_string()));
         }
+        let why: Vec<String> = unread.into_values().collect();
+        Err((TRY_AGAIN, why.join("; ")))
     }
 }
 
@@ -353,7 +397,7 @@ pub fn take_main(args: &[String]) -> i32 {
         .and_then(|state| match &args.id {
             Some(id) => {
                 let (slice, attempt) = work(&state, id).map_err(refused)?;
-                taker.take(slice, attempt)
+                taker.take(slice, attempt).map_err(Not::from)
             }
             None => taker.oldest(&state),
         });

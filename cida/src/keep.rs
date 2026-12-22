@@ -169,6 +169,9 @@ pub fn main_of(work_root: &Path, repo: &str, forge_url: &str) -> Result<(String,
 /// sends over the network together.
 const GIT_LIMIT_SECS: u32 = 300;
 
+/// How the complaint of a command ends that was stopped at its time limit.
+pub(crate) const STOPPED: &str = "git did not finish in time and was stopped";
+
 /// `program` under a time limit, at whose end it and what it started are stopped.
 fn limited(secs: u32, program: &str) -> Command {
     let mut command = Command::new("timeout");
@@ -215,7 +218,7 @@ fn said(command: &mut Command) -> Result<String, String> {
         .map_err(|e| format!("cannot start git: {e}"))?;
     // What `timeout` says when the limit struck.
     if matches!(out.status.code(), Some(124 | 137)) {
-        return Err("git did not finish in time and was stopped".to_string());
+        return Err(STOPPED.to_string());
     }
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
