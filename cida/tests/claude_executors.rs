@@ -1039,7 +1039,7 @@ class H(http.server.BaseHTTPRequestHandler):
             "pending": '{"state":"pending","sha":"abc","total_count":1}',
             "other": '{"state":"success","sha":"def","total_count":1}',
             "nostate": '{"sha":"abc"}',
-            "none": '{"state":"","sha":"abc","total_count":0}',
+            "none": '{"state":"pending","sha":"","total_count":0,"statuses":[]}',
             "private": "",
             "page": "<html>hello</html>",
             "moved": "",

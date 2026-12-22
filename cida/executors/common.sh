@@ -54,12 +54,15 @@ zone_gate() {
 without_logins() {
   local file key value
   mkdir -p "$WORK_ROOT"
-  file=$(mktemp "$WORK_ROOT/gitconfig.XXXXXX")
+  file=$(mktemp "$WORK_ROOT/session-gitconfig.XXXXXX")
   for key in user.name user.email user.signingkey commit.gpgsign gpg.format gpg.program \
     gpg.ssh.program gpg.ssh.allowedsignersfile; do
     value=$(cd "$WORK_ROOT" && git config --get "$key") || continue
     git config --file "$file" "$key" "$value"
   done
+  # One file for all sessions, replaced whole: none are left behind.
+  mv -f "$file" "$WORK_ROOT/session-gitconfig"
+  file=$WORK_ROOT/session-gitconfig
   export GIT_CONFIG_GLOBAL=$file GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
     GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GIT_SSH_COMMAND=/bin/false
   unset GH_TOKEN GITHUB_TOKEN FORGEJO_TOKEN GITEA_TOKEN
@@ -167,13 +170,9 @@ main_ci() {
       return 2 ;;
     *) ci_why="has a CI status answered with HTTP $code"; return 2 ;;
   esac
-  state=$(jq -er --arg sha "$1" 'select(type == "object" and has("state") and .sha == $sha) | .state | strings' \
-    <<< "$body" 2>/dev/null) || {
-    ci_why="has a CI status answer that is not understood"
-    return 2
-  }
-  count=$(jq -r '.total_count // empty' <<< "$body")
-  if [ "$count" = 0 ]; then
+  # For a commit without any status the forge's answer does not name the commit (sha "").
+  if jq -e --arg sha "$1" 'type == "object" and .total_count == 0 and ((.statuses // []) == [])
+    and (.sha == "" or .sha == $sha)' <<< "$body" > /dev/null 2>&1; then
     git -C "$2" cat-file -e "$1^{commit}" 2> /dev/null || {
       ci_why="has no check reported, and its declaration cannot be read"
       return 2
@@ -182,6 +181,11 @@ main_ci() {
     ci_why="declares CI and has no check reported"
     return 2
   fi
+  state=$(jq -er --arg sha "$1" 'select(type == "object" and has("state") and .sha == $sha) | .state | strings' \
+    <<< "$body" 2>/dev/null) || {
+    ci_why="has a CI status answer that is not understood"
+    return 2
+  }
   case $state in
     success) return 0 ;;
     failure | error) ci_why="is red"; return 1 ;;
