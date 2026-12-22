@@ -718,9 +718,9 @@ An operator needs four commands to run and observe the factory:
    cida ledger why <item-id>
    ```
 2. **Run the self-regulating dispatcher loop** with an executors file (the shipped one is
-   [`executors/claude.toml`](executors/README.md)):
+   [`executors/engine.toml`](executors/README.md)):
    ```text
-   cida run --executors cida/executors/claude.toml
+   cida run --executors cida/executors/engine.toml
    ```
 3. **Run the event-driven memory/PSI/TasksMax guard** (normally enabled via [`systemd/cida-guard.service`](systemd/cida-guard.service)):
    ```text
@@ -737,5 +737,5 @@ Heavy `nix` invocations can also be booked through the same admission gate via `
 
 ## Executors
 
-[`executors/claude.toml`](executors/README.md) drives the whole chain with a headless Claude Code
-builder, a configured reviewer and check command, and a fast-forward landing.
+[`executors/engine.toml`](executors/README.md) checks a commit on a fresh checkout and publishes it
+by a fast-forward. cida starts no worker: an attempt and a review wait until somebody does them.

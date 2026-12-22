@@ -21,7 +21,7 @@ Four commands operate the software factory (see [`cida/README.md`](cida/README.m
 
 ```text
 1. cida ledger add-order|add-slice|why ...             # add work orders/slices or ask why any item is waiting or held
-2. cida run --executors cida/executors/claude.toml     # run the self-regulating dispatcher loop (retries, repairs, escalations, holds, faults)
+2. cida run --executors cida/executors/engine.toml     # run the self-regulating dispatcher loop: checks and landings (retries, repairs, escalations, holds, faults)
 3. cida guard                                          # run the event-driven PSI / active-swap / TasksMax guard (systemd/cida-guard.service)
 4. cida status [--json]                                # one fast lock-free screen of items, throughput, holds, faults, CPU, memory and paging
 ```

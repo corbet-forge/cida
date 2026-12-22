@@ -64,16 +64,7 @@ forge_gate() {
   our_forge || result outcome held reason "$CIDA_ITEM_REPO is not on the forge of CIDA_FORGE_URL ($forge_host)"
 }
 
-# Which work may go to a Claude session: the slice's zone, asked before anything starts. Anything
-# else holds the item for a person; it is not a failed attempt.
-zone_gate() {
-  case ${CIDA_ITEM_ZONE:-} in
-    public | private) ;;
-    *) result outcome held reason "zone '${CIDA_ITEM_ZONE:-unset}': only public and private work may go to a Claude session" ;;
-  esac
-}
-
-# without_logins: for a subshell that runs a session or code a session wrote. Git there keeps the
+# without_logins: for a subshell that runs code a worker wrote. Git there keeps the
 # identity and the signing and knows no credential helper, no prompt and no ssh, so that a push or a
 # `git credential` finds no login. It does not stop code that goes and reads the account's files.
 without_logins() {
@@ -85,26 +76,12 @@ without_logins() {
     value=$(cd "$WORK_ROOT" && git config --get "$key") || continue
     git config --file "$file" "$key" "$value"
   done
-  # One file for all sessions, replaced whole: none are left behind.
+  # One file for all jobs, replaced whole: none are left behind.
   mv -f "$file" "$WORK_ROOT/session-gitconfig"
   file=$WORK_ROOT/session-gitconfig
   export GIT_CONFIG_GLOBAL=$file GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
     GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GIT_SSH_COMMAND=/bin/false
   unset GH_TOKEN GITHUB_TOKEN FORGEJO_TOKEN GITEA_TOKEN
-}
-
-# claude_session <dir> <prompt-file> <out.json> <err> <args...>: one new headless session in <dir>.
-# A session started from inside another Claude Code session must not inherit its identity.
-claude_session() {
-  local dir=$1 prompt=$2 out=$3 err=$4
-  shift 4
-  (
-    without_logins
-    cd "$dir"
-    unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT \
-      CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS CLAUDE_EFFORT
-    exec "${CIDA_CLAUDE_CMD:-claude}" -p --output-format json --strict-mcp-config "$@" < "$prompt"
-  ) > "$out" 2> "$err"
 }
 
 # The bare repository that keeps every built commit under refs/cida/ (never a forge).

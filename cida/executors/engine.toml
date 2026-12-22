@@ -1,0 +1,24 @@
+# The executors cida ships: check a commit on a fresh checkout and publish it by a fast-forward of
+# the forge's main. cida starts no worker: an attempt and a review wait until somebody does them.
+#
+#   CIDA_FORGE_URL=<forge base> cida run --executors <this file>
+#
+# See README.md for every variable. {config_dir} is the directory of this file.
+
+[defaults]
+lease_ttl_secs = 120
+lease_renew_secs = 20
+
+[executors.check]
+zones = ["public", "private"]
+command = ["bash", "{config_dir}/check.sh"]
+timeout_secs = 3600
+allowance_mib = 2048
+
+[executors.landing]
+zones = ["public", "private"]
+command = ["bash", "{config_dir}/landing.sh"]
+# Asked before every landing and after one that did not report success: exit 0 contained, 1 not.
+landed = ["bash", "{config_dir}/landed.sh"]
+timeout_secs = 3600
+allowance_mib = 1024
