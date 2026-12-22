@@ -203,13 +203,14 @@ impl Dispatcher {
         }
     }
 
-    /// Whether the slice an item works for was abandoned or replaced.
+    /// Whether the item works for something that is given up and not yet written as ended.
     pub(super) fn being_abandoned(&self, item: &WorkItem) -> bool {
         self.ledger
             .snapshot()
             .is_ok_and(|state| abandoning(&state, item).is_some())
     }
 
+    /// Whether the slice an item works for was abandoned or replaced.
     pub(super) fn slice_dropped(&self, item: &WorkItem) -> bool {
         item.slice_id
             .as_deref()

@@ -1472,10 +1472,15 @@ fn cmd_outcome(args: &[String]) -> i32 {
                             "running": running,
                         }));
                     }
-                    println!(
-                        "{id} given up: `cida run` ends {} first, then it is written as ended",
-                        running.join(", ")
-                    );
+                    let waits = if running.is_empty() {
+                        "asks whether its landing is on main".to_string()
+                    } else {
+                        format!(
+                            "waits for {}: it ends its own jobs, lets a landing finish",
+                            running.join(", ")
+                        )
+                    };
+                    println!("{id} given up: `cida run` {waits}, then writes it as ended");
                     return 0;
                 }
                 Ok(Abandonment::Written(res)) => Ok(*res),

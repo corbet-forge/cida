@@ -1664,55 +1664,179 @@ fn an_abandoned_slice_ends_its_job_before_it_is_written_as_ended() {
     }
 }
 
-/// Given up while a landing runs: one that had published is landed, and said to be; one that had
-/// not is given up.
+/// Gives the slice up as soon as `seen` exists.
+fn abandon_when(h: &H, seen: &str, id: &str) -> std::thread::JoinHandle<Abandonment> {
+    let (ledger, seen, id) = (h.p("ledger"), h.p(seen), id.to_string());
+    std::thread::spawn(move || {
+        for _ in 0..1500 {
+            if seen.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ledger::open(ledger)
+            .request_abandon(&id, "not wanted", "owner", 2)
+            .unwrap()
+    })
+}
+
+const TO_THE_LANDING: [(&str, &str, u64); 3] = [
+    ("attempt", PASS, 30),
+    ("review", LAND, 30),
+    ("check", "true", 30),
+];
+
+fn landing_cfg(h: &H, landing: &str) -> PathBuf {
+    let mut executors = TO_THE_LANDING.to_vec();
+    executors.push(("landing", landing, 600));
+    h.cfg("", &executors)
+}
+
+/// Given up while its landing pushes: the forge goes on taking the push when the client is gone,
+/// so the landing is left to end. The forge here is a `receive-pack` in a session of its own,
+/// with a hook that takes two seconds.
 #[test]
-fn an_abandoned_landing_is_asked_whether_it_published() {
-    for published in [true, false] {
-        let h = H::new("abandon-landing");
+fn a_landing_that_is_pushing_is_not_stopped() {
+    let h = H::new("abandon-push");
+    let s = h.slice("o/r");
+    let root = h.root.display().to_string();
+    let sh = |script: String| {
+        let ok = Command::new("bash")
+            .args(["-ec", &script])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{script}");
+    };
+    sh(format!(
+        "git init -q --bare {root}/forge.git; git init -q -b main {root}/work; \
+         git -C {root}/work -c user.name=t -c user.email=t@example.invalid \
+         commit -q --no-gpg-sign --allow-empty -m one"
+    ));
+    let hook = h.p("forge.git/hooks/pre-receive");
+    fs::write(&hook, format!("#!/bin/sh\ntouch {root}/inhook\nsleep 2\n")).unwrap();
+    test_exe::make_executable(&hook);
+    let landing = r#"GIT_CONFIG_GLOBAL=/dev/null git -C $R/work -c protocol.ext.allow=always push -q "ext::setsid git-receive-pack $R/forge.git" HEAD:refs/heads/main && echo "{\"outcome\":\"landed\",\"commit_id\":\"$CIDA_ITEM_COMMIT_ID\"}" > "$CIDA_RESULT_FILE""#;
+    let c = landing_cfg(&h, landing);
+    h.landed(
+        &c,
+        "git -C $R/forge.git rev-parse -q --verify main >/dev/null",
+    );
+    let abandon = abandon_when(&h, "inhook", &s.id);
+    let st = h.run(&c, 400);
+    assert!(matches!(abandon.join().unwrap(), Abandonment::Noted(_)));
+    // The hook has had its time, whatever became of the client.
+    std::thread::sleep(Duration::from_secs(3));
+    sh(format!(
+        "git -C {root}/forge.git rev-parse -q --verify main"
+    ));
+    let slice = h.l().get(&s.id).unwrap().unwrap();
+    assert!(
+        matches!(slice.outcome, Some(Outcome::Landed { .. })),
+        "{slice:?} {st:?}"
+    );
+    assert_eq!(h.events().matches("landed_after_abandon").count(), 1);
+}
+
+/// A landing that says when it begins to publish is stopped before that and left alone after.
+#[test]
+fn a_landing_that_marks_its_push_is_stopped_only_before_it() {
+    let before = r#": > "$CIDA_PUBLISH_GATE.armed"; sleep 300 & echo $! > $R/child; echo x >> $R/started; wait"#;
+    let after = r#": > "$CIDA_PUBLISH_GATE.armed"; (set -C; echo publish > "$CIDA_PUBLISH_GATE") || exit 1; echo x >> $R/started; sleep 2; touch $R/published; echo "{\"outcome\":\"landed\",\"commit_id\":\"$CIDA_ITEM_COMMIT_ID\"}" > "$CIDA_RESULT_FILE""#;
+    for (name, landing, published) in [("gate-before", before, false), ("gate-after", after, true)]
+    {
+        let h = H::new(name);
         let s = h.slice("o/r");
-        let landing = if published {
-            format!("touch $R/published\n{HANGS}")
-        } else {
-            HANGS.to_string()
-        };
-        let c = h.cfg(
-            "",
-            &[
-                ("attempt", PASS, 30),
-                ("review", LAND, 30),
-                ("check", "true", 30),
-                ("landing", &landing, 600),
-            ],
-        );
+        let c = landing_cfg(&h, landing);
         h.landed(&c, "[ -e $R/published ]");
-        let abandon = {
-            let (ledger, started, id) = (h.p("ledger"), h.p("started"), s.id.clone());
-            std::thread::spawn(move || {
-                for _ in 0..1500 {
-                    if started.exists() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ledger::open(ledger)
-                    .request_abandon(&id, "not wanted", "owner", 2)
-                    .unwrap()
-            })
-        };
+        let abandon = abandon_when(&h, "started", &s.id);
         let st = h.run(&c, 400);
-        assert!(matches!(abandon.join().unwrap(), Abandonment::Noted(_)));
+        abandon.join().unwrap();
         let slice = h.l().get(&s.id).unwrap().unwrap();
         match &slice.outcome {
-            Some(Outcome::Landed { .. }) if published => {
-                assert_eq!(h.events().matches("landed_after_abandon").count(), 1)
+            Some(Outcome::Landed { .. }) if published => {}
+            Some(Outcome::Abandoned { .. }) if !published => {
+                assert!(!process_runs(&fs::read_to_string(h.p("child")).unwrap()));
             }
+            other => panic!("{name}: {other:?} {st:?}"),
+        }
+        assert_eq!(h.n("runs-landing"), 1, "{name}");
+    }
+}
+
+/// A landing that is still open when its slice is given up, its client gone, say: the forge is
+/// asked before the slice is written as ended.
+#[test]
+fn an_open_landing_is_asked_about_before_its_slice_is_written_as_ended() {
+    for published in [true, false] {
+        let h = H::new("abandon-open");
+        let s = h.slice("o/r");
+        let c = h.cfg("", &TO_THE_LANDING);
+        h.run(&c, 100);
+        let ledger = h.l();
+        let open = |kind: ItemKind| {
+            let state = h.l().snapshot().unwrap();
+            state.items.values().any(|i| i.kind == kind)
+        };
+        assert!(open(ItemKind::Landing), "no landing waits");
+        let noted = ledger
+            .request_abandon(&s.id, "not wanted", "owner", 2)
+            .unwrap();
+        assert!(matches!(noted, Abandonment::Noted(_)), "{noted:?}");
+        let c = landing_cfg(&h, "exit 1");
+        h.landed(&c, if published { "true" } else { "false" });
+        let st = h.run(&c, 100);
+        let slice = h.l().get(&s.id).unwrap().unwrap();
+        match &slice.outcome {
+            Some(Outcome::Landed { .. }) if published => {}
             Some(Outcome::Abandoned { .. }) if !published => {}
             other => panic!("published={published}: {other:?} {st:?}"),
         }
-        assert_eq!(h.n("runs-landing"), 1);
-        assert!(!process_runs(&fs::read_to_string(h.p("child")).unwrap()));
+        assert_eq!(h.n("runs-landing"), 0);
     }
+}
+
+/// Held, then given up while its build runs: a run that ends when idle does not leave it "held".
+#[test]
+fn a_run_is_not_idle_while_something_given_up_is_open() {
+    let h = H::new("abandon-idle");
+    let s = h.slice("o/r");
+    let c = h.cfg("", &[("attempt", HANGS, 600)]);
+    let (ledger, started, id) = (h.p("ledger"), h.p("started"), s.id.clone());
+    let abandon = std::thread::spawn(move || {
+        for _ in 0..1500 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ledger = Ledger::open(ledger);
+        ledger.hold(&id, "stop", Some("owner"), None, 2).unwrap();
+        ledger
+            .request_abandon(&id, "not wanted", "owner", 2)
+            .unwrap()
+    });
+    let status = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .args(["run", "--until-idle", "--no-systemd", "--executors"])
+        .arg(&c)
+        .arg("--ledger-dir")
+        .arg(h.p("ledger"))
+        .arg("--state-dir")
+        .arg(h.p("state"))
+        .arg("--proc-root")
+        .arg(h.p("proc"))
+        .arg("--cgroup-root")
+        .arg(h.p("cg"))
+        .status()
+        .unwrap();
+    abandon.join().unwrap();
+    assert!(status.success());
+    let slice = h.l().get(&s.id).unwrap().unwrap();
+    assert!(
+        matches!(slice.outcome, Some(Outcome::Abandoned { .. })),
+        "{slice:?}"
+    );
 }
 
 /// Held while its build runs, and the dispatcher killed in between: the job finishes, its result is

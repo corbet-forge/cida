@@ -184,6 +184,8 @@ pub struct Dispatcher {
     /// Finished jobs whose outcome the ledger could not take yet; nothing starts meanwhile.
     unfinished: Vec<(RunningJob, JobCompletion)>,
     memory: memory::Memory,
+    /// When the forge is asked again about a landing of what is given up, and how often it was.
+    abandon_asks: std::collections::BTreeMap<String, (Instant, u32)>,
     ledger_errors: u32,
     /// Since when memory has been short, for the size watch.
     short_since: Option<Instant>,
@@ -238,6 +240,7 @@ impl Dispatcher {
             stats: DispatchStats::default(),
             short_since: None,
             unfinished: Vec::new(),
+            abandon_asks: Default::default(),
             memory,
             ledger_errors: 0,
             pressure_unknown: false,
@@ -429,6 +432,10 @@ impl Dispatcher {
             return false;
         };
         for item in state.items.values() {
+            // What is given up and not yet written as ended has a pass coming.
+            if item.abandoning.is_some() && item.state != ItemState::Terminal {
+                return false;
+            }
             match item.state {
                 ItemState::Running => return false,
                 // An order waits for its slices to change before its planner runs again.
@@ -514,9 +521,11 @@ impl Dispatcher {
         }
     }
 
-    /// Jobs nothing will use are stopped, with their whole process tree: every job of what was
-    /// given up and is not yet written as ended, and builds, reviews and checks of a slice that was
-    /// replaced or ended meanwhile. A landing of those runs to its end, because it may publish.
+    /// Jobs nothing will use are stopped, with their whole process tree: builds, reviews and
+    /// checks of what was given up and is not yet written as ended, and of a slice that was
+    /// replaced or ended meanwhile. A landing is never stopped, because the forge may still be
+    /// taking its push when the client is gone; only one that says it has not begun to publish
+    /// ([`claimed_before_publish`]) is stopped when it is given up.
     fn stop_unwanted_work(&mut self) {
         let Ok(state) = self.ledger.snapshot() else {
             return;
@@ -525,12 +534,15 @@ impl Dispatcher {
             .active_jobs
             .iter()
             .filter(|(id, job)| {
-                state.items.get(*id).is_some_and(|item| {
-                    abandoning(&state, item).is_some()
-                        || (matches!(
-                            job.kind,
-                            ItemKind::Attempt | ItemKind::Review | ItemKind::Check
-                        ) && self.slice_dropped(item))
+                state.items.get(*id).is_some_and(|item| match job.kind {
+                    ItemKind::Attempt | ItemKind::Review | ItemKind::Check => {
+                        abandoning(&state, item).is_some() || self.slice_dropped(item)
+                    }
+                    ItemKind::Landing => {
+                        abandoning(&state, item).is_some()
+                            && claimed_before_publish(&publish_gate(&job.record.result_file))
+                    }
+                    _ => abandoning(&state, item).is_some(),
                 })
             })
             .map(|(id, _)| id.clone())
@@ -542,26 +554,69 @@ impl Dispatcher {
         }
     }
 
-    /// What was given up while a job of it ran is written as ended once none runs any more.
+    /// What was given up is written as ended once no job of it runs any more, and once the forge
+    /// has said of every landing still open that it did not publish: a landing whose client died
+    /// may have, and one that did is recorded as landed.
     fn finish_abandons(&mut self, now: i64) {
         let Ok(state) = self.ledger.snapshot() else {
             return;
         };
-        for item in state.items.values() {
+        let given_up: Vec<WorkItem> = state
+            .items
+            .values()
+            .filter(|item| item.abandoning.is_some() && item.state != ItemState::Terminal)
+            .filter(|item| {
+                !state
+                    .items
+                    .values()
+                    .any(|it| job_runs(it) && is_under(&state, it, &item.id))
+            })
+            .cloned()
+            .collect();
+        self.abandon_asks
+            .retain(|id, _| given_up.iter().any(|item| item.id == *id));
+        for item in &given_up {
+            if self
+                .abandon_asks
+                .get(&item.id)
+                .is_some_and(|(at, _)| Instant::now() < *at)
+            {
+                continue;
+            }
+            let landings = state.items.values().filter(|it| {
+                it.kind == ItemKind::Landing
+                    && it.state != ItemState::Terminal
+                    && is_under(&state, it, &item.id)
+            });
+            let mut unpublished = true;
+            for landing in landings {
+                match self.published_after_all(landing) {
+                    Ok(finish::Published::No) => {}
+                    // Recorded: the next pass sees what became of the rest.
+                    Ok(finish::Published::Recorded) => unpublished = false,
+                    Ok(finish::Published::Unanswered) | Err(_) => {
+                        unpublished = false;
+                        let asked = self.abandon_asks.get(&item.id).map_or(0, |a| a.1) + 1;
+                        let wait = self.opts.tick_duration() * (1 << asked.min(6));
+                        self.abandon_asks
+                            .insert(item.id.clone(), (Instant::now() + wait, asked));
+                    }
+                }
+                if !unpublished {
+                    break;
+                }
+            }
+            if !unpublished {
+                continue;
+            }
             let Some(request) = &item.abandoning else {
                 continue;
             };
-            let runs = state
-                .items
-                .values()
-                .any(|it| job_runs(it) && is_under(&state, it, &item.id));
-            if item.state == ItemState::Terminal || runs {
-                continue;
-            }
-            if let Err(e) = self
-                .ledger
-                .request_abandon(&item.id, &request.reason, &request.by, now)
-            {
+            let outcome = Outcome::Abandoned {
+                reason: request.reason.clone(),
+                by: request.by.clone(),
+            };
+            if let Err(e) = self.ledger.record_outcome(&item.id, outcome, now) {
                 eprintln!("cida run: cannot write {} as given up: {e}", item.id);
             }
         }
@@ -1426,6 +1481,12 @@ impl Dispatcher {
         };
 
         cmd.env_remove(FORGE_TOKEN).env_remove(FORGE_TOKEN_CMD);
+        if item.kind == ItemKind::Landing {
+            let gate = publish_gate(&record.result_file);
+            let _ = fs::remove_file(&gate);
+            let _ = fs::remove_file(armed(&gate));
+            cmd.env("CIDA_PUBLISH_GATE", gate);
+        }
         let token = self
             .forge_token_cmd
             .as_deref()
@@ -1661,6 +1722,30 @@ fn classify_failure_reason(kind: ItemKind, outcome: &Outcome) -> Option<(String,
             Some((format!("landing:refused:{}", reason.as_str()), log.clone()))
         }
         _ => None,
+    }
+}
+
+/// The file that decides between a landing that is about to publish and a dispatcher that wants
+/// to stop it: whoever creates it first. A landing that takes part says so by the file beside it
+/// ([`armed`]) and creates the gate, exclusively, right before its push; where it cannot, it
+/// publishes nothing. It is told in `CIDA_PUBLISH_GATE`.
+fn publish_gate(result_file: &Path) -> PathBuf {
+    result_file.with_extension("publish")
+}
+
+fn armed(gate: &Path) -> PathBuf {
+    gate.with_extension("publish.armed")
+}
+
+/// Whether the landing of this gate takes part and has not begun to publish: then it never will,
+/// and may be stopped.
+fn claimed_before_publish(gate: &Path) -> bool {
+    if !armed(gate).exists() {
+        return false;
+    }
+    match OpenOptions::new().write(true).create_new(true).open(gate) {
+        Ok(mut file) => std::io::Write::write_all(&mut file, b"stop\n").is_ok(),
+        Err(_) => fs::read_to_string(gate).is_ok_and(|text| text == "stop\n"),
     }
 }
 

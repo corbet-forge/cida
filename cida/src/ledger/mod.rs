@@ -1577,7 +1577,13 @@ impl Ledger {
                 .filter(|it| job_runs(it) && is_under(state, it, id))
                 .map(|it| it.id.clone())
                 .collect();
-            if running.is_empty() || item.state == ItemState::Terminal {
+            // A landing that is still open may have published: the dispatcher asks first.
+            let unasked = state.items.values().any(|it| {
+                it.kind == ItemKind::Landing
+                    && it.state != ItemState::Terminal
+                    && is_under(state, it, id)
+            });
+            if running.is_empty() && !unasked || item.state == ItemState::Terminal {
                 let (patch, result) =
                     apply_outcome_atomic(state, bound, id, outcome.clone(), None, now)?;
                 return Ok((patch, Abandonment::Written(Box::new(result))));
@@ -2221,8 +2227,9 @@ fn apply_outcome_atomic(
                     if can_still_land(&slice) {
                         // Also one that was given up and not yet written as ended.
                         if matches!(slice.outcome, Some(Outcome::Abandoned { .. }))
-                            || slice.abandoning.take().is_some()
+                            || abandoning(&simulated, &slice).is_some()
                         {
+                            slice.abandoning = None;
                             notices.push(Notice {
                                 event: "landed_after_abandon",
                                 slice_id: slice.id.clone(),

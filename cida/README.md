@@ -735,13 +735,17 @@ and starts every ready item that fits until none fits:
   `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).
 - **Hold**: a running job finishes and its result is recorded; nothing new starts. `ledger hold`
   names what still runs.
-- **Abandon**: a job that runs is ended first, with its whole process tree, and only then is the
-  end written. A worker's lease holds no process
-  of cida's and is not waited for. Until then the item is noted as given up (`ledger show`) and
-  nothing of it starts. A landing that had already published is recorded as landed (`landed_after_abandon`). The note
-  is in the ledger, so a restarted dispatcher carries it out; with no dispatcher running, nothing
-  ends the job. A build, review or check of a slice replaced meanwhile is stopped too; its
-  landing runs to its end.
+- **Abandon**: builds, reviews and checks that run are ended first, with their whole process
+  tree, and only then is the end written; until then the item is noted as given up (`ledger show`)
+  and nothing of it starts. A running landing is not ended: the forge may still be taking its push
+  when the client is gone. Where a landing is still open, the forge is asked whether it published
+  before the end is written; one that did is recorded as landed (`landed_after_abandon`). A
+  landing command that says when it begins to publish may be ended before that: it creates
+  `$CIDA_PUBLISH_GATE.armed` at its start and `$CIDA_PUBLISH_GATE` exclusively (`set -C`) right
+  before its push, and publishes nothing where that fails. A worker's lease holds no process of
+  cida's and is not waited for. The note is in the ledger, so a restarted dispatcher carries it
+  out; with no dispatcher running, nothing ends a job. A build, review or check of a slice replaced
+  meanwhile is stopped too; its landing runs to its end.
 - **A person's commit**: a slice that holds one is never rebased. Where main has moved under it,
   the landing is refused as a conflict and a new attempt waits for a worker.
 - **Replays are bounded**: from the third replay on, a slice is the next one to land in its
