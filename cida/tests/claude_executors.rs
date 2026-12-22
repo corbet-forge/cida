@@ -1116,6 +1116,35 @@ fn a_cargo_home_the_commit_brings_is_never_used() {
     );
 }
 
+/// The account's cargo configuration reaches a check, with what it includes by a relative path.
+#[test]
+fn a_check_reads_what_the_account_configuration_includes() {
+    let mut rig = Rig::new("cargo-include");
+    let account = rig.root.join("account/cargo");
+    write(
+        &account.join("config.toml"),
+        "include = [\"../fleet/extra.toml\"]\n",
+    );
+    write(
+        &rig.root.join("account/fleet/extra.toml"),
+        "[alias]\nas-configured = \"metadata --format-version 1 --offline\"\n",
+    );
+    rig.env.push(("CARGO_HOME", account.display().to_string()));
+    for (file, body) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"included\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", ""),
+    ] {
+        rig.push_file(file, body);
+    }
+    rig.set("CIDA_CHECK_CMD", "cargo as-configured > /dev/null");
+    let slice = rig.add_slice();
+    rig.run();
+    rig.assert_landed(&slice);
+}
+
 /// The tested code can write into the cargo home and build output of its check: the next one has
 /// new ones.
 #[test]

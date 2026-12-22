@@ -22,11 +22,22 @@ fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 ||
 transport() { result outcome failed class transport reason "$1"; }
 
 # The tested code can write into its cargo home and build output, so each check has new ones, which
-# go with it. The account's cargo configuration is copied, not shared.
+# go with it. The account's cargo configuration is copied, not shared. A file it includes by a
+# relative path is named by its full one in the copy: from the new home it would not be found.
 account_cargo=${CARGO_HOME:-$HOME/.cargo}
 export CARGO_HOME=$dir/cargo-home CARGO_TARGET_DIR=$dir/target
 mkdir "$CARGO_HOME"
-[ ! -f "$account_cargo/config.toml" ] || cp "$account_cargo/config.toml" "$CARGO_HOME/"
+if [ -f "$account_cargo/config.toml" ]; then
+  jq -Rrs --arg home "$account_cargo" '
+    def full:
+      if startswith("/") then .
+      elif startswith("../") then ($home | sub("/[^/]*$"; "")) + .[2:]
+      else $home + "/" + . end;
+    sub("(?<key>(^|\n)[ \t]*include[ \t]*=[ \t]*)(?<list>\\[[^\\]]*\\]|\"[^\"]*\")";
+      .key + (.list | gsub("\"(?<path>[^\"]*)\""; "\"" + (.path | full) + "\"")))
+  ' "$account_cargo/config.toml" > "$CARGO_HOME/config.toml" ||
+    transport "cannot copy the account's cargo configuration"
+fi
 
 rc=0
 if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
