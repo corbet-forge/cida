@@ -723,8 +723,15 @@ and starts every ready item that fits until none fits:
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
   dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
   `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).
-- **Given up**: a build, review or check of a slice abandoned or replaced meanwhile is stopped; a
-  landing runs to its end, and `ledger hold` names what still runs.
+- **Hold**: a running job finishes and its result is recorded; nothing new starts. `ledger hold`
+  names what still runs.
+- **Abandon**: a job that runs is ended first, with its whole process tree, and only then is the
+  end written. A worker's lease holds no process
+  of cida's and is not waited for. Until then the item is noted as given up (`ledger show`) and
+  nothing of it starts. A landing that had already published is recorded as landed (`landed_after_abandon`). The note
+  is in the ledger, so a restarted dispatcher carries it out; with no dispatcher running, nothing
+  ends the job. A build, review or check of a slice replaced meanwhile is stopped too; its
+  landing runs to its end.
 - **A person's commit**: a slice that holds one is never rebased. Where main has moved under it,
   the landing is refused as a conflict and a new attempt waits for a worker.
 - **Replays are bounded**: from the third replay on, a slice is the next one to land in its

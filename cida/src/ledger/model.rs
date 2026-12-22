@@ -677,6 +677,14 @@ impl ItemDetails {
     }
 }
 
+/// A request to give an item up, noted while a job of it still runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbandonRequest {
+    pub reason: String,
+    pub by: String,
+    pub since: i64,
+}
+
 /// One durable work item in the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
@@ -704,6 +712,10 @@ pub struct WorkItem {
     /// allowances for the same kind of job).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_kib: Option<u64>,
+    /// Given up while a job of it ran: nothing more of it is started, what runs is ended, and
+    /// then the end is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoning: Option<AbandonRequest>,
     pub created_at: i64,
     pub updated_at: i64,
     pub details: ItemDetails,

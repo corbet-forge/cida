@@ -3,7 +3,7 @@
 
 use cida::ledger::model::*;
 use cida::ledger::store::{load_store, log_path, seq_path};
-use cida::ledger::Ledger;
+use cida::ledger::{Abandonment, Ledger};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1697,4 +1697,72 @@ fn a_job_cannot_mark_a_repair() {
     };
     assert_eq!(add(true), Some(2));
     assert_eq!(add(false), Some(0));
+}
+
+#[test]
+fn an_abandoned_order_starts_nothing_more_while_a_job_of_it_still_runs() {
+    let d = dir("abandon-order");
+    let l = Ledger::open(&d);
+    l.add_order("o/r", "t", Some("ord-x"), 1).expect("order");
+    let add = || {
+        l.add_slice(
+            "o/r",
+            "t",
+            Some("ord-x"),
+            None,
+            &[],
+            Some("b0"),
+            None,
+            CLASS,
+            1,
+        )
+        .expect("slice")
+    };
+    let (one, two) = (add(), add());
+    let running = l.commission_attempt(&one.id, 2).expect("attempt");
+    let idle = l.commission_attempt(&two.id, 2).expect("attempt");
+    l.acquire_lease(&running.id, "h", std::process::id(), 600, 2)
+        .expect("lease");
+
+    let noted = l
+        .request_abandon("ord-x", "not wanted", "owner", 3)
+        .expect("abandon");
+    assert_eq!(noted, Abandonment::Noted(vec![running.id.clone()]));
+    assert_ne!(l.get("ord-x").unwrap().unwrap().state, ItemState::Terminal);
+    let refused = l.acquire_lease(&idle.id, "h", std::process::id(), 600, 3);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("given up")),
+        "{refused:?}"
+    );
+
+    l.release_lease(&running.id, "h", 4).expect("release");
+    let written = l
+        .request_abandon("ord-x", "not wanted", "owner", 5)
+        .expect("abandon");
+    assert!(matches!(written, Abandonment::Written(_)), "{written:?}");
+    for item in l.snapshot().unwrap().items.values() {
+        assert_eq!(item.state, ItemState::Terminal, "{item:?}");
+        assert!(item.abandoning.is_none(), "{item:?}");
+    }
+}
+
+/// A worker's lease names no process: nothing of cida's runs, so the end is written at once.
+#[test]
+fn a_workers_lease_is_not_waited_for_when_its_slice_is_given_up() {
+    let d = dir("abandon-worker");
+    let l = Ledger::open(&d);
+    let slice = l
+        .add_slice("o/r", "t", None, None, &[], Some("b0"), None, CLASS, 1)
+        .expect("slice");
+    let taken = l.commission_attempt(&slice.id, 2).expect("attempt");
+    l.acquire_lease(&taken.id, "worker", 0, 600, 2)
+        .expect("lease");
+    let written = l
+        .request_abandon(&slice.id, "not wanted", "owner", 3)
+        .expect("abandon");
+    assert!(matches!(written, Abandonment::Written(_)), "{written:?}");
+    let slice = l.get(&slice.id).unwrap().unwrap();
+    assert_eq!(slice.state, ItemState::Terminal, "{slice:?}");
 }

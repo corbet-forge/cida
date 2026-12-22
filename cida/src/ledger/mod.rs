@@ -6,7 +6,7 @@
 
 mod bounds;
 mod chain;
-pub(crate) use chain::{dropped, path_holder, worked_on};
+pub(crate) use chain::{abandoning, dropped, is_under, path_holder, worked_on};
 pub mod cli;
 mod graph;
 pub mod model;
@@ -20,8 +20,8 @@ pub mod store;
 use crate::admit::reservations::{current_boot_id, now_epoch};
 pub use bounds::{BoundReached, Notice, DEFAULT_REPAIR_BOUND};
 use model::{
-    AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease, LedgerError,
-    NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
+    AbandonRequest, AttemptDetails, HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Lease,
+    LedgerError, NewSliceSpec, OrderBlockers, OrderDetails, Outcome, PrereqStatus, ReconcileReport,
     RefusalReason, ReviewerKind, SliceClass, SliceDetails, SourceTier, WhyReason, WhyReport,
     WorkItem,
 };
@@ -36,6 +36,21 @@ use store::{
     acquire_write_lock, append_patch_locked, apply_patch, compact_locked, load_store, LedgerState,
     StatePatch, DEFAULT_COMPACT_THRESHOLD,
 };
+
+/// Whether a process works on the item. A lease that names none is a worker's: there is nothing
+/// cida could end, and nothing to wait for.
+pub(crate) fn job_runs(item: &WorkItem) -> bool {
+    item.state == ItemState::Running && item.lease.as_ref().is_some_and(|lease| lease.pid != 0)
+}
+
+/// What became of a request to give an item up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Abandonment {
+    /// Nothing of it was running: its end is written.
+    Written(Box<OutcomeResult>),
+    /// These jobs run: it is noted on the item, and `cida run` ends them before it writes the end.
+    Noted(Vec<String>),
+}
 
 /// Result returned by [`Ledger::record_outcome`] and [`Ledger::supersede_slice`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +305,10 @@ impl Ledger {
                 let replanned = orders::replan_target(item)
                     .filter(|id| state.items.get(*id).is_some_and(|s| s.outcome.is_none()));
                 let summary = match &order_blockers {
+                    _ if abandoning(&state, item).is_some() => format!(
+                        "ready: not started, {} is being given up",
+                        abandoning(&state, item).map_or("", |s| s.id.as_str())
+                    ),
                     _ if path_holder(&state, item).is_some() => format!(
                         "ready: waits for slice {}, which works on the same paths",
                         path_holder(&state, item).map_or("", |s| s.id.as_str())
@@ -377,6 +396,7 @@ impl Ledger {
                 outcome: None,
                 successor_ids: Vec::new(),
                 peak_kib: None,
+                abandoning: None,
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Order(OrderDetails {
@@ -577,6 +597,7 @@ impl Ledger {
                 outcome: None,
                 successor_ids: Vec::new(),
                 peak_kib: None,
+                abandoning: None,
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Slice(SliceDetails {
@@ -818,6 +839,7 @@ impl Ledger {
                 outcome: None,
                 successor_ids: Vec::new(),
                 peak_kib: None,
+                abandoning: None,
                 created_at: now,
                 updated_at: now,
                 details: ItemDetails::Attempt(AttemptDetails {
@@ -1389,6 +1411,7 @@ impl Ledger {
                     outcome: None,
                     successor_ids: Vec::new(),
                     peak_kib: None,
+                    abandoning: None,
                     created_at: now,
                     updated_at: now,
                     details: ItemDetails::Slice(SliceDetails {
@@ -1523,6 +1546,54 @@ impl Ledger {
         now: i64,
     ) -> Result<OutcomeResult, LedgerError> {
         self.record_outcome_with_peak(id, outcome, None, now)
+    }
+
+    /// Give `id` up: at once where none of its jobs runs, and otherwise noted on it, so that
+    /// nothing more of it is started and what runs is ended before the end is written.
+    pub fn request_abandon(
+        &self,
+        id: &str,
+        reason: &str,
+        by: &str,
+        now: i64,
+    ) -> Result<Abandonment, LedgerError> {
+        let bound = self.repair_bound;
+        let outcome = Outcome::Abandoned {
+            reason: reason.to_string(),
+            by: by.to_string(),
+        };
+        self.mutate(|state| {
+            let mut item = state
+                .items
+                .get(id)
+                .ok_or_else(|| LedgerError::NotFound(id.to_string()))?
+                .clone();
+            classify_outcome(&item, &outcome)?;
+            let running: Vec<String> = state
+                .items
+                .values()
+                .filter(|it| job_runs(it) && is_under(state, it, id))
+                .map(|it| it.id.clone())
+                .collect();
+            if running.is_empty() || item.state == ItemState::Terminal {
+                let (patch, result) =
+                    apply_outcome_atomic(state, bound, id, outcome.clone(), None, now)?;
+                return Ok((patch, Abandonment::Written(Box::new(result))));
+            }
+            item.abandoning = Some(AbandonRequest {
+                reason: reason.to_string(),
+                by: by.to_string(),
+                since: now,
+            });
+            item.updated_at = now;
+            Ok((
+                StatePatch {
+                    next_id: state.next_id,
+                    upserts: vec![item],
+                },
+                Abandonment::Noted(running),
+            ))
+        })
     }
 
     /// Like [`Ledger::record_outcome`], also storing the job's measured cgroup peak (`peak_kib`)
@@ -2114,6 +2185,9 @@ fn apply_outcome_atomic(
         .filter(|_| existing.state == ItemState::Running);
     let mut item = existing;
     apply_outcome_fields_to_item(&mut item, &outcome, now);
+    if matches!(outcome, Outcome::Abandoned { .. }) {
+        item.abandoning = None;
+    }
     if let Some(pk) = peak_kib.filter(|&k| k > 0) {
         item.peak_kib = Some(item.peak_kib.map_or(pk, |old| old.max(pk)));
         if let ItemDetails::Attempt(a) = &mut item.details {
@@ -2143,7 +2217,10 @@ fn apply_outcome_atomic(
             if let Some(sid) = item.slice_id.clone() {
                 if let Some(mut slice) = simulated.items.get(&sid).cloned() {
                     if can_still_land(&slice) {
-                        if matches!(slice.outcome, Some(Outcome::Abandoned { .. })) {
+                        // Also one that was given up and not yet written as ended.
+                        if matches!(slice.outcome, Some(Outcome::Abandoned { .. }))
+                            || slice.abandoning.take().is_some()
+                        {
                             notices.push(Notice {
                                 event: "landed_after_abandon",
                                 slice_id: slice.id.clone(),

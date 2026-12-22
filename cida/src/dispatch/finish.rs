@@ -10,10 +10,10 @@ use super::probe::{self, Answer};
 use super::{classify_failure_reason, jobs, Dispatcher, JobCompletion, RunningJob};
 use crate::admit::peaks;
 use crate::admit::reservations::{self, now_epoch};
-use crate::ledger::dropped;
 use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
 };
+use crate::ledger::{abandoning, dropped};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -105,7 +105,9 @@ impl Dispatcher {
         };
         match self.ask(&landed, item, &[]) {
             Answer::Yes => {}
-            Answer::Unknown if self.slice_given_up(item) => return Ok(Published::Unanswered),
+            Answer::Unknown if self.slice_given_up(item) || self.being_abandoned(item) => {
+                return Ok(Published::Unanswered)
+            }
             Answer::No | Answer::Unknown => return Ok(Published::No),
         }
         let now = now_epoch();
@@ -202,6 +204,12 @@ impl Dispatcher {
     }
 
     /// Whether the slice an item works for was abandoned or replaced.
+    pub(super) fn being_abandoned(&self, item: &WorkItem) -> bool {
+        self.ledger
+            .snapshot()
+            .is_ok_and(|state| abandoning(&state, item).is_some())
+    }
+
     pub(super) fn slice_dropped(&self, item: &WorkItem) -> bool {
         item.slice_id
             .as_deref()
@@ -292,7 +300,10 @@ impl Dispatcher {
             self.close_job(job);
             return Ok(());
         };
-        if job.kind == ItemKind::Landing && (given_up || done.lost) {
+        // Given up while it ran: a job that did not finish is let go without a verdict.
+        let unwanted = self.being_abandoned(&item);
+        let cut_short = unwanted && done.exit_code != 0;
+        if job.kind == ItemKind::Landing && (given_up || done.lost || cut_short) {
             match self.published_after_all(&item)? {
                 Published::Unanswered => {
                     self.ask_later(job);
@@ -306,12 +317,18 @@ impl Dispatcher {
                     self.close_job(job);
                     return Ok(());
                 }
+                Published::No if unwanted => {
+                    self.release(job);
+                    return Ok(());
+                }
                 Published::No => {}
             }
         }
         // Of a slice that is given up nothing more is wanted: a job of it that was stopped for that,
         // or failed on its own, is only let go. A landing is followed to its end.
-        if job.kind != ItemKind::Landing && done.exit_code != 0 && self.slice_dropped(&item) {
+        if job.kind != ItemKind::Landing
+            && (cut_short || (done.exit_code != 0 && self.slice_dropped(&item)))
+        {
             self.release(job);
             return Ok(());
         }

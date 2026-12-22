@@ -30,7 +30,7 @@ pub fn never_wider(state: &LedgerState, slice_id: &str, zone: Zone) -> Result<()
 }
 
 /// Whether `item` belongs to the order `id`, directly or through the replan orders below it.
-fn is_below(state: &LedgerState, item: &WorkItem, id: &str) -> bool {
+pub(super) fn is_below(state: &LedgerState, item: &WorkItem, id: &str) -> bool {
     let mut next = item.order_id.as_deref();
     for _ in 0..state.items.len() {
         match next {

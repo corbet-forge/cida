@@ -3,6 +3,7 @@
 use crate::ledger::model::{
     HoldCause, HoldRecord, ItemDetails, ItemKind, ItemState, Outcome, SliceDetails, WorkItem,
 };
+use crate::ledger::orders::{is_below, replan_target};
 use crate::ledger::restored_non_held_state;
 use crate::ledger::store::LedgerState;
 use std::collections::BTreeMap;
@@ -150,8 +151,30 @@ pub fn hold_unclassified(
     }
 }
 
-/// Why a ready item may not be started: its slice is held or finished.
+/// Whether `item` is `id` or works for it: a job of that slice or one that replans it, or anything
+/// below that order.
+pub fn is_under(state: &LedgerState, item: &WorkItem, id: &str) -> bool {
+    item.id == id
+        || item.slice_id.as_deref() == Some(id)
+        || replan_target(item) == Some(id)
+        || is_below(state, item, id)
+        || owning_slice(state, item).is_some_and(|s| s.id == id || is_below(state, s, id))
+}
+
+/// The item that was given up, and is not yet written as ended, which `item` works for.
+pub fn abandoning<'a>(state: &'a LedgerState, item: &WorkItem) -> Option<&'a WorkItem> {
+    state.items.values().find(|given_up| {
+        given_up.abandoning.is_some()
+            && given_up.state != ItemState::Terminal
+            && is_under(state, item, &given_up.id)
+    })
+}
+
+/// Why a ready item may not be started: it was given up, or its slice is held or finished.
 pub fn blocked_by_slice(state: &LedgerState, item: &WorkItem) -> Option<String> {
+    if let Some(given_up) = abandoning(state, item) {
+        return Some(format!("{} is being given up", given_up.id));
+    }
     let slice = owning_slice(state, item)?;
     if let Some(outcome) = &slice.outcome {
         return Some(format!("slice {} is {}", slice.id, outcome.label()));
@@ -177,6 +200,7 @@ pub fn abandon(item: &mut WorkItem, reason: String, by: &str, now: i64) {
     item.state = ItemState::Terminal;
     item.lease = None;
     item.hold = None;
+    item.abandoning = None;
     item.outcome = Some(Outcome::Abandoned {
         reason,
         by: by.to_string(),

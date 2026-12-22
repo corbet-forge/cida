@@ -32,8 +32,8 @@ use crate::dispatch::holds::{
 use crate::ledger::model::{
     ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, REPLAYS_BEFORE_FIRST,
 };
+use crate::ledger::{abandoning, is_under, job_runs, path_holder, worked_on};
 use crate::ledger::{measured_peak_for, Ledger};
-use crate::ledger::{path_holder, worked_on};
 use jobs::JobRecord;
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -332,7 +332,8 @@ impl Dispatcher {
                 }
 
                 self.close_lost_leases();
-                self.stop_dropped_work();
+                self.stop_unwanted_work();
+                self.finish_abandons(tick_now);
 
                 // Periodic reconciliation (recovers externally expired leases / released prereqs).
                 let _ = self.ledger.reconcile(tick_now);
@@ -513,26 +514,55 @@ impl Dispatcher {
         }
     }
 
-    /// Builds, reviews and checks of a slice that was given up meanwhile are stopped: nothing
-    /// will use them. A landing runs to its end, because it may publish.
-    fn stop_dropped_work(&mut self) {
+    /// Jobs nothing will use are stopped, with their whole process tree: every job of what was
+    /// given up and is not yet written as ended, and builds, reviews and checks of a slice that was
+    /// replaced or ended meanwhile. A landing of those runs to its end, because it may publish.
+    fn stop_unwanted_work(&mut self) {
+        let Ok(state) = self.ledger.snapshot() else {
+            return;
+        };
         let unwanted: Vec<String> = self
             .active_jobs
             .iter()
-            .filter(|(_, job)| {
-                matches!(
-                    job.kind,
-                    ItemKind::Attempt | ItemKind::Review | ItemKind::Check
-                )
-            })
-            .filter(|(id, _)| {
-                matches!(self.ledger.get(id), Ok(Some(item)) if self.slice_dropped(&item))
+            .filter(|(id, job)| {
+                state.items.get(*id).is_some_and(|item| {
+                    abandoning(&state, item).is_some()
+                        || (matches!(
+                            job.kind,
+                            ItemKind::Attempt | ItemKind::Review | ItemKind::Check
+                        ) && self.slice_dropped(item))
+                })
             })
             .map(|(id, _)| id.clone())
             .collect();
         for id in unwanted {
             if let Some(job) = self.active_jobs.get(&id) {
                 job.kill_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// What was given up while a job of it ran is written as ended once none runs any more.
+    fn finish_abandons(&mut self, now: i64) {
+        let Ok(state) = self.ledger.snapshot() else {
+            return;
+        };
+        for item in state.items.values() {
+            let Some(request) = &item.abandoning else {
+                continue;
+            };
+            let runs = state
+                .items
+                .values()
+                .any(|it| job_runs(it) && is_under(&state, it, &item.id));
+            if item.state == ItemState::Terminal || runs {
+                continue;
+            }
+            if let Err(e) = self
+                .ledger
+                .request_abandon(&item.id, &request.reason, &request.by, now)
+            {
+                eprintln!("cida run: cannot write {} as given up: {e}", item.id);
             }
         }
     }
@@ -630,6 +660,7 @@ impl Dispatcher {
             if sd.replays < REPLAYS_BEFORE_FIRST
                 || slice.state == ItemState::Terminal
                 || slice.hold.is_some()
+                || slice.abandoning.is_some()
                 || !worked_on(&state, sd).is_some_and(on_its_way)
             {
                 continue;
@@ -670,7 +701,7 @@ impl Dispatcher {
         let mut ready_items: Vec<WorkItem> = state
             .items
             .values()
-            .filter(|it| it.state == ItemState::Ready)
+            .filter(|it| it.state == ItemState::Ready && abandoning(&state, it).is_none())
             .cloned()
             .collect();
         ready_items.sort_by(|a, b| {

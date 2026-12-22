@@ -9,7 +9,7 @@ use crate::ledger::model::{
 };
 use crate::ledger::names;
 use crate::ledger::rules::{format_rules_markdown, SUCCESSOR_TABLE};
-use crate::ledger::{current_epoch, default_ledger_dir, Ledger};
+use crate::ledger::{current_epoch, default_ledger_dir, Abandonment, Ledger};
 use std::path::PathBuf;
 
 const USAGE: &str = "\
@@ -413,6 +413,12 @@ fn print_item_human(item: &WorkItem) {
             h.reason,
             h.owner.as_deref().unwrap_or("-"),
             h.since
+        );
+    }
+    if let Some(a) = &item.abandoning {
+        println!(
+            "given up: {} (by={}, since={}), its running jobs end first",
+            a.reason, a.by, a.since
         );
     }
     if let Some(o) = &item.outcome {
@@ -1451,7 +1457,30 @@ fn cmd_outcome(args: &[String]) -> i32 {
     if let Err(code) = names_a_kept_commit(&ledger, &id, &outcome) {
         return code;
     }
-    match ledger.record_reported(&id, holder.as_deref(), outcome, current_epoch()) {
+    let recorded = match &outcome {
+        Outcome::Abandoned { reason, by } => {
+            match ledger.request_abandon(&id, reason, by, current_epoch()) {
+                Ok(Abandonment::Noted(running)) => {
+                    if json {
+                        return print_json(&serde_json::json!({
+                            "item": id,
+                            "abandoning": true,
+                            "running": running,
+                        }));
+                    }
+                    println!(
+                        "{id} given up: `cida run` ends {} first, then it is written as ended",
+                        running.join(", ")
+                    );
+                    return 0;
+                }
+                Ok(Abandonment::Written(res)) => Ok(*res),
+                Err(e) => Err(e),
+            }
+        }
+        _ => ledger.record_reported(&id, holder.as_deref(), outcome, current_epoch()),
+    };
+    match recorded {
         Ok(res) => {
             if json {
                 let doc = serde_json::json!({

@@ -706,6 +706,7 @@ pub fn build_single_successor(
         outcome: None,
         successor_ids: Vec::new(),
         peak_kib: None,
+        abandoning: None,
         created_at: now,
         updated_at: now,
         details,

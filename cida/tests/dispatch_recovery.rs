@@ -8,7 +8,7 @@ use cida::dispatch::config::ExecutorConfig;
 use cida::dispatch::{DispatchOptions, DispatchStats, Dispatcher};
 use cida::ledger::model::*;
 use cida::ledger::store::log_path;
-use cida::ledger::Ledger;
+use cida::ledger::{Abandonment, Ledger};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1608,4 +1608,137 @@ fn a_scoped_job_writes_its_own_pid_and_runs_once() {
         "{pids:?} {st:?}"
     );
     assert_eq!((h.n("runs-attempt"), h.n("runs-review")), (1, 1));
+}
+
+/// Whether the process still runs; a zombie does not.
+fn process_runs(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|stat| {
+        stat.rsplit(") ")
+            .next()
+            .is_some_and(|rest| !rest.starts_with('Z'))
+    })
+}
+
+/// A job that starts a process of its own, says so, and waits.
+const HANGS: &str = r#"sleep 300 & echo $! > $R/child; echo x >> $R/started; wait"#;
+
+/// Given up while its build runs, and the dispatcher killed in between: nothing is written as ended
+/// while the job runs; the next dispatcher ends the whole tree, then writes the end.
+#[test]
+fn an_abandoned_slice_ends_its_job_before_it_is_written_as_ended() {
+    let h = H::new("abandon-kill");
+    let s = h.slice("o/r");
+    let c = h.cfg("", &[("attempt", HANGS, 600), ("review", LAND, 30)]);
+    let mut first = h.bin(&c, 100_000);
+    h.wait("started");
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let cli = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .args(["ledger", "outcome", &s.id, "--outcome", "abandoned"])
+        .args(["--reason", "not wanted", "--by", "owner", "--state-dir"])
+        .arg(h.p("ledger"))
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+    assert!(
+        String::from_utf8_lossy(&cli.stdout).contains("ends"),
+        "{cli:?}"
+    );
+    let child = fs::read_to_string(h.p("child")).unwrap();
+    let noted = h.l().get(&s.id).unwrap().unwrap();
+    assert_ne!(noted.state, ItemState::Terminal);
+    assert!(noted.abandoning.is_some() && process_runs(&child));
+
+    let st = h.run(&c, 200);
+    let slice = h.l().get(&s.id).unwrap().unwrap();
+    assert!(
+        matches!(slice.outcome, Some(Outcome::Abandoned { .. })),
+        "{slice:?} {st:?}"
+    );
+    assert!(!process_runs(&child), "the job's own process still runs");
+    assert_eq!((h.n("runs-attempt"), h.n("runs-review")), (1, 0));
+    let ledger = h.l();
+    for item in ledger.snapshot().unwrap().items.values() {
+        assert_eq!(item.state, ItemState::Terminal, "{item:?}");
+    }
+}
+
+/// Given up while a landing runs: one that had published is landed, and said to be; one that had
+/// not is given up.
+#[test]
+fn an_abandoned_landing_is_asked_whether_it_published() {
+    for published in [true, false] {
+        let h = H::new("abandon-landing");
+        let s = h.slice("o/r");
+        let landing = if published {
+            format!("touch $R/published\n{HANGS}")
+        } else {
+            HANGS.to_string()
+        };
+        let c = h.cfg(
+            "",
+            &[
+                ("attempt", PASS, 30),
+                ("review", LAND, 30),
+                ("check", "true", 30),
+                ("landing", &landing, 600),
+            ],
+        );
+        h.landed(&c, "[ -e $R/published ]");
+        let abandon = {
+            let (ledger, started, id) = (h.p("ledger"), h.p("started"), s.id.clone());
+            std::thread::spawn(move || {
+                for _ in 0..1500 {
+                    if started.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ledger::open(ledger)
+                    .request_abandon(&id, "not wanted", "owner", 2)
+                    .unwrap()
+            })
+        };
+        let st = h.run(&c, 400);
+        assert!(matches!(abandon.join().unwrap(), Abandonment::Noted(_)));
+        let slice = h.l().get(&s.id).unwrap().unwrap();
+        match &slice.outcome {
+            Some(Outcome::Landed { .. }) if published => {
+                assert_eq!(h.events().matches("landed_after_abandon").count(), 1)
+            }
+            Some(Outcome::Abandoned { .. }) if !published => {}
+            other => panic!("published={published}: {other:?} {st:?}"),
+        }
+        assert_eq!(h.n("runs-landing"), 1);
+        assert!(!process_runs(&fs::read_to_string(h.p("child")).unwrap()));
+    }
+}
+
+/// Held while its build runs, and the dispatcher killed in between: the job finishes, its result is
+/// recorded and nothing new starts.
+#[test]
+fn a_held_slice_lets_its_job_finish_and_starts_nothing_new() {
+    let h = H::new("hold-kill");
+    let s = h.slice("o/r");
+    let build = format!("echo x >> $R/started; while [ ! -e $R/go ]; do sleep 0.05; done\n{PASS}");
+    let c = h.cfg("", &[("attempt", &build, 600), ("review", LAND, 30)]);
+    let mut first = h.bin(&c, 100_000);
+    h.wait("started");
+    first.kill().unwrap();
+    first.wait().unwrap();
+    h.l().hold(&s.id, "wait", Some("owner"), None, 2).unwrap();
+    fs::write(h.p("go"), "").unwrap();
+
+    let st = h.run(&c, 100);
+    let ledger = h.l();
+    let state = ledger.snapshot().unwrap();
+    let of = |kind: ItemKind| state.items.values().filter(move |i| i.kind == kind);
+    assert!(
+        of(ItemKind::Attempt).all(|a| matches!(a.outcome, Some(Outcome::Passed { .. }))),
+        "{state:?} {st:?}"
+    );
+    assert!(of(ItemKind::Review).all(|r| r.state == ItemState::Held));
+    assert_eq!(of(ItemKind::Review).count(), 1);
+    assert_eq!((h.n("runs-attempt"), h.n("runs-review")), (1, 0));
 }
