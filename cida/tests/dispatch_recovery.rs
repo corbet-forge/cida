@@ -1200,6 +1200,68 @@ fn a_hold_names_what_still_runs() {
     );
 }
 
+/// A builder that says the whole slice has to wait holds the slice, not only its own run.
+#[test]
+fn a_refusal_for_the_slice_holds_the_slice() {
+    let h = H::new("held-slice");
+    let s = h.slice("o/r");
+    let build = r#"echo '{"outcome":"held","scope":"slice","reason":"a person wrote a commit"}' > "$CIDA_RESULT_FILE""#;
+    let c = h.cfg("", &[("attempt", build, 30)]);
+    h.run(&c, 100);
+    let slice = h.l().get(&s.id).unwrap().unwrap();
+    assert_eq!(slice.state, ItemState::Held);
+    assert_eq!(slice.hold.unwrap().reason, "a person wrote a commit");
+    assert_eq!(h.events().matches("executor_refused").count(), 1);
+}
+
+/// Replayed three times, a slice lands next: the other one, ready meanwhile, waits for it even
+/// while the first is back in review.
+#[test]
+fn after_three_replays_nothing_else_lands_first() {
+    let h = H::new("replay-bound");
+    let often = h.slice("o/r");
+    let other = h.slice("o/r");
+    let build = format!(
+        r#"[ "$CIDA_ITEM_SLICE_ID" = {} ] && for i in $(seq 200); do [ -e $R/thrice ] && break; sleep 0.05; done
+{PASS}"#,
+        other.id
+    );
+    let review = format!(
+        r#"[ "$CIDA_ITEM_SLICE_ID" != {} ] || [ ! -e $R/thrice ] || sleep 3
+{LAND}"#,
+        often.id
+    );
+    let landing = format!(
+        r#"if [ "$CIDA_ITEM_SLICE_ID" = {0} ]; then
+  echo x >> $R/often; n=$(wc -l < $R/often)
+  if [ $n -le 3 ]; then
+    [ $n -lt 3 ] || touch $R/thrice
+    echo '{{"outcome":"replayed","base_commit":"m'$n'","commit_id":"r'$n'","identical":"no"}}' > "$CIDA_RESULT_FILE"
+    exit 0
+  fi
+fi
+echo "$CIDA_ITEM_SLICE_ID" >> $R/landed
+echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RESULT_FILE""#,
+        often.id
+    );
+    let c = h.cfg(
+        "retry_wait_secs = 0",
+        &[
+            ("attempt", &build, 30),
+            ("review", &review, 30),
+            ("check", "true", 30),
+            ("landing", &landing, 30),
+        ],
+    );
+    let st = h.run(&c, 400);
+    let landed = fs::read_to_string(h.p("landed")).unwrap_or_default();
+    assert_eq!(
+        landed.lines().collect::<Vec<_>>(),
+        [often.id.as_str(), other.id.as_str()],
+        "{st:?}"
+    );
+}
+
 /// The later of two slices on the same paths starts from the main that holds the earlier one.
 #[test]
 fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {

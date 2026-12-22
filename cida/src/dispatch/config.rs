@@ -434,6 +434,8 @@ pub struct ResultPayload {
     pub builder_session: Option<String>,
     pub reviewer_session: Option<String>,
     pub reason: Option<String>,
+    /// With `held`: `slice` holds the whole slice, not only the item that reported it.
+    pub scope: Option<String>,
     pub log: Option<String>,
     /// Landing only, with `replayed`: "yes" when every commit's change stayed what it was.
     pub identical: Option<String>,

@@ -53,8 +53,9 @@ if [ -z "$start" ]; then
 elif [ -n "$base" ] && ! git -C "$clone" merge-base --is-ancestor "$base" "$start"; then
   # Repair: continue from the reviewed tip; main moved meanwhile, so rebase onto it.
   rebase_onto=$base
+  # A commit a person made is never rewritten: the slice waits for that person.
   [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] ||
-    result outcome held reason "main moved, and $start was not built by one of our builders: it is not rebased without a person"
+    result outcome held scope slice reason "main moved, and $start was not built by one of our builders: it is not rebased without a person"
 fi
 
 if [ -n "$start" ]; then
@@ -167,6 +168,8 @@ blind -C "$own" -c core.hooksPath=/dev/null fetch -q --no-tags --no-recurse-subm
 if [ -n "$start" ]; then
   new=$(git -C "$own" rev-list --count "$start..$head")
   [ "$new" -gt 0 ] || build_failure "no commit: $words"
+  [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] || git -C "$own" merge-base --is-ancestor "$start" "$head" ||
+    build_failure "the builder rewrote $start, which is not one of our builders' commits"
 fi
 range=$head
 if [ -n "$base" ]; then
