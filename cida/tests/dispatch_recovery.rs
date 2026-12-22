@@ -964,6 +964,20 @@ impl H {
     }
     /// The same, with `first` run before `systemctl` answers.
     fn run_scoped_with(&self, cfg: &Path, ticks: u64, first: &str) -> DispatchStats {
+        let settings = Settings {
+            stop_over_reservation: true,
+            ..Settings::default()
+        };
+        self.run_scoped_as(cfg, ticks, first, settings)
+    }
+    /// The same, with these settings of admission.
+    fn run_scoped_as(
+        &self,
+        cfg: &Path,
+        ticks: u64,
+        first: &str,
+        admit_settings: Settings,
+    ) -> DispatchStats {
         let launcher = self.p("bin/systemd-run");
         let script = r#"#!/usr/bin/env bash
 R=ROOT
@@ -999,10 +1013,7 @@ exec "$@"
             systemctl: manager.display().to_string(),
             current_exe: PathBuf::from(env!("CARGO_BIN_EXE_cida")),
             use_systemd: true,
-            admit_settings: Settings {
-                stop_over_reservation: true,
-                ..Settings::default()
-            },
+            admit_settings,
             until_idle: true,
             max_ticks: Some(ticks),
             tick_override_ms: Some(50),
@@ -1070,6 +1081,41 @@ fn a_job_over_its_size_is_stopped_when_memory_is_short() {
     );
     assert_eq!((h.n("survived"), h.rounds(&s.id)), (0, 1));
     assert_eq!(h.events().matches("stopped_over_size").count(), 1);
+}
+
+/// A check is never stopped for its size, whatever the declaration lists as stoppable.
+#[test]
+fn a_check_over_its_size_is_not_stopped_when_memory_is_short() {
+    let h = H::new("size-check");
+    h.slice("o/r");
+    let check = format!(
+        "{SWAPPING}printf 'MemTotal: 67108864 kB\\nMemAvailable: 1048576 kB\\n' > $R/proc/m; mv $R/proc/m $R/proc/meminfo\nswapping 40\necho survived >> $R/survived"
+    );
+    let c = h.cfg(
+        "pressure_window_secs = 1\npressure_windows = 1",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", &check, 30),
+        ],
+    );
+    let settings = Settings {
+        stop_over_reservation: true,
+        stoppable_classes: ["attempt", "review", "check"].map(String::from).to_vec(),
+        ..Settings::default()
+    };
+    let st = h.run_scoped_as(&c, 200, "", settings);
+    let state = h.l().snapshot().unwrap();
+    assert!(
+        state
+            .items
+            .values()
+            .any(|i| matches!(i.outcome, Some(Outcome::Green))),
+        "{st:?} {}",
+        h.events()
+    );
+    assert_eq!(h.n("survived"), 1);
+    assert_eq!(h.events().matches("stopped_over_size").count(), 0);
 }
 
 /// A `systemctl` that fails once when the job starts is asked again, and the job runs.
