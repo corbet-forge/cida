@@ -716,21 +716,28 @@ impl Dispatcher {
                     }
                     Err(_) => (0, 0, 0.0, None, None),
                 };
+                // cida starts no worker: an attempt and a review wait for one.
+                let (reason, waiting_on) = match item.kind {
+                    ItemKind::Attempt | ItemKind::Review => {
+                        ("waits for a worker", "a worker".to_string())
+                    }
+                    ItemKind::Order => (
+                        "no_executor",
+                        "a person: no planner is configured (executors.order)".to_string(),
+                    ),
+                    kind => ("no_executor", format!("executor:{kind}")),
+                };
                 let _ = self.holds.record_hold(HoldEntry {
                     item: item.id.clone(),
                     kind: item.kind.as_str().to_string(),
                     repo: item.repo.clone(),
-                    reason: "no_executor".to_string(),
+                    reason: reason.to_string(),
                     since: now,
                     recorded_at: now,
                     free_bytes: free_b,
                     reservations_bytes: res_b,
                     requested_bytes: 0,
-                    waiting_on: if item.kind == ItemKind::Order {
-                        "a person: no planner is configured (executors.order)".to_string()
-                    } else {
-                        format!("executor:{}", item.kind)
-                    },
+                    waiting_on,
                     owner: Some(self.opts.holder_prefix.clone()),
                     psi_full_pct: psi,
                     swapout_mib_per_s: sw_out,

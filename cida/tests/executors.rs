@@ -108,6 +108,8 @@ allowance_mib = 1024
 struct Rig {
     root: PathBuf,
     env: Vec<(&'static str, String)>,
+    /// The executors beside the shipped ones.
+    standins: &'static str,
 }
 
 impl Drop for Rig {
@@ -187,7 +189,11 @@ impl Rig {
             ("STANDIN_DIR", s(root.join("standin"))),
             ("STANDIN_MODE", String::new()),
         ];
-        let rig = Rig { root, env };
+        let rig = Rig {
+            root,
+            env,
+            standins: STANDIN_EXECUTORS,
+        };
 
         let forge = rig.root.join("forge/org/repo.git");
         rig.git(
@@ -320,7 +326,7 @@ impl Rig {
         let toml = self.root.join("executors.toml");
         fs::write(
             &toml,
-            format!("{shipped}{STANDIN_EXECUTORS}")
+            format!("{shipped}{}", self.standins)
                 .replace(from, to)
                 .replace("{rig}", self.root.to_str().expect("utf-8 path"))
                 .replace("{config_dir}", dir.to_str().expect("utf-8 path"))
@@ -1037,6 +1043,34 @@ s.serve_forever()
     ]) {
         assert!(line.starts_with(start), "{seen:#?}");
     }
+}
+
+/// The shipped file alone: nobody builds, so the attempt waits, and status says for whom.
+#[test]
+fn without_a_worker_an_attempt_waits_and_status_says_so() {
+    let mut rig = Rig::new("waits");
+    rig.standins = "";
+    let slice = rig.add_slice();
+    rig.run();
+    assert_eq!(rig.items(ItemKind::Attempt)[0].state, ItemState::Ready);
+    assert!(rig.ledger().get(&slice).expect("get").is_some());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cida"))
+        .args(["status", "--ledger-dir"])
+        .arg(rig.root.join("ledger"))
+        .arg("--state-dir")
+        .arg(rig.root.join("state"))
+        .arg("--proc-root")
+        .arg(rig.root.join("proc"))
+        .arg("--cgroup-root")
+        .arg(rig.root.join("cgroup"))
+        .output()
+        .expect("status");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("waiting:worker=1"), "{said}");
+    assert!(said.contains("(waits for a worker,"), "{said}");
+    assert!(said.contains("waiting_on a worker"), "{said}");
+    assert!(!said.contains("executor:attempt"), "{said}");
 }
 
 /// The account has a login for git; the code a check runs finds none.

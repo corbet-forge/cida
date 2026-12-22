@@ -638,6 +638,9 @@ fn collect_engine_status(
                                 "waiting:person".to_string()
                             } else {
                                 match held_back {
+                                    Some(h) if h.reason == "waits for a worker" => {
+                                        "waiting:worker".to_string()
+                                    }
                                     Some(h) => format!("ready:{}", h.reason),
                                     None => "ready:eligible".to_string(),
                                 }
