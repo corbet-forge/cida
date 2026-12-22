@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stands in for systemd-run for a program that a job runs: what would start in a scope of its own
+# stays in the job's scope, so the job's process limit and runaway stop cover it. check.sh puts
+# this first on the PATH of the runner-suite, and only inside a job scope.
+if [ "${1:-}" = --user ] && [[ " $* " == *" --scope "* && " $* " == *" -- "* ]]; then
+  while [ "$1" != -- ]; do shift; done
+  shift
+  exec "$@"
+fi
+echo "systemd-run (inside a job scope): only '--user --scope ... -- <command>' is served" >&2
+exit 1

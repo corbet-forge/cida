@@ -1366,6 +1366,51 @@ fn declared_checks_replace_the_command_and_the_ledger_says_what_ran() {
 }
 
 #[test]
+#[ignore = "starts real systemd user scopes"]
+fn a_scope_the_runner_suite_starts_stays_in_the_jobs_scope() {
+    let mut rig = Rig::new("job-scope");
+    let runner = rig.root.join("bin/stand-in-suite");
+    write(
+        &runner,
+        "#!/usr/bin/env bash\nsystemd-run --user --scope --quiet --collect --expand-environment=no \\\n  \
+         --unit=\"cida-test-suite-$$\" -- cat /proc/self/cgroup > \"$STANDIN_DIR/cgroup\"\n",
+    );
+    test_exe::make_executable(&runner);
+    rig.env
+        .push(("CIDA_RUNNER_SUITE", runner.to_str().expect("path").into()));
+    rig.push_to_forge(".ci/jobs.json", "declare checks");
+    // The checkout takes the commit from the store of kept commits.
+    let keep = rig.root.join("work/keep/org/repo.git");
+    let keep_dir = keep.to_str().expect("path");
+    rig.git(&rig.root, &["init", "-q", "--bare", keep_dir]);
+    let tip = rig.main_tip();
+    rig.git(
+        &rig.forge(),
+        &["push", "-q", keep_dir, &format!("{tip}:refs/cida/test")],
+    );
+    let unit = format!("cida-admit-test-{}", std::process::id());
+    let result = rig.root.join("result.json");
+    let check = Path::new(env!("CARGO_MANIFEST_DIR")).join("executors/check.sh");
+    let status = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .args(["--", "bash"])
+        .arg(check)
+        .envs(rig.env.iter().map(|(k, v)| (*k, v.as_str())))
+        .env("CIDA_ITEM_REPO", "org/repo")
+        .env("CIDA_ITEM_ID", "item-1")
+        .env("CIDA_ITEM_COMMIT_ID", rig.main_tip())
+        .env("CIDA_RESULT_FILE", &result)
+        .status()
+        .expect("systemd-run");
+    assert!(status.success());
+    let said = fs::read_to_string(&result).expect("result");
+    assert!(said.contains("\"green\""), "{said}");
+    let cgroup = fs::read_to_string(rig.root.join("standin/cgroup")).expect("cgroup");
+    assert!(cgroup.contains(&format!("/{unit}.scope")), "{cgroup}");
+}
+
+#[test]
 fn nothing_lands_on_a_red_main() {
     let mut rig = Rig::new("red-main");
     let marker = rig.root.join("asked");

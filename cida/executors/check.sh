@@ -28,7 +28,11 @@ if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
   runner=${CIDA_RUNNER_SUITE:-runner-suite}
   suite="declared CI jobs (.ci), run by ${runner##*/}"
   command -v "$runner" > /dev/null || transport "$REPO declares checks and there is no $runner to run them"
-  RUNNER_SUITE_REPO=$REPO "$runner" "$dir/repo" "$commit" >> "$log" 2>&1 < /dev/null || rc=$?
+  runner=$(command -v "$runner")
+  # The runner-suite starts a scope of its own, which would take the checks out of this job's.
+  runner_path=$PATH
+  grep -q '/cida-admit-[^/]*\.scope' /proc/self/cgroup && runner_path=$here/in-job-scope:$PATH
+  PATH=$runner_path RUNNER_SUITE_REPO=$REPO "$runner" "$dir/repo" "$commit" >> "$log" 2>&1 < /dev/null || rc=$?
   [ "$rc" -le 1 ] || transport "the declared checks could not run (exit $rc), see $log"
 else
   command=${CIDA_CHECK_CMD:-cargo test}

@@ -67,7 +67,9 @@ not recorded as passed. No script waits before reporting a failure: the engine s
 
 A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
-says which of the two ran. A landing publishes exactly the checked commit, and only while main's
+says which of the two ran. Inside a job's scope, a scope the runner program starts with
+`systemd-run --user --scope` stays in the job's (`in-job-scope/`), so the job's process limit and
+runaway stop cover the checks. A landing publishes exactly the checked commit, and only while main's
 own CI lets it: red, pending, no answer, a redirect, another commit's answer, an answer without a
 state, or declared CI with no check reported all wait, are asked again without end with growing
 waits, and say which it is. Where main's commit declares no CI (no `.ci/ccid.toml` or
