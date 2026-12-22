@@ -673,6 +673,10 @@ and starts every ready item that fits until none fits:
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
   dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
   `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).
+- **Given up**: a build, review or check of a slice abandoned or replaced meanwhile is stopped; a
+  landing runs to its end, and `ledger hold` names what still runs.
+- **A lost commit**: the landing is tried `check_transport_limit` times; then the slice is held
+  (`commit_lost`) and nothing is built again by itself.
 - **No answer is no verdict**: a job whose program never ran (systemd did not start it, or
   `enter` could not confirm its scope after four tries) is released and started again after a
   growing wait, with no outcome and no repair round, and one `not_started` event after

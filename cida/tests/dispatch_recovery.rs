@@ -1116,6 +1116,90 @@ fn a_job_that_could_not_be_started_is_not_judged() {
     );
 }
 
+/// A reviewed commit that is gone: looked for three times, then that slice alone waits for a
+/// person, without a paid round, and the other landing of the repository goes on.
+#[test]
+fn a_lost_commit_holds_only_its_slice_after_a_few_tries() {
+    let h = H::new("lost-commit");
+    let lost = h.slice("o/r");
+    let other = h.slice("o/r");
+    let landing = format!(
+        r#"if [ "$CIDA_ITEM_SLICE_ID" = {} ]; then echo x >> $R/lost; echo '{{"outcome":"refused","refusal":"lost","reason":"not kept"}}' > "$CIDA_RESULT_FILE"; else echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RESULT_FILE"; fi"#,
+        lost.id
+    );
+    let c = h.cfg(
+        "retry_wait_secs = 0\ncheck_transport_limit = 3",
+        &[
+            ("attempt", PASS, 30),
+            ("review", LAND, 30),
+            ("check", "true", 30),
+            ("landing", &landing, 30),
+        ],
+    );
+    let st = h.run(&c, 300);
+    assert_eq!(h.n("lost"), 3, "{st:?}");
+    let slice = h.l().get(&lost.id).unwrap().unwrap();
+    assert_eq!(slice.state, ItemState::Held, "{st:?}");
+    assert!(slice.hold.unwrap().reason.contains("not found 3 times"));
+    assert_eq!(h.rounds(&lost.id), 0);
+    let other = h.l().get(&other.id).unwrap().unwrap();
+    assert!(
+        matches!(other.outcome, Some(Outcome::Landed { .. })),
+        "{:?}",
+        other.outcome
+    );
+    assert_eq!(h.events().matches("commit_lost").count(), 1);
+}
+
+/// Abandoned while its build runs: the build is stopped, and the ledger says abandoned.
+#[test]
+fn a_build_of_a_slice_abandoned_meanwhile_is_stopped() {
+    let h = H::new("drop-running");
+    let s = h.slice("o/r");
+    let build = format!(
+        "{} ledger outcome {} --outcome abandoned --reason no --by owner >> $R/said\nsleep 30\necho finished >> $R/finished",
+        env!("CARGO_BIN_EXE_cida"),
+        s.id
+    );
+    let c = h.cfg("", &[("attempt", &build, 60)]);
+    let started = Instant::now();
+    h.run(&c, 200);
+    assert!(started.elapsed() < Duration::from_secs(25));
+    assert_eq!(h.n("finished"), 0);
+    let state = h.l().snapshot().unwrap();
+    assert!(
+        state
+            .items
+            .values()
+            .all(|i| matches!(i.outcome, Some(Outcome::Abandoned { .. }))),
+        "{:?}",
+        state
+            .items
+            .values()
+            .map(|i| (&i.id, i.state))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A hold placed while a build runs says that the build ends first.
+#[test]
+fn a_hold_names_what_still_runs() {
+    let h = H::new("hold-running");
+    let s = h.slice("o/r");
+    let build = format!(
+        "{} ledger hold {} --reason late > $R/said\n{PASS}",
+        env!("CARGO_BIN_EXE_cida"),
+        s.id
+    );
+    let c = h.cfg("", &[("attempt", &build, 30)]);
+    h.run(&c, 100);
+    let said = fs::read_to_string(h.p("said")).unwrap();
+    assert!(
+        said.contains("is still running: it ends first") && said.contains("attempt att-"),
+        "{said}"
+    );
+}
+
 /// The later of two slices on the same paths starts from the main that holds the earlier one.
 #[test]
 fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {

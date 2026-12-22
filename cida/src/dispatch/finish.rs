@@ -200,6 +200,42 @@ impl Dispatcher {
         }
     }
 
+    /// Whether the slice an item works for was abandoned or replaced.
+    pub(super) fn slice_dropped(&self, item: &WorkItem) -> bool {
+        item.slice_id
+            .as_deref()
+            .and_then(|id| self.ledger.get(id).ok().flatten())
+            .is_some_and(|slice| dropped(&slice).is_some())
+    }
+
+    /// The reviewed commit is no longer kept. It is looked for a few times (what keeps it may be
+    /// away for a moment); then this slice, and only this one, waits for a person.
+    fn commit_lost(&mut self, job: &RunningJob, item: &WorkItem, log: &str) {
+        let now = now_epoch();
+        self.release(job);
+        let d = &self.opts.config.defaults;
+        let (limit, base, max) = (
+            d.check_transport_limit,
+            d.retry_wait_secs,
+            d.retry_wait_max_secs,
+        );
+        let streak = self.memory.wait(&item.id, &item.id, base, max, now);
+        if streak >= limit {
+            self.memory.waits.remove(&item.id);
+            let slice = item.slice_id.as_deref().unwrap_or(&item.id);
+            let why = format!("its reviewed commit was not found {streak} times: {log}");
+            match self.ledger.hold(slice, &why, Some("cida-run"), None, now) {
+                Ok(_) => {
+                    self.stats.faults += 1;
+                    let fault = event("commit_lost", slice, job.kind, &job.repo, &why, now);
+                    self.emit_fault(&fault);
+                }
+                Err(e) => eprintln!("cida run: cannot hold {slice}: {e}"),
+            }
+        }
+        self.memory.save(&self.opts.ledger_dir);
+    }
+
     /// Record that a run ended without a result.
     pub(super) fn lose(&mut self, item: &WorkItem, holder: &str) -> Result<(), NotStored> {
         let now = now_epoch();
@@ -271,6 +307,12 @@ impl Dispatcher {
                 }
                 Published::No => {}
             }
+        }
+        // Of a slice that is given up nothing more is wanted: a job of it that was stopped for that,
+        // or failed on its own, is only let go. A landing is followed to its end.
+        if job.kind != ItemKind::Landing && done.exit_code != 0 && self.slice_dropped(&item) {
+            self.release(job);
+            return Ok(());
         }
         if job.record.never_started() {
             self.not_started(job, &item, done);
@@ -356,6 +398,17 @@ impl Dispatcher {
         let Some(outcome) = self.verified(job, &item, &exec, outcome) else {
             return Err(NotStored);
         };
+        if let (
+            ItemKind::Landing,
+            Outcome::Refused {
+                reason: RefusalReason::Lost,
+                log,
+            },
+        ) = (job.kind, &outcome)
+        {
+            self.commit_lost(job, &item, log);
+            return Ok(());
+        }
         if let (ItemKind::Check, Some(suite)) = (job.kind, payload.and_then(|p| p.suite.as_ref())) {
             if let Err(e) = self.ledger.set_check_suite(&id, suite, now_epoch()) {
                 eprintln!("cida run: cannot record the suite of {id}: {e}");
