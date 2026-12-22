@@ -29,7 +29,9 @@ use crate::dispatch::config::{expand_command, item_env_vars, ExecutorConfig, Kin
 use crate::dispatch::holds::{
     EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, ReasonClassTracker, SelfCheckTracker,
 };
-use crate::ledger::model::{ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem};
+use crate::ledger::model::{
+    ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, REPLAYS_BEFORE_FIRST,
+};
 use crate::ledger::path_holder;
 use crate::ledger::{measured_peak_for, Ledger};
 use jobs::JobRecord;
@@ -613,6 +615,31 @@ impl Dispatcher {
                     .or_insert_with(|| item.id.clone());
             }
         }
+        // A slice replayed often enough lands next, whatever it is doing now: nothing else of its
+        // repository lands before it, unless it is held or given up. The oldest, should there be
+        // several.
+        let mut first_in_repo: HashMap<String, (u64, String)> = HashMap::new();
+        for slice in state.items.values() {
+            let ItemDetails::Slice(sd) = &slice.details else {
+                continue;
+            };
+            let held = |id: &String| state.items.get(id).is_some_and(|i| i.hold.is_some());
+            if sd.replays < REPLAYS_BEFORE_FIRST
+                || slice.state == ItemState::Terminal
+                || slice.hold.is_some()
+                || sd.active_work_id.as_ref().is_some_and(held)
+            {
+                continue;
+            }
+            let age = slice_age(&slice.id);
+            let first = first_in_repo
+                .entry(slice.repo.clone())
+                .or_insert_with(|| age.clone());
+            if age < *first {
+                *first = age;
+            }
+        }
+
         // A replayed change keeps its repository's main until it has landed: anything else that
         // landed now would only move main under it again. The oldest one, should there be two.
         let mut replaying: HashMap<String, (u64, String)> = HashMap::new();
@@ -628,8 +655,7 @@ impl Dispatcher {
             let Some(slice) = &item.slice_id else {
                 continue;
             };
-            let number = slice.rsplit('-').next().and_then(|n| n.parse().ok());
-            let age = (number.unwrap_or(u64::MAX), slice.clone());
+            let age = slice_age(slice);
             let first = replaying
                 .entry(item.repo.clone())
                 .or_insert_with(|| age.clone());
@@ -747,8 +773,9 @@ impl Dispatcher {
                         .map(|s| &s.details),
                     Some(ItemDetails::Slice(sd)) if sd.repairs.is_some()
                 );
-                let other_replay = replaying
+                let other_replay = first_in_repo
                     .get(&item.repo)
+                    .or_else(|| replaying.get(&item.repo))
                     .map(|(_, slice)| slice)
                     .filter(|&slice| !repair && Some(slice) != item.slice_id.as_ref());
                 if let Some(holder_item) = running_landings.get(&item.repo).or(other_replay) {
@@ -1564,6 +1591,12 @@ fn spawn_job_watcher(
         done.timed_out = timed_out_flag.load(Ordering::Acquire);
         let _ = tx.send(done);
     })
+}
+
+/// The number in a slice's id, which orders slices by age, and the id.
+fn slice_age(slice: &str) -> (u64, String) {
+    let number = slice.rsplit('-').next().and_then(|n| n.parse().ok());
+    (number.unwrap_or(u64::MAX), slice.to_string())
 }
 
 fn classify_failure_reason(kind: ItemKind, outcome: &Outcome) -> Option<(String, String)> {

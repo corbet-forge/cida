@@ -572,6 +572,7 @@ impl Ledger {
                     superseded_by: Vec::new(),
                     paths,
                     may_rewrite: false,
+                    replays: 0,
                     repairs: repairs.map(str::to_string),
                     landed_commit: None,
                     repair_rounds: 0,
@@ -1382,6 +1383,7 @@ impl Ledger {
                         // Left empty, they are taken from the slice that is replaced.
                         paths: Vec::new(),
                         may_rewrite: false,
+                        replays: 0,
                         repairs: None,
                         landed_commit: None,
                         repair_rounds: 0,
@@ -2173,6 +2175,7 @@ fn apply_outcome_atomic(
             if let ItemDetails::Slice(sd) = &mut slice.details {
                 sd.latest_commit = Some(commit_id.clone());
                 sd.latest_ref = None;
+                sd.replays = sd.replays.saturating_add(1);
             }
             slice.updated_at = now;
             simulated.items.insert(slice.id.clone(), slice.clone());

@@ -457,6 +457,9 @@ pub struct SliceClass {
     pub work_kind: WorkKind,
 }
 
+/// Replays after which a slice is the next one to land in its repository.
+pub const REPLAYS_BEFORE_FIRST: u32 = 3;
+
 /// Details specific to a `Slice` item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceDetails {
@@ -482,6 +485,10 @@ pub struct SliceDetails {
     /// main. Anybody else's commits are never rewritten.
     #[serde(default)]
     pub may_rewrite: bool,
+    /// How often its change was replayed because main had moved. From [`REPLAYS_BEFORE_FIRST`]
+    /// on it lands first in its repository.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replays: u32,
     /// The red commit of the main branch this slice repairs: it alone may land on that commit.
     /// Set by a person when the slice is added; no replacement and no replan carries it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -878,3 +885,7 @@ impl fmt::Display for LedgerError {
 }
 
 impl std::error::Error for LedgerError {}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
