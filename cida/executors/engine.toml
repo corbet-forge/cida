@@ -1,5 +1,6 @@
 # The executors cida ships: check a commit on a fresh checkout and publish it by a fast-forward of
-# the forge's main. cida starts no worker: an attempt and a review wait until somebody does them.
+# the forge's main. cida starts no worker: an attempt and a review wait until somebody does them,
+# and a worker's commit comes in by `cida hand-in`.
 #
 #   CIDA_FORGE_URL=<forge base> cida run --executors <this file>
 #

@@ -770,7 +770,9 @@ fn cmd_start_slice(args: &[String]) -> i32 {
 fn cmd_lease(args: &[String]) -> i32 {
     let mut item_id = None;
     let mut holder = None;
-    let mut pid = std::process::id();
+    // This process is gone as soon as it has answered: a lease of its own would be taken back at
+    // once. Without --pid the lease holds until it runs out.
+    let mut pid = 0;
     let mut ttl = 300i64;
     let mut state_dir = None;
     let mut json = false;

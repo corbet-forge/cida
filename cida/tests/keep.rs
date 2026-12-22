@@ -1,7 +1,10 @@
-//! `cida::keep`: what of a worker's repository comes into the kept commits, against a local bare
+//! `cida::keep`: what of a worker's repository comes into the kept commits, and the two commands
+//! of our own workers on top of it, `cida brief` and `cida hand-in`, against a local bare
 //! repository as the forge.
 
 use cida::keep::{keep, kept_repository, Kept, NotKept, Offer};
+use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, SliceClass, WorkItem};
+use cida::ledger::Ledger;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -312,4 +315,151 @@ fn main_and_the_forge_are_asked_first() {
         }),
         "is not on the forge",
     );
+}
+
+/// The commands of our own workers, on a ledger of the rig's own.
+impl Rig {
+    fn ledger(&self) -> Ledger {
+        Ledger::open(self.root.join("ledger"))
+    }
+
+    fn slice(&self) -> String {
+        let class = SliceClass {
+            zone: cida::ledger::model::Zone::Private,
+            work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+        };
+        let added = self.ledger().add_slice(
+            "org/repo",
+            "add work",
+            None,
+            Some("add a work file"),
+            &[],
+            None,
+            None,
+            class,
+            1000,
+        );
+        added.expect("slice").id
+    }
+
+    fn cida(&self, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_cida"))
+            .args(args)
+            .env("CIDA_FORGE_URL", &self.forge_url)
+            .env("CIDA_WORK_ROOT", &self.work_root)
+            .env("CIDA_LEDGER_DIR", self.root.join("ledger"))
+            .output()
+            .expect("cida");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn hand_in(&self, id: &str, commit: &str, builder: &str) -> (i32, String, String) {
+        self.cida(&[
+            "hand-in",
+            id,
+            "--from",
+            &self.worker_dir,
+            "--commit",
+            commit,
+            "--builder",
+            builder,
+        ])
+    }
+
+    fn of_kind(&self, kind: ItemKind) -> Vec<WorkItem> {
+        let state = self.ledger().snapshot().expect("ledger");
+        let items = state.items.into_values();
+        items.filter(|item| item.kind == kind).collect()
+    }
+}
+
+#[test]
+fn a_worker_gets_its_brief_and_hands_its_commit_in() {
+    let rig = Rig::new("hand-in");
+    let slice = rig.slice();
+
+    let (code, out, err) = rig.cida(&["brief", &slice, "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let brief: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(brief["base"], rig.main().as_str());
+    assert_eq!(brief["tier"], "standard");
+    assert_eq!(brief["brief"], "add a work file");
+    assert_eq!(brief["repository"], "org/repo");
+    assert!(brief["attempt"].is_null() && brief["start"].is_null());
+    assert!(rig.of_kind(ItemKind::Attempt).is_empty(), "brief wrote");
+
+    let commit = rig.commit("work");
+    let (code, out, err) = rig.hand_in(&slice, &commit, "agent");
+    assert_eq!(code, 0, "{err}");
+    let attempt = rig.of_kind(ItemKind::Attempt).remove(0);
+    assert!(out.starts_with(&attempt.id), "{out}");
+    let Some(Outcome::Passed {
+        commit_id,
+        commit_ref,
+        builder,
+        ..
+    }) = &attempt.outcome
+    else {
+        panic!("{attempt:?}");
+    };
+    assert_eq!((commit_id, builder.as_deref()), (&commit, Some("agent")));
+    assert!(rig.kept_refs().contains(commit_ref.as_str()));
+    // Recorded as our own worker's: a moved main may have it replayed.
+    let item = rig.ledger().get(&slice).expect("get").expect("slice");
+    assert!(matches!(&item.details, ItemDetails::Slice(sd) if sd.may_rewrite));
+    assert_eq!(rig.of_kind(ItemKind::Review)[0].state, ItemState::Ready);
+
+    // Nothing waits for a worker now.
+    let (code, _, err) = rig.hand_in(&slice, &commit, "agent");
+    assert_eq!(code, 1);
+    assert!(err.contains("waits for no worker: review"), "{err}");
+}
+
+#[test]
+fn a_commit_that_is_not_kept_leaves_the_attempt_waiting() {
+    let rig = Rig::new("not-taken");
+    let slice = rig.slice();
+    fs::write(rig.worker().join("work"), "work").expect("file");
+    git(&rig.worker(), &["add", "work"]);
+    git(&rig.worker(), &["commit", "-qm", "work", "--no-gpg-sign"]);
+    let unsigned = git(&rig.worker(), &["rev-parse", "HEAD"]);
+
+    let (code, _, err) = rig.hand_in(&slice, &unsigned, "agent");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("is not signed"), "{err}");
+    let attempt = rig.of_kind(ItemKind::Attempt).remove(0);
+    assert_eq!(attempt.state, ItemState::Ready, "{attempt:?}");
+    assert!(attempt.lease.is_none() && attempt.outcome.is_none());
+
+    // A forge that cannot be read says nothing about the commit.
+    fs::rename(rig.forge(), rig.root.join("away")).expect("away");
+    let (code, _, err) = rig.hand_in(&attempt.id, &unsigned, "agent");
+    assert_eq!(code, 75, "{err}");
+    let again = rig.of_kind(ItemKind::Attempt).remove(0);
+    assert_eq!(again.state, ItemState::Ready);
+}
+
+#[test]
+fn a_taken_attempt_is_held_and_left_to_its_holder() {
+    let rig = Rig::new("taken");
+    let slice = rig.slice();
+    let commit = rig.commit("work");
+    let (code, out, err) = rig.cida(&["ledger", "start-slice", &slice]);
+    assert_eq!(code, 0, "{err}");
+    let attempt = out.split_whitespace().next().expect("id").to_string();
+
+    // The command that takes it is gone at once; the lease stays.
+    let (code, _, err) = rig.cida(&["ledger", "lease", &attempt, "--holder", "other"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rig.cida(&["ledger", "reconcile"]).0, 0);
+    let (code, _, err) = rig.hand_in(&slice, &commit, "agent");
+    assert_eq!(code, 1);
+    assert!(err.contains("is leased by other"), "{err}");
+
+    let (code, _, err) = rig.hand_in(&slice, &commit, "other");
+    assert_eq!(code, 0, "{err}");
 }

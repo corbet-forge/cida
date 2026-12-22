@@ -3,8 +3,9 @@
 `engine.toml` and the scripts beside it check a commit and publish it. Needed: `bash`, `git`
 (with commit signing configured for the account the dispatcher runs as, for a replay) and `jq`.
 
-cida starts no worker. An attempt and a review stay ready until somebody does them; a verdict
-comes in with `cida ledger outcome`.
+cida starts no worker. An attempt and a review stay ready until somebody does them: a worker of
+our own asks `cida brief` and gives its commit with `cida hand-in`, and a verdict comes in with
+`cida ledger outcome`.
 
 ```
 export CIDA_FORGE_URL=https://forge.example        # a repository is <url>/<org>/<repo>.git
@@ -34,7 +35,7 @@ logs are in `$CIDA_WORK_ROOT/logs`.
 
 ## What a commit has to be to be kept
 
-`cida::keep` takes it: fetched by its id into a repository of cida's own, so that no hook, filter
+`cida hand-in` takes it (`cida::keep`): fetched by its id into a repository of cida's own, so that no hook, filter
 or monitor of the worker's repository runs. It has to build on main as it is, bring something
 new, rewrite only what cida may rewrite, and every new commit has to carry a signature that is
 not a bad one. It counts once a ref keeps it.

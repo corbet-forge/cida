@@ -634,12 +634,41 @@ cida ledger list [--state <waiting|ready|running|held|terminal>] [--kind <kind>]
 cida ledger why <item-id> [--state-dir <dir>] [--json]
 cida ledger reconcile [--state-dir <dir>] [--json]
 cida ledger rules [--json]
+cida ledger start-slice <slice-id> [--json]
+cida ledger lease <item-id> --holder <name> [--ttl <sec>] [--pid <n>] [--json]
+cida ledger outcome <item-id> --outcome <kind> [...]
 ```
+
+A lease holds until it runs out (`--ttl`, 300 s; `renew` extends it); with `--pid` it also ends
+when that process is gone.
 
 A repository is recorded as `<forge host>/<org>/<repo>`; `<org>/<repo>` is completed from
 `CIDA_FORGE_URL`. A person is `<login>@<forge host>` in lower case. An id the ledger gives carries a
 random part of that ledger (`ord-3fa2c1-0001`, kept in `ledger.tag`), so two ledgers never give
 the same one.
+
+## brief and hand-in: our own workers
+
+cida starts no worker. A worker of our own asks for a piece of work and gives its commit back:
+
+```text
+cida brief <slice-id|attempt-id> [--json]
+cida hand-in <slice-id|attempt-id> --from <repository> --commit <full id> --builder <name>
+             [--builder-maker <maker>] [--session <id>] [--json]
+```
+
+`brief` answers in one go with the repository, the slice's title and brief, tier, zone and kind of
+work, the forge's main to build on, the commit a repair continues from and where it is kept, and
+the review or log that sent it back. It changes nothing; `ledger lease` takes the attempt.
+
+`hand-in` fetches the commit by its id into a repository of cida's own, so that no hook or filter
+of the worker's repository runs, and takes it only if it builds on main, brings something new,
+rewrites nothing that is not ours and carries signatures that are not bad. It keeps it under a ref
+and records the attempt as passed, as our own worker's: it may be replayed when main moves.
+Exit 0 taken, 1 refused (the attempt goes on waiting), 75 the forge could not be asked.
+
+Both need `CIDA_FORGE_URL`; the kept commits are under `CIDA_WORK_ROOT`. Nobody else needs either:
+to the forge a commit is just pushed.
 
 ## run (dispatcher loop)
 
@@ -664,16 +693,16 @@ and starts every ready item that fits until none fits:
 - **Several slices of one repository**: a slice names what it changes (`add-slice --path`); while
   one is being worked, another with an overlapping path is not started. A slice without a path
   waits for nobody. When main moved under a reviewed change of our own builder, the landing
-  replays its commits on it without a session: the unchanged change keeps its verdict and is
+  replays its commits on it without a worker: the unchanged change keeps its verdict and is
   checked again, a changed one is reviewed again, a conflict goes to a builder and counts as a
   repair round. From the replay until that slice has landed, or is held, no other landing of the
-  repository runs. Commits that are not our builder's are never rewritten, and a commit recorded
-  by hand (`ledger outcome`) is not our builder's.
+  repository runs. Commits that are not our builder's are never rewritten: one taken by
+  `cida hand-in` is our own worker's, one recorded by hand (`ledger outcome`) is not.
 - **A red main**: nothing lands on it, except a slice added with `--repairs <red commit>` (the
   full commit id), and only while main is at exactly that commit; the slice is built, reviewed
   and checked like any other. There is one such slice per repository at a time, it waits for no
   paths and no replay, no replacement or replan carries the mark over, and the CLI refuses it from
-  inside a job. Code a builder runs as the same account can still call the ledger without the
+  inside a job. Code a worker runs as the same account can still call the ledger without the
   job's environment: only a sandbox around it closes that.
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
   dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits

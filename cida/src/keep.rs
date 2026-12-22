@@ -97,6 +97,18 @@ pub fn kept_repository(work_root: &Path, name: &str) -> PathBuf {
     work_root.join("keep").join(format!("{name}.git"))
 }
 
+/// `<org>/<repo>` of a repository on the forge, and the commit its main is at, or `EMPTY`.
+pub fn main_of(work_root: &Path, repo: &str, forge_url: &str) -> Result<(String, String), NotKept> {
+    let name = on_forge(repo, forge_url)?;
+    let url = format!("{}/{name}.git", forge_url.trim_end_matches('/'));
+    fs::create_dir_all(work_root)
+        .map_err(|e| Unreachable(format!("cannot make {}: {e}", work_root.display())))?;
+    let found = said(git(work_root).args(["ls-remote", "--", &url, "refs/heads/main"]))
+        .map_err(|e| Unreachable(format!("cannot read {name} from the forge: {e}")))?;
+    let main = found.split_whitespace().next().unwrap_or("EMPTY");
+    Ok((name.to_string(), main.to_string()))
+}
+
 /// Git that takes no repository from the caller's environment and never asks a terminal.
 fn git(dir: &Path) -> Command {
     let mut command = Command::new("git");
