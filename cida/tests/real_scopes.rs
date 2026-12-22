@@ -244,6 +244,8 @@ fn real_scopes_available() -> bool {
 }
 
 /// Says each skip past the test harness's capture, and ends the run with how many there were.
+// The counter is never waited for: it prints once this process is gone, and init reaps it.
+#[allow(clippy::zombie_processes)]
 fn count_skipped() {
     static COUNTER: std::sync::OnceLock<Mutex<std::process::ChildStdin>> =
         std::sync::OnceLock::new();
