@@ -285,6 +285,33 @@ fn an_unknown_outcome_word_is_a_failed_attempt_that_counts() {
     assert!(h.n("runs-attempt") <= 5);
 }
 #[test]
+fn an_executor_that_ends_with_status_2_has_its_log_named() {
+    let h = H::new("says-where");
+    h.slice("o/r");
+    let body = "echo 'clone: no such tool' >&2; exit 2";
+    let c = h.cfg("", &[("attempt", body, 30)]);
+    h.run(&c, 60);
+    let state = h.l().snapshot().unwrap();
+    let logs: Vec<&str> = state
+        .items
+        .values()
+        .filter_map(|i| match &i.outcome {
+            Some(Outcome::Failed { reason, .. }) => Some(reason.as_str()),
+            _ => None,
+        })
+        .map(|r| {
+            r.strip_prefix("executor exited with status 2, see ")
+                .unwrap_or_else(|| panic!("{r}"))
+        })
+        .collect();
+    assert!(!logs.is_empty(), "{state:?}");
+    for log in logs {
+        let said = fs::read_to_string(log).unwrap();
+        assert!(said.contains("no such tool"), "{log}: {said}");
+    }
+}
+
+#[test]
 fn transport_failures_are_retried_after_growing_waits() {
     let h = H::new("d05");
     h.slice("o/r");

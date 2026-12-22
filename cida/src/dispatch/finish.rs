@@ -15,6 +15,7 @@ use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
 };
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The outcome could not be stored; try again later.
@@ -333,6 +334,10 @@ impl Dispatcher {
             .filter(|&k| k > 0);
         let payload_res = read_result_file(&job.record.result_file);
         let payload = payload_res.as_ref().ok().and_then(|o| o.as_ref());
+        // An executor that ends with status 2 could not do its work and has written why: where it
+        // gives no reason itself, the reason names the log that holds it.
+        let pointed = (done.exit_code == 2).then(|| pointed(payload, &job.record.log_file()));
+        let payload = pointed.as_ref().or(payload);
         let peak_kib = cgroup_peak
             .or_else(|| payload.and_then(|p| p.peak_kib).filter(|&k| k > 0))
             .or_else(|| done.vm_hwm_kib.filter(|&k| k > 0));
@@ -390,7 +395,10 @@ impl Dispatcher {
         let Some(outcome) = outcome else {
             self.release(job);
             if job.kind == ItemKind::Order {
-                let why = format!("its planner ended with exit status {}", done.exit_code);
+                let mut why = format!("its planner ended with exit status {}", done.exit_code);
+                if done.exit_code == 2 {
+                    why = format!("{why}, see {}", job.record.log_file().display());
+                }
                 self.planner_failed(&item, &why);
             }
             return Ok(());
@@ -787,4 +795,17 @@ fn unjudged(item: &WorkItem, error: &str, exec: &KindExecutor) -> Option<Outcome
         },
         ItemKind::Order | ItemKind::Slice => return None,
     })
+}
+
+/// `payload` with a reason that names the job's log, where it gave neither a reason nor a log.
+fn pointed(payload: Option<&ResultPayload>, log: &Path) -> ResultPayload {
+    let mut out = payload.cloned().unwrap_or_default();
+    let said = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if !said(&out.reason) && !said(&out.log) {
+        out.reason = Some(format!(
+            "executor exited with status 2, see {}",
+            log.display()
+        ));
+    }
+    out
 }

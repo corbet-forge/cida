@@ -1303,7 +1303,7 @@ impl Dispatcher {
             pid_file: file("results", "pid"),
             started_epoch: now,
         };
-        let log_file = file("logs", "log");
+        let log_file = record.log_file();
         let unit = record.unit.clone();
         // A file left by an earlier process with the same pid is never read as this job's.
         for stale in [

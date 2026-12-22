@@ -83,6 +83,16 @@ impl JobRecord {
             .ok()
     }
 
+    /// The file the job's output and error messages go to: beside its results, under their name.
+    pub fn log_file(&self) -> PathBuf {
+        let state = self.result_file.parent().and_then(Path::parent);
+        state
+            .unwrap_or(Path::new(""))
+            .join("logs")
+            .join(self.result_file.file_name().unwrap_or_default())
+            .with_extension("log")
+    }
+
     /// The wrapper's pid and process group, only while that very wrapper is alive.
     ///
     /// Processes are looked up in the real `/proc`, never in the sensors' `--proc-root`.
