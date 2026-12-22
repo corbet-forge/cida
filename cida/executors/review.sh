@@ -119,8 +119,10 @@ else
   jq -r '.result // empty' "$out.json" > "$out"
   session=$(jq -r '.session_id // empty' "$out.json")
 fi
-[ "$(git --no-optional-locks -C "$co" rev-parse HEAD)" = "$actual" ] &&
-  [ -z "$(git --no-optional-locks -C "$co" status --porcelain)" ] || invalid "the reviewer changed the checkout"
+# The session has been in this checkout: nothing it could have named is run by these.
+after() { git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$co" "$@"; }
+[ "$(after rev-parse HEAD)" = "$actual" ] &&
+  [ -z "$(after status --porcelain --ignore-submodules=all)" ] || invalid "the reviewer changed the checkout"
 
 verdict=$(head -n 1 "$out" | tr -d '\r' | sed 's/[[:space:]]*$//')
 case $verdict in

@@ -21,6 +21,13 @@ fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 ||
 
 transport() { result outcome failed class transport reason "$1"; }
 
+# The tested code can write into its cargo home and build output, so each check has new ones, which
+# go with it. The account's cargo configuration is copied, not shared.
+account_cargo=${CARGO_HOME:-$HOME/.cargo}
+export CARGO_HOME=$dir/cargo-home CARGO_TARGET_DIR=$dir/target
+mkdir "$CARGO_HOME"
+[ ! -f "$account_cargo/config.toml" ] || cp "$account_cargo/config.toml" "$CARGO_HOME/"
+
 rc=0
 if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
   git -C "$dir/repo" cat-file -e "$commit:.ci/jobs.json" 2> /dev/null; then
@@ -37,7 +44,6 @@ if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
 else
   command=${CIDA_CHECK_CMD:-cargo test}
   suite="no CI declared; ran $command"
-  export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK_ROOT/target-check/$REPO}
   (without_logins && cd "$dir/repo" && bash -c "$command" < /dev/null) >> "$log" 2>&1 || rc=$?
 fi
 echo "check exited $rc ($suite)" >> "$log"

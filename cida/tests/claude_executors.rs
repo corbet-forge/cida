@@ -238,6 +238,21 @@ impl Rig {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// One file with this content, on the forge's main.
+    fn push_file(&self, file: &str, body: &str) {
+        let name = file.replace('/', "-");
+        let seed = self.root.join(format!("seed-file-{name}"));
+        let forge = self.forge();
+        self.git(
+            &self.root,
+            &["clone", "-q", forge.to_str().unwrap(), seed.to_str().unwrap()],
+        );
+        write(&seed.join(file), body);
+        self.git(&seed, &["add", file]);
+        self.git(&seed, &["commit", "-qm", file]);
+        self.git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+    }
+
     fn push_to_forge(&self, file: &str, message: &str) {
         let seed = self.root.join(format!("seed-{file}"));
         let forge = self.forge();
@@ -1016,6 +1031,91 @@ fn the_builder_is_confined_and_its_checkout_has_no_push_address() {
     assert!(!argv.contains("Bash(git:*)"), "{argv}");
     let addresses = fs::read_to_string(rig.root.join("standin/addresses.1")).expect("addresses");
     assert_eq!(addresses, "", "the builder can find where to push");
+}
+
+/// A repository whose sources `cargo fetch` cannot get without asking the compiler, and whose
+/// configuration, in `config`, names a compiler of its own: `ran` tells that it was asked.
+fn planted_compiler(rig: &mut Rig, config: &str) -> PathBuf {
+    let marker = rig.root.join("ran");
+    let planted = rig.root.join("bin/planted");
+    write(
+        &planted,
+        &format!("#!/bin/sh\ntouch '{}'\nexec rustc \"$@\"\n", marker.display()),
+    );
+    test_exe::make_executable(&planted);
+    // A compiler wrapper in the environment of who runs the tests would come before it.
+    rig.env.push(("RUSTC_WRAPPER", String::new()));
+    let config_body = format!("[build]\nrustc = \"{}\"\n", planted.display());
+    for (file, body) in [
+        (config, config_body.as_str()),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"planted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [target.'cfg(unix)'.dependencies]\ndep = { path = \"dep\" }\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"planted\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n",
+        ),
+        ("src/lib.rs", ""),
+        (
+            "dep/Cargo.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("dep/src/lib.rs", ""),
+    ] {
+        rig.push_file(file, body);
+    }
+    marker
+}
+
+/// The cargo that fetches the sources runs outside the session, on a checkout that may hold a
+/// builder's commit: it reads no configuration of that checkout.
+#[test]
+fn cargo_does_not_take_its_programs_from_a_checkout() {
+    let mut rig = Rig::new("planted-cargo");
+    let marker = planted_compiler(&mut rig, ".cargo/config.toml");
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert!(!marker.exists(), "a program named by the checkout ran");
+}
+
+/// A commit that brings its own `.cargo-home` would configure that fetch: no cargo runs on it.
+#[test]
+fn a_cargo_home_the_commit_brings_is_never_used() {
+    let mut rig = Rig::new("tracked-cargo-home");
+    let marker = planted_compiler(&mut rig, ".cargo-home/config.toml");
+    let slice = rig.add_slice();
+    rig.run();
+
+    assert!(!marker.exists(), "a program named by the checkout ran");
+    let attempts = rig.outcomes(ItemKind::Attempt);
+    assert!(
+        format!("{attempts:?}").contains("tracks .cargo-home"),
+        "{slice}: {attempts:?}\n{}",
+        rig.run_log()
+    );
+}
+
+/// The tested code can write into the cargo home and build output of its check: the next one has
+/// new ones.
+#[test]
+fn a_check_finds_nothing_an_earlier_check_left_in_its_cargo_home() {
+    let mut rig = Rig::new("check-cargo-home");
+    rig.set(
+        "CIDA_CHECK_CMD",
+        "for d in \"$CARGO_HOME\" \"$CARGO_TARGET_DIR\"; do [ ! -e \"$d/planted\" ] || exit 1; \
+         mkdir -p \"$d\"; : > \"$d/planted\"; done",
+    );
+    let first = rig.add_slice();
+    rig.run();
+    rig.assert_landed(&first);
+    let second = rig.add_slice();
+    rig.run();
+    rig.assert_landed(&second);
 }
 
 /// Hooks, a file system monitor and a filter the builder leaves in its checkout run nowhere:

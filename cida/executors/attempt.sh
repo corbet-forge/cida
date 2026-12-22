@@ -72,12 +72,17 @@ rm -rf "$clone/.git/FETCH_HEAD" "$clone/.git/logs"
 
 # The dependencies' sources, inside the checkout, because the file tools cannot leave it: a cargo
 # home of the builder's own. The builder can change what is in it and git would not show that, so
-# the check builds with the account's cargo home, not this one.
+# the check builds with a new one of its own, not this one.
+# The checkout may hold a builder's commit, and cargo and rustup take the programs they run from the
+# directory they start in: they start outside it.
+# A cargo home the commit brings along would configure the cargo below as well.
+[ ! -e "$clone/.cargo-home" ] && [ ! -L "$clone/.cargo-home" ] ||
+  build_failure "the repository tracks .cargo-home, which is the builder's cargo home: take it out of the history's tip"
 export CARGO_HOME=$clone/.cargo-home
 printf '/.cida/\n/.cargo-home/\n' >> "$clone/.git/info/exclude"
 fetched=
 if [ -f "$clone/Cargo.lock" ]; then
-  if (cd "$clone" && cargo fetch -q --locked > /dev/null 2> "$dir/fetch.err"); then
+  if (cd "$dir" && cargo fetch -q --locked --manifest-path "$clone/Cargo.toml" > /dev/null 2> "$dir/fetch.err"); then
     fetched=1
   fi
 fi

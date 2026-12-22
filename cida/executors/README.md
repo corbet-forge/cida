@@ -69,7 +69,9 @@ A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. Inside a job's scope, a scope the runner program starts with
 `systemd-run --user --scope` stays in the job's (`in-job-scope/`), so the job's process limit and
-runaway stop cover the checks. A landing publishes exactly the checked commit, and only while main's
+runaway stop cover the checks. `in-job-scope/` is temporary: it goes once the runner-suite has a
+switch to stay in its caller's scope. Each check has a new cargo home and build output, thrown away
+with it; the runner-suite's own directory (`RUNNER_SUITE_ROOT`) is still shared between checks. A landing publishes exactly the checked commit, and only while main's
 own CI lets it: red, pending, no answer, a redirect, another commit's answer, an answer without a
 state, or declared CI with no check reported all wait, are asked again without end with growing
 waits, and say which it is. Where main's commit declares no CI (no `.ci/ccid.toml` or
