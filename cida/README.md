@@ -62,7 +62,7 @@ not be started (systemd-run exited <n>)` on stderr, no reservation left) — so 
 ```text
 cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]
 cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]
-cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--tasks-max <n>] [--priority queue|normal] [--shared-dir <dir>] [--no-scope] -- <command> [args...]
+cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--tasks-max <n>] [--priority queue|normal|background] [--shared-dir <dir>] [--no-scope] -- <command> [args...]
 cida admit list [--json] [--state-dir <dir>] [--config <path>]
 cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]
 cida admit release --id <id> [--state-dir <dir>] [--config <path>]
@@ -327,7 +327,14 @@ network file system will not do.
 
 Check and reservation are one step under `gate.lock`. Waiters are ordered by priority, then arrival:
 `--priority queue` (or `$CIDA_ADMIT_PRIORITY`, or a job of a `queue-batch/**` ref) goes before
-`normal`, and every caller counts the peaks of the waiters ahead of it, so nobody takes their room.
+`normal`, which goes before `background`, and every caller counts the peaks of the waiters ahead of
+it, so nobody takes their room. A waiter that does not fit holds nobody back who asks for less: the
+smaller request passes it. "Fits" is the gate's own answer: no more than MemAvailable and the ARC
+credit, less what runs and what the caller has reserved itself. After 8 such starts nothing passes it
+any more, so it gets the room as soon as what runs has ended; a count, because it is the one rule
+that is plain to test, and 8 lets one round of small jobs by. Passes count only while a seat or a
+reservation is running. A waiter that does not fit although nothing runs stays passable (nobody's end
+would make room for it) and says so once, with what it asked and what is available.
 A running seat counts its full peak for `growth_window_s`, then 0: by then its use is in
 MemAvailable. `--floor-slots 1` lets a job larger than the free memory run when nothing else does.
 

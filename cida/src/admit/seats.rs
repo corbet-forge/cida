@@ -20,8 +20,12 @@
 //! file of its own, locked, and renamed over the seat.
 //!
 //! Order: a seat is waiting or running. Waiters are ordered by (priority, arrival, id); priority 0
-//! is the queue's batch work, 1 everybody else. A caller counts the peaks of the waiters ahead of
-//! it, so nobody takes the room a waiter ahead is waiting for.
+//! is a landing check (the queue's batch work), 1 normal work, 2 background work. A caller counts
+//! the peaks of the waiters ahead of it, so nobody takes the room a waiter ahead is waiting for.
+//!
+//! A waiter that does not fit now holds nobody back who asks for less: a smaller request passes it.
+//! Each such start is counted in `<id>.passed` beside the seat, and after [`PASSES`] of them
+//! nothing passes it any more, so it gets the room as soon as what runs has ended.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -39,6 +43,37 @@ pub const HELD_ENV: &str = "CIDA_ADMIT_HELD";
 /// The priority of the queue's batch work, and of everybody else.
 pub const PRIO_QUEUE: u8 = 0;
 pub const PRIO_NORMAL: u8 = 1;
+pub const PRIO_BACKGROUND: u8 = 2;
+
+/// How often a waiter that does not fit is passed by smaller ones. A count, not a time: it is the
+/// one rule that a test can state, and it bounds the delay to the run time of that many smaller
+/// jobs. Eight lets one full round of small builders go by on one machine.
+pub const PASSES: u32 = 8;
+
+/// What the caller's check knows about room, for the passing rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// What new work may take before anything reserved comes off, in KiB (`admit::free_kib`).
+    pub free_kib: u64,
+    /// What the caller asks for, in KiB.
+    pub want_kib: u64,
+}
+
+/// The reservations of the caller's own `reservations.json` (`reservations::own`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Own {
+    pub kib: u64,
+    pub live: bool,
+}
+
+/// What the waiters ahead of a caller are measured against.
+struct Standing {
+    /// The peaks of the running seats that count and are not in the caller's own reservations.
+    running_kib: u64,
+    /// Any seat or own reservation is running.
+    busy: bool,
+    waiting: Vec<Seat>,
+}
 
 /// A position in the order of the waiters.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,6 +96,8 @@ pub struct View {
     /// process tree, so it is not counted against it, and the queue is not waited in (the
     /// waiters may be waiting for that very run to end).
     pub inside: Option<String>,
+    /// `None` = the caller passes nobody.
+    pub room: Option<Room>,
 }
 
 /// One seat as read from the directory.
@@ -378,6 +415,11 @@ pub fn scan(dir: &Path) -> Result<Vec<Seat>, String> {
 /// Remove the seats whose holder is gone, and what a holder that died while writing left. Call it
 /// under [`gate`], so that a seat being created is never taken for a dead one.
 pub fn sweep(dir: &Path) {
+    for path in named(dir, "passed").unwrap_or_default() {
+        if !path.with_extension("seat").exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     for ext in ["seat", "tmp"] {
         for path in named(dir, ext).unwrap_or_default() {
             if let Ok(Some((_, false))) = open_tested(&path) {
@@ -388,12 +430,14 @@ pub fn sweep(dir: &Path) {
 }
 
 impl View {
-    /// The peaks that count against a new admission, in KiB: running seats inside their growth
-    /// window and waiting seats ahead of the caller. `recorded` names the reservations that the
-    /// caller's own `reservations.json` already counts.
+    /// The peaks of other seats that count against a new admission, in KiB: running seats inside
+    /// their growth window and waiting seats ahead of the caller. `recorded` names the
+    /// reservations that the caller's own `reservations.json` already counts, `own` says what
+    /// those come to.
     pub fn count_kib(
         &self,
         recorded: &dyn Fn(&str) -> bool,
+        own: Own,
         now: i64,
         growth_window_s: u64,
     ) -> Result<u64, String> {
@@ -403,24 +447,123 @@ impl View {
         if !self.shared && !dir.exists() {
             return Ok(0);
         }
-        let mut total: u64 = 0;
+        let standing = self.standing(dir, recorded, own, now, growth_window_s)?;
+        let passed = self.passable(dir, &standing, own);
+        Ok(standing
+            .waiting
+            .iter()
+            .filter(|seat| !passed.contains(&seat.place.id))
+            .fold(standing.running_kib, |total, seat| {
+                total.saturating_add(seat.peak_kib)
+            }))
+    }
+
+    fn standing(
+        &self,
+        dir: &Path,
+        recorded: &dyn Fn(&str) -> bool,
+        own: Own,
+        now: i64,
+        growth_window_s: u64,
+    ) -> Result<Standing, String> {
+        let mut out = Standing {
+            running_kib: 0,
+            busy: own.live,
+            waiting: Vec::new(),
+        };
         for seat in scan(dir)? {
             let id = seat.place.id.as_str();
-            if recorded(id) || self.inside.as_deref() == Some(id) {
-                continue;
-            }
             if self.me.as_ref().is_some_and(|me| me.id == id) {
                 continue;
             }
-            let counts = match seat.since {
-                Some(since) => now.saturating_sub(since) <= growth_window_s as i64,
-                None => self.inside.is_none() && self.me.as_ref().is_none_or(|me| seat.place < *me),
-            };
-            if counts {
-                total = total.saturating_add(seat.peak_kib);
+            out.busy |= seat.since.is_some();
+            if recorded(id) || self.inside.as_deref() == Some(id) {
+                continue;
+            }
+            match seat.since {
+                Some(since) if now.saturating_sub(since) <= growth_window_s as i64 => {
+                    out.running_kib = out.running_kib.saturating_add(seat.peak_kib);
+                }
+                Some(_) => {}
+                None if self.inside.is_none()
+                    && self.me.as_ref().is_none_or(|me| seat.place < *me) =>
+                {
+                    out.waiting.push(seat);
+                }
+                None => {}
             }
         }
-        Ok(total)
+        Ok(out)
+    }
+
+    /// The waiters ahead that this caller may pass: they do not fit beside what is reserved and
+    /// running, ask for more than the caller does, and have not been passed too often. While
+    /// nothing runs there is no count: waiting behind such a waiter would help nobody.
+    fn passable(&self, dir: &Path, standing: &Standing, own: Own) -> Vec<String> {
+        let Some(room) = self.room else {
+            return Vec::new();
+        };
+        let taken = standing.running_kib.saturating_add(own.kib);
+        standing
+            .waiting
+            .iter()
+            .filter(|seat| {
+                !crate::admit::fits(seat.peak_kib, room.free_kib, taken)
+                    && seat.peak_kib > room.want_kib
+            })
+            .filter(|seat| !standing.busy || passes(dir, &seat.place.id) < PASSES)
+            .map(|seat| seat.place.id.clone())
+            .collect()
+    }
+
+    /// What a waiting caller says once when it does not fit although nothing runs: nobody's end
+    /// will make room, so a person or its own caller has to see it.
+    pub fn alone_notice(&self, own: Own) -> Option<String> {
+        let room = self.room?;
+        let dir = self.dir.as_ref()?;
+        if own.live || crate::admit::fits(room.want_kib, room.free_kib, own.kib) {
+            return None;
+        }
+        let running = |seat: &Seat| {
+            seat.since.is_some() && self.me.as_ref().is_none_or(|me| me.id != seat.place.id)
+        };
+        if scan(dir).map_or(true, |seats| seats.iter().any(running)) {
+            return None;
+        }
+        Some(format!(
+            "does not fit although nothing runs (asked {}, available {}); smaller requests go ahead",
+            crate::admit::format_gib(room.want_kib),
+            crate::admit::format_gib(room.free_kib.saturating_sub(own.kib))
+        ))
+    }
+
+    /// The caller is admitted: count it against every waiter it went past. Call it under [`gate`].
+    pub fn note_passes(
+        &self,
+        recorded: &dyn Fn(&str) -> bool,
+        own: Own,
+        now: i64,
+        growth_window_s: u64,
+    ) -> Result<(), String> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let standing = self.standing(dir, recorded, own, now, growth_window_s)?;
+        // Nothing runs: going past a waiter costs it nothing and is not counted.
+        if !standing.busy {
+            return Ok(());
+        }
+        for id in self.passable(dir, &standing, own) {
+            let count = passes(dir, &id).saturating_add(1);
+            let path = dir.join(format!("{id}.passed"));
+            let tmp = path.with_extension("tmp");
+            let _ = std::fs::remove_file(&tmp);
+            create_for_all(&tmp)
+                .and_then(|mut file| file.write_all(format!("{count}\n").as_bytes()))
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     /// How many seats run or wait ahead of the caller (the running slots of a floor). Seats that
@@ -444,5 +587,75 @@ impl View {
                     && (s.since.is_some() || self.me.as_ref().is_none_or(|me| s.place < *me))
             })
             .count() as u64
+    }
+}
+
+/// How often the waiter `id` has been passed. A count that cannot be read is a full one.
+pub fn passes(dir: &Path, id: &str) -> u32 {
+    match std::fs::read_to_string(dir.join(format!("{id}.passed"))) {
+        Ok(text) => text.trim().parse().unwrap_or(PASSES),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => PASSES,
+    }
+}
+
+#[cfg(test)]
+mod passing {
+    use super::*;
+
+    #[test]
+    fn only_a_waiter_that_does_not_fit_is_passed_and_only_so_often() {
+        let dir = std::env::temp_dir().join(format!("cida-passing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let waiter = take(&dir, "big", PRIO_NORMAL, "heavy", 8000, 0).expect("seat");
+        let view = |free_kib, want_kib| View {
+            dir: Some(dir.clone()),
+            room: Some(Room { free_kib, want_kib }),
+            ..View::default()
+        };
+        let counted = |v: &View| {
+            v.count_kib(&|_| false, Own::default(), 0, 60)
+                .expect("count")
+        };
+        // It fits: its room is kept.
+        assert_eq!(counted(&view(8000, 100)), 8000);
+        // It does not fit: passed by a smaller request only.
+        assert_eq!(counted(&view(7999, 100)), 0);
+        assert_eq!(counted(&view(7999, 8000)), 8000);
+        assert_eq!(
+            counted(&View {
+                room: None,
+                ..view(0, 0)
+            }),
+            8000
+        );
+        let running = Own { kib: 0, live: true };
+        let busy = |v: &View| v.count_kib(&|_| false, running, 0, 60).expect("count");
+        // The caller's own reservations take from what is free.
+        let held = Own { kib: 1, live: true };
+        let with = view(8000, 100).count_kib(&|_| false, held, 0, 60);
+        assert_eq!(with, Ok(0));
+        // While nothing runs a pass is not counted.
+        view(7999, 100)
+            .note_passes(&|_| false, Own::default(), 0, 60)
+            .expect("note");
+        assert_eq!(passes(&dir, "big"), 0);
+        for n in 1..=PASSES {
+            view(7999, 100)
+                .note_passes(&|_| false, running, 0, 60)
+                .expect("note");
+            assert_eq!(passes(&dir, "big"), n);
+        }
+        assert_eq!(busy(&view(7999, 100)), 8000);
+        // And stays passable when nothing runs.
+        assert_eq!(counted(&view(7999, 100)), 0);
+        // A count that cannot be read lets nobody past.
+        std::fs::write(dir.join("big.passed"), "junk").expect("write");
+        assert_eq!(passes(&dir, "big"), PASSES);
+        drop(waiter);
+        sweep(&dir);
+        assert!(!dir.join("big.passed").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

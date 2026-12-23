@@ -1037,6 +1037,25 @@ pub struct Decision {
     pub caller_room_kib: Option<i128>,
 }
 
+/// The part of the reclaimable ARC that counts as free, in KiB.
+pub(crate) fn arc_credit_kib(arc_reclaimable_kib: u64, percent: u64) -> u64 {
+    ((u128::from(arc_reclaimable_kib) * u128::from(percent)) / 100).min(u128::from(u64::MAX)) as u64
+}
+
+/// What new work may take before anything reserved comes off: MemAvailable and the ARC credit.
+pub(crate) fn free_kib(snapshot: &Snapshot, settings: &Settings) -> u64 {
+    snapshot.mem_available.saturating_add(arc_credit_kib(
+        snapshot.arc_reclaimable(),
+        settings.arc_credit_percent,
+    ))
+}
+
+/// The one answer to "does it fit", for the gate, the passing rule and `cida run`: what is asked
+/// is no more than what is free less everything reserved, the caller's own reservations included.
+pub(crate) fn fits(need_kib: u64, free_kib: u64, reserved_kib: u64) -> bool {
+    i128::from(need_kib) <= i128::from(free_kib) - i128::from(reserved_kib)
+}
+
 /// The pure decision: no I/O. Every applicable check is collected as a reason (the
 /// lead wants every number), in the order active swap, memory budget, caller limit.
 ///
@@ -1084,18 +1103,17 @@ pub fn decide_with_reserved(
         }
     }
 
-    let arc_credit_kib =
-        ((snapshot.arc_reclaimable() as u128 * settings.arc_credit_percent as u128) / 100)
-            .min(u64::MAX as u128) as u64;
+    let arc_credit_kib = arc_credit_kib(snapshot.arc_reclaimable(), settings.arc_credit_percent);
     // No reserve is subtracted (owner policy 2026-12-21); `reserve_kib` stays
     // reported as 0 for JSON compatibility.
     let reserve_kib = 0u64;
-    let budget_kib = snapshot.mem_available as i128 + arc_credit_kib as i128 - reserved_kib as i128;
+    let free = free_kib(snapshot, settings);
+    let budget_kib = i128::from(free) - i128::from(reserved_kib);
     let slots = whole_peaks(budget_kib, peak_kib);
     // The count of what others hold is as large as can be when the seats cannot be read.
     if reserved_kib == u64::MAX {
         reasons.push("seats".to_string());
-    } else if slots == 0 {
+    } else if !fits(peak_kib, free, reserved_kib) {
         reasons.push("memory".to_string());
     }
 
@@ -1633,7 +1651,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--priority queue|normal] [--shared-dir <dir>] [--no-scope] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--priority queue|normal|background] [--shared-dir <dir>] [--no-scope] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -2402,7 +2420,10 @@ pub(crate) fn priority_of(flag: Option<&str>) -> Result<u8, String> {
     match given.as_deref() {
         Some("queue") => Ok(seats::PRIO_QUEUE),
         Some("normal") => Ok(seats::PRIO_NORMAL),
-        Some(other) => Err(format!("priority '{other}' is not queue or normal")),
+        Some("background") => Ok(seats::PRIO_BACKGROUND),
+        Some(other) => Err(format!(
+            "priority '{other}' is not queue, normal or background"
+        )),
         None => Ok(
             if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/heads/queue-batch/")) {
                 seats::PRIO_QUEUE

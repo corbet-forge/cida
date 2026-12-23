@@ -121,6 +121,7 @@ pub fn run_scope_with_waiter(
     let deadline_epoch = opts
         .wait_timeout_s
         .map(|s| reservations::now_epoch().saturating_add(s as i64));
+    let mut told = false;
     loop {
         match run_scope_attempt(&mut seating, request, probe_impl, opts, id_out, false) {
             AttemptOutcome::Done(code) => return code,
@@ -144,6 +145,13 @@ pub fn run_scope_with_waiter(
                     None => None,
                 };
                 let peeked = reservations::peek_reservations(&opts.state_dir, &boot_id);
+                if !told && seating.seat.is_some() {
+                    let own = reservations::own(&peeked, &seating.settings, now, &opts.cgroup_root);
+                    if let Some(notice) = seating.settings.seats.alone_notice(own) {
+                        eprintln!("cida admit: {notice}");
+                        told = true;
+                    }
+                }
                 let cooldown_left = cooldown_remaining(settings, peeked.last_admitted_at, now);
                 let only_cooldown = reasons.len() == 1 && reasons[0] == "cooldown";
                 let sleep_for = {
@@ -339,7 +347,6 @@ fn run_scope_attempt(
     print_verdict: bool,
 ) -> AttemptOutcome {
     let Seating { settings, seat } = seating;
-    let settings: &Settings = settings;
     let now = reservations::now_epoch();
     let state_dir = &opts.state_dir;
     // Without a user manager there is no scope: the seat is the whole reservation.
@@ -347,6 +354,12 @@ fn run_scope_attempt(
     let boot_id = reservations::current_boot_id(&opts.proc_root);
     let owner_uid = reservations::self_uid(&opts.proc_root);
     let snapshot_result = probe_impl.snapshot(settings.window_pub());
+    // What a smaller request needs to know to pass a waiter that does not fit.
+    settings.seats.room = snapshot_result.as_ref().ok().map(|s| seats::Room {
+        free_kib: crate::admit::free_kib(s, settings),
+        want_kib: resolve_peak(request, settings, &peaks::load(state_dir)).kib(),
+    });
+    let settings: &Settings = settings;
     let mut verdict: Option<(bool, u64, u64, Vec<String>, serde_json::Value, String)> = None;
     let gate = match (&seat, &settings.seats.dir) {
         (Some(_), Some(dir)) => match seats::gate(dir) {
@@ -366,6 +379,8 @@ fn run_scope_attempt(
     let request = &request;
     let result = reservations::with_reservations(state_dir, &boot_id, |res| {
         let _changed = reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
+        // As it was before this attempt reserves anything.
+        let own = reservations::own(res, settings, now, &opts.cgroup_root);
         let reserved = reservations::count_reserved_kib(res, settings, now, &opts.cgroup_root);
         let snapshot = match &snapshot_result {
             Ok(s) => s.clone(),
@@ -410,6 +425,13 @@ fn run_scope_attempt(
                 request.work_id.clone(),
                 settings.tasks_max,
             ));
+        }
+        if seat.is_some() && new_id.is_some() {
+            let recorded = |id: &str| res.find(id).is_some();
+            let window = settings.growth_window_s;
+            if let Err(e) = settings.seats.note_passes(&recorded, own, now, window) {
+                eprintln!("cida admit: {e}");
+            }
         }
         // The recorded reservation and the seat are one: the same id, counted once.
         if let (Some(seat), Some(_)) = (seat.as_ref(), new_id.as_ref()) {

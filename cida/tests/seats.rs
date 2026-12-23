@@ -338,7 +338,7 @@ fn two_accounts_share_the_seats_whatever_their_umask() {
 }
 
 #[test]
-fn the_queue_batch_goes_first_and_nobody_overtakes_a_waiter() {
+fn the_queue_batch_goes_first_among_the_waiters() {
     let w = World::new();
     let a = w.hold("a", 8192, "a", &[]);
     until("a", || w.started() == ["a"]);
@@ -351,9 +351,9 @@ fn the_queue_batch_goes_first_and_nobody_overtakes_a_waiter() {
         &["--wait", "--wait-timeout-s", "60", "--priority", "queue"],
     );
     until("c waits", || w.seats().len() == 3);
-    // 2 GiB are free beside a, but the waiters are ahead of a newcomer.
-    let (code, err) = finish(w.hold("d", 1024, "d", &[]));
-    assert_eq!(code, Some(3), "{err}");
+    // 2 GiB are free beside a and neither waiter fits there, so a smaller newcomer passes them.
+    let (code, err) = finish(w.run("d", 1024, &[], "true").spawn().expect("spawn"));
+    assert_eq!(code, Some(0), "{err}");
     w.release("a");
     until("the batch", || w.started() == ["a", "c"]);
     std::thread::sleep(Duration::from_millis(200));
@@ -581,4 +581,136 @@ fn a_waiter_is_not_woken_by_its_own_attempt() {
         waiter.try_wait().expect("try_wait").is_some()
     });
     assert_eq!(waiter.wait().expect("wait").code(), Some(0));
+}
+
+#[test]
+fn smaller_requests_pass_a_waiter_that_does_not_fit_but_not_without_end() {
+    let world = World::new();
+    // 10 GiB available: 4 are held, the big one asks for 8 and waits.
+    let held = world.hold("a", 4096, "first", &[]);
+    until("first runs", || {
+        world.started().iter().any(|n| n == "first")
+    });
+    let big = world.hold("a", 8192, "big", &["--wait"]);
+    until("big waits", || world.seats().len() == 2);
+    for n in 0..8 {
+        let out = world.run("b", 1024, &[], "true").output().expect("run");
+        assert_eq!(out.status.code(), Some(0), "pass {n}: {out:?}");
+    }
+    let out = world.run("b", 1024, &[], "true").output().expect("run");
+    assert_eq!(out.status.code(), Some(3), "the ninth: {out:?}");
+    world.release("first");
+    world.release("big");
+    for child in [held, big] {
+        assert!(child.wait_with_output().expect("wait").status.success());
+    }
+}
+
+#[test]
+fn a_larger_request_passes_nobody() {
+    let world = World::new();
+    let held = world.hold("a", 4096, "first", &[]);
+    until("first runs", || {
+        world.started().iter().any(|n| n == "first")
+    });
+    let big = world.hold("a", 8192, "big", &["--wait"]);
+    until("big waits", || world.seats().len() == 2);
+    // Larger than the waiter: it does not pass, though it would fit beside the running one.
+    let out = world.run("b", 9000, &[], "true").output().expect("run");
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let out = world
+        .run("b", 1024, &["--priority", "background"], "true")
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    world.release("first");
+    world.release("big");
+    for child in [held, big] {
+        assert!(child.wait_with_output().expect("wait").status.success());
+    }
+}
+
+/// A `systemd-run` that only runs what follows `--`, so that a run takes the path with a recorded
+/// reservation. Nothing arms it, so it stays recorded and the run ends with 5 after its command.
+fn stand_in_systemd_run(w: &World) -> String {
+    let path = w.root.join("systemd-run");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift\nexec \"$@\"\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.display().to_string()
+}
+
+#[test]
+fn a_callers_own_reservations_count_against_the_waiter_it_passes() {
+    for other in ["b", "a"] {
+        let w = World::new();
+        let stand_in = stand_in_systemd_run(&w);
+        let scope = ["--systemctl", "true", "--systemd-run", stand_in.as_str()];
+        let first = w.hold("a", 4096, "first", &scope);
+        until("first", || w.started() == ["first"]);
+        let mut wait = scope.to_vec();
+        wait.push("--wait");
+        let big = w.hold(other, 8192, "big", &wait);
+        until("big waits", || w.seats().len() == 2);
+        let (code, err) = finish(w.run(other, 1024, &scope, "true").spawn().expect("spawn"));
+        assert_eq!(code, Some(5), "first by a, the others by {other}: {err}");
+        w.release("first");
+        w.release("big");
+        assert_eq!(finish(first).0, Some(5));
+        assert_eq!(finish(big).0, Some(5));
+    }
+}
+
+#[test]
+fn a_waiter_that_fits_with_the_arc_credit_is_not_passed() {
+    let w = World::new();
+    let arc = w.root.join("proc/spl/kstat/zfs");
+    std::fs::create_dir_all(&arc).expect("mkdir");
+    // 20 GiB of ARC, half of it credited: 20 GiB free for the gate.
+    std::fs::write(
+        arc.join("arcstats"),
+        "9 1 0x01 1 1 1 1\nname type data\nsize 4 21474836480\nc_min 4 0\n",
+    )
+    .expect("write");
+    let first = w.hold("a", 6144, "first", &[]);
+    until("first", || w.started() == ["first"]);
+    // It does not look again for a long while, so that it cannot race the newcomer.
+    let mut big = w.hold("a", 16384, "big", &["--wait", "--wait-retry-ms", "600000"]);
+    until("big waits", || w.seats().len() == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let stop = |signal: &str| {
+        Command::new("kill")
+            .args([signal, &big.id().to_string()])
+            .status()
+            .expect("kill")
+    };
+    stop("-STOP");
+    w.release("first");
+    assert_eq!(finish(first).0, Some(0));
+    let (code, err) = finish(w.run("b", 6144, &[], "true").spawn().expect("spawn"));
+    assert_eq!(code, Some(3), "{err}");
+    stop("-KILL");
+    let _ = big.wait();
+}
+
+#[test]
+fn a_waiter_that_does_not_fit_although_nothing_runs_holds_nobody_up_and_says_so() {
+    let w = World::new();
+    let big = w.hold("a", 12288, "big", &["--wait", "--wait-timeout-s", "3"]);
+    until("big waits", || w.seats().len() == 1);
+    for n in 0..12 {
+        let (code, err) = finish(w.run("b", 1024, &[], "true").spawn().expect("spawn"));
+        assert_eq!(code, Some(0), "run {n}: {err}");
+    }
+    let (code, err) = finish(big);
+    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(
+        err.matches("does not fit although nothing runs (asked 12.0 GiB, available 10.0 GiB)")
+            .count(),
+        1,
+        "{err}"
+    );
 }

@@ -8,6 +8,7 @@
 //! only ever name the transient scope `cida-admit-<id>.scope` that `admit run` itself created:
 //! there is no attach, no pid, no pre-existing scope.
 
+use crate::admit::seats;
 use crate::admit::Settings;
 use serde_json::{Map, Value};
 use std::io::Read as _;
@@ -538,33 +539,43 @@ pub fn count_reserved_kib(
 ) -> u64 {
     // Seats of other processes (see `crate::admit::seats`). Unreadable = no room at all.
     let recorded = |id: &str| res.find(id).is_some();
-    let mut total: u64 = match settings
+    let own = own(res, settings, now, cgroup_root);
+    match settings
         .seats
-        .count_kib(&recorded, now, settings.growth_window_s)
+        .count_kib(&recorded, own, now, settings.growth_window_s)
     {
-        Ok(kib) => kib,
+        Ok(kib) => kib.saturating_add(own.kib),
         Err(e) => {
             crate::admit::seats_refusal(&e);
-            return u64::MAX;
+            u64::MAX
         }
-    };
+    }
+}
+
+/// What the reservations of this account's own `reservations.json` count, and whether any of them
+/// stands for work that is running or about to.
+pub fn own(res: &Reservations, settings: &Settings, now: i64, cgroup_root: &Path) -> seats::Own {
+    let mut total: u64 = 0;
+    let mut live = false;
     for r in &res.items {
         match r.state {
             ResState::Pending => {
                 if now.saturating_sub(r.granted_at) <= settings.reservation_ttl_s as i64 {
+                    live = true;
                     total = total.saturating_add(r.peak_kib);
                 }
             }
             ResState::Armed => {
                 let Some(armed_at) = r.armed_at else { continue };
-                if now.saturating_sub(armed_at) > settings.growth_window_s as i64 {
-                    continue;
-                }
                 let Some(cgroup) = r.cgroup.as_deref() else {
                     continue;
                 };
                 let dir = cgroup_dir(cgroup_root, cgroup);
                 if !dir.exists() {
+                    continue;
+                }
+                live = true;
+                if now.saturating_sub(armed_at) > settings.growth_window_s as i64 {
                     continue;
                 }
                 match anon_shmem_kib(&dir) {
@@ -574,7 +585,7 @@ pub fn count_reserved_kib(
             }
         }
     }
-    total
+    seats::Own { kib: total, live }
 }
 
 /// Remove one reservation by id under the lock; `true` when it was there.

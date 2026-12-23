@@ -332,6 +332,19 @@ fn book(
     }
 }
 
+/// This account's reservations and what they come to.
+fn own_reservations(
+    parsed: &Parsed,
+    settings: &Settings,
+    state_dir: &Path,
+    now: i64,
+) -> (reservations::Reservations, seats::Own) {
+    let boot = reservations::current_boot_id(&proc_root_of(parsed));
+    let res = reservations::peek_reservations(state_dir, &boot);
+    let own = reservations::own(&res, settings, now, &cgroup_root_of(parsed));
+    (res, own)
+}
+
 /// Book as a seat that goes with the process into the real nix: check and reservation are one step
 /// under the gate, and it ends when nix ends.
 fn book_seat(
@@ -370,12 +383,24 @@ fn book_seat(
     let deadline = reservations::now_epoch().saturating_add(
         i64::try_from(parsed.wait_timeout_s.unwrap_or(DEFAULT_WAIT_TIMEOUT_S)).unwrap_or(i64::MAX),
     );
+    let mut told = false;
     loop {
         let snapshot = snapshot_of(parsed, &settings);
+        settings.seats.room = snapshot.as_ref().ok().map(|s| seats::Room {
+            free_kib: crate::admit::free_kib(s, &settings),
+            want_kib: peak_kib,
+        });
         let gate = seats::gate(&dir).map_err(NotBooked::Seats)?;
         let outcome = snapshot.and_then(|s| book(parsed, &settings, state_dir, class, mib, &s));
         match outcome {
             Ok(()) => {
+                let now = reservations::now_epoch();
+                let window = settings.growth_window_s;
+                let (res, own) = own_reservations(parsed, &settings, state_dir, now);
+                let recorded = |id: &str| res.find(id).is_some();
+                if let Err(e) = settings.seats.note_passes(&recorded, own, now, window) {
+                    eprintln!("cida nix: {e}");
+                }
                 seat.run(reservations::now_epoch())
                     .map_err(NotBooked::Seats)?;
                 std::env::set_var(seats::HELD_ENV, &seat.seat.place.id);
@@ -390,6 +415,12 @@ fn book_seat(
                 let transient = reason.split(", ").all(is_transient_reason);
                 if !parsed.wait || !transient || reservations::now_epoch() >= deadline {
                     return Err(NotBooked::Refused(reason));
+                }
+                let now = reservations::now_epoch();
+                let (_, own) = own_reservations(parsed, &settings, state_dir, now);
+                if let Some(notice) = settings.seats.alone_notice(own).filter(|_| !told) {
+                    eprintln!("cida nix: {notice}");
+                    told = true;
                 }
                 let mut waiter = InotifyWaiter::new().map_err(NotBooked::Refused)?;
                 let _ = waiter.add_watch(&dir);
