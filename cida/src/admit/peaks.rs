@@ -130,18 +130,22 @@ impl Peaks {
             return None;
         }
         let window = settings.peak_window.max(1);
-        let kept: &[u64] = if entry.peaks_kib.len() > window {
-            &entry.peaks_kib[entry.peaks_kib.len() - window..]
-        } else {
-            &entry.peaks_kib
+        let kept = &entry.peaks_kib[entry.peaks_kib.len().saturating_sub(window)..];
+        let with_margin = |kib: u64| {
+            (kib as u128 * settings.peak_margin_percent as u128 / 100).min(u64::MAX as u128) as u64
         };
-        let largest = *kept.iter().max()?;
+        // A figure the machine cannot hold would refuse the class for good: it is no measurement.
+        // A class with no other is treated as never measured, and is measured again.
+        let possible: Vec<u64> = kept
+            .iter()
+            .map(|kib| with_margin(*kib))
+            .filter(|kib| settings.mem_total_kib.is_none_or(|total| *kib <= total))
+            .collect();
+        let largest = *possible.iter().max()?;
         if largest == 0 {
             return None;
         }
-        let with_margin = (largest as u128 * settings.peak_margin_percent as u128 / 100)
-            .min(u64::MAX as u128) as u64;
-        Some((with_margin.max(1), kept.len()))
+        Some((largest, possible.len()))
     }
 
     pub fn measured(&self, class: &str, settings: &Settings) -> Option<(u64, usize)> {

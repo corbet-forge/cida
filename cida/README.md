@@ -342,8 +342,22 @@ A run inside a run (the running seat `$CIDA_ADMIT_HELD` names, else one a parent
 the environment was cleared) that asks for no more than the outer one holds starts directly; a larger one is gated on memory, without the outer one counted and without queueing.
 
 Without a user manager (or with `--no-scope`) `admit run` starts the command as its own child and
-passes TERM, INT and HUP on. There is then no scope: no `MemoryHigh`, no `TasksMax`, nothing for the
-watcher to pause or stop, and no measured peak, so declare one with `--peak-mib`.
+passes TERM, INT and HUP on. There is then no scope: no `MemoryHigh`, no `TasksMax` and nothing for
+the watcher to pause or stop. The peak is still measured, and the largest of three readings
+counts: what the job's cgroup (or the nearest one above it with `memory.peak`) grew by, when the job
+is alone in it (only `cida` and its ancestors, in the whole subtree) and that peak rose during the
+run; and the largest sum of anonymous, shared and swapped memory over the command's process tree,
+looked at every half second, less often when a look takes long (it misses a shorter spike, file cache and processes that left the tree);
+and the largest single process that ended, as the kernel keeps it (only where it is larger than
+before the command started: it survives `exec`). Without the first of these, work
+spread over several short processes is measured too low. A page that several processes share counts once
+(`smaps_rollup`). With a cgroup reading nothing above its peak plus swap peak is recorded, and a
+figure above the machine's memory is never recorded; a stored one is ignored, so that its class is
+treated as never measured (its default, else alone as unmeasured) and is measured again. Under a
+memory limit of the caller the margin of a measured peak counts only as far as the limit leaves room.
+Where none gives a figure the run is reported "unmeasured" and nothing is recorded. A measurement
+is used from the next run of the class on, unless the caller passes `--peak-mib`, which always wins;
+a figure that should only count until then belongs in `--class-defaults`.
 
 `cida run` takes a place too: a ready item that waits for memory holds a waiting seat (a landing and
 its check as `queue`, the others as `normal`), a started job a running one. A seat that needs more

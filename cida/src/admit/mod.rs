@@ -24,6 +24,7 @@
 
 pub mod durations;
 pub mod events;
+pub mod held_peak;
 pub mod nix;
 pub mod peaks;
 pub mod probe;
@@ -985,6 +986,25 @@ impl PeakSource {
         }
     }
 
+    /// A measured peak keeps its margin only as far as the caller's limit leaves room for it: a
+    /// job that ran under that limit fits it, and the margin alone must not refuse its class. It is
+    /// never cut below what was measured.
+    pub(crate) fn within_limit(self, snapshot: &Snapshot, settings: &Settings) -> PeakSource {
+        let PeakSource::Measured { kib, runs } = self else {
+            return self;
+        };
+        let (Some(limit), Some(current)) = (snapshot.caller_limit, snapshot.caller_current) else {
+            return self;
+        };
+        let measured =
+            (u128::from(kib) * 100).div_ceil(u128::from(settings.peak_margin_percent.max(1)));
+        let measured = u64::try_from(measured).unwrap_or(u64::MAX).min(kib);
+        PeakSource::Measured {
+            kib: kib.min(limit.saturating_sub(current).max(measured)),
+            runs,
+        }
+    }
+
     pub fn is_unmeasured(&self) -> bool {
         matches!(self, PeakSource::Unmeasured(_))
     }
@@ -1079,6 +1099,7 @@ pub fn decide_with_reserved(
     peak: PeakSource,
     reserved_kib: u64,
 ) -> Decision {
+    let peak = peak.within_limit(snapshot, settings);
     let peak_kib = peak.kib().max(1);
     let mut reasons: Vec<String> = Vec::new();
 

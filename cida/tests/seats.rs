@@ -790,3 +790,100 @@ fn a_busy_gate_does_not_hold_a_run_that_has_ended() {
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("the run time is not recorded"), "{err}");
 }
+
+#[test]
+fn without_a_user_manager_the_peak_comes_from_the_cgroup_or_the_processes() {
+    let world = World::new();
+    let run = |class: &str, procs: &str, then: &str| -> u64 {
+        // `exec` keeps the pid, so the shell can name cida as the cgroup's process.
+        let script = format!(
+            "cd \"$ROOT\" && printf '1048576\\n' > cgroup/worker1/memory.peak && printf \"{procs}\" > cgroup/worker1/cgroup.procs && exec \"$BIN\" admit run --class {class} --peak-mib 64 --systemctl false --refault-window-ms 0 --proc-root \"$ROOT/proc\" --cgroup-root \"$ROOT/cgroup\" --state-dir \"$ROOT/held\" -- sh -c '{then}'"
+        );
+        let out = Command::new("sh")
+            .args(["-c", &script])
+            .env("ROOT", &world.root)
+            .env("BIN", env!("CARGO_BIN_EXE_cida"))
+            .env("CIDA_ADMIT_SHARED_DIR", &world.shared)
+            .env_remove("CIDA_ADMIT_HELD")
+            .output()
+            .expect("run");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        said.split_once("measured peak ")
+            .and_then(|(_, rest)| rest.split_once(" KiB recorded"))
+            .and_then(|(kib, _)| kib.parse().ok())
+            .unwrap_or_else(|| panic!("no measurement: {said}"))
+    };
+    // The cgroup grew by 1 GiB beyond the 1 MiB it held before the command started.
+    let grow = "echo 1074790400 > \"$ROOT/cgroup/worker1/memory.peak\"";
+    assert_eq!(run("alone", "$$\\n", grow), 1_048_576);
+    // A process of 100 MiB that is gone before anyone could look. With a stranger in it the cgroup
+    // says nothing about this run: only the processes count.
+    let short = "dd if=/dev/zero of=/dev/null bs=100M count=1 2>/dev/null";
+    assert!(run("short", "$$\\n", short) >= 100 * 1024);
+    let both = format!("{short}; {grow}");
+    let shared = run("shared", "$$\\n999999\\n", &both);
+    assert!((100 * 1024..1_048_576).contains(&shared), "{shared}");
+}
+
+#[test]
+fn a_stored_peak_above_the_machine_never_locks_its_class_out() {
+    let w = World::new();
+    let state = w.root.join("state-of/first");
+    std::fs::create_dir_all(&state).expect("state");
+    let peaks = state.join("peaks.json");
+    let write = |kib: &str| {
+        let text =
+            format!("{{\"classes\":{{\"heavy\":{{\"peaks_kib\":[{kib}],\"updated\":\"\"}}}}}}");
+        std::fs::write(&peaks, text).expect("peaks");
+    };
+    let run = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.args(["admit", "run", "--class", "heavy", "--systemctl", "false"]);
+        w.flags(&mut cmd, "first");
+        cmd.args(["--", "true"]).env("ROOT", &w.root);
+        finish(cmd.stderr(Stdio::piped()).spawn().expect("spawn"))
+    };
+    // The machine has 65536000 KiB. 131 GiB is no measurement: the class runs, as never measured.
+    write("137990000");
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("no measurement yet"), "{err}");
+    // So is a figure that only the margin lifts above the machine.
+    write("60000000");
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("no measurement yet"), "{err}");
+    // A later, smaller measurement is what the class is from then on.
+    write("137990000,1048576");
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("1.2 GiB measured over 1 run"), "{err}");
+}
+
+#[test]
+fn the_margin_alone_never_refuses_a_class_under_the_callers_limit() {
+    let w = World::new();
+    let state = w.root.join("state-of/first");
+    std::fs::create_dir_all(&state).expect("state");
+    let cgroup = w.root.join("cgroup/worker1");
+    std::fs::write(cgroup.join("memory.max"), "1073741824\n").expect("max");
+    std::fs::write(cgroup.join("memory.current"), "4194304\n").expect("current");
+    let run = |kib: u64| {
+        let text =
+            format!("{{\"classes\":{{\"heavy\":{{\"peaks_kib\":[{kib}],\"updated\":\"\"}}}}}}");
+        std::fs::write(state.join("peaks.json"), text).expect("peaks");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.args(["admit", "run", "--class", "heavy", "--systemctl", "false"]);
+        w.flags(&mut cmd, "first");
+        cmd.args(["--", "true"]).env("ROOT", &w.root);
+        finish(cmd.stderr(Stdio::piped()).spawn().expect("spawn"))
+    };
+    // 908 MiB ran under 1 GiB; with the margin it would be 1090 MiB.
+    let (code, err) = run(930_120);
+    assert_eq!(code, Some(0), "{err}");
+    // What did not fit the limit even without the margin still cannot run there.
+    let (code, err) = run(1_100_000);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("too-large"), "{err}");
+}

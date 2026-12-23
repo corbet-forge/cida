@@ -16,6 +16,7 @@
 //! `memory.peak` and removes the reservation. Anything failing in the arming steps means
 //! the command is not started (exit 4).
 
+use crate::admit::held_peak;
 use crate::admit::peaks;
 use crate::admit::probe::{parse_proc_self_cgroup, Probe};
 use crate::admit::reservations::{self, ResState};
@@ -230,7 +231,13 @@ impl Seating {
             3
         };
         seats::prepare(&dir, settings.seats.shared).map_err(fail)?;
-        let peak = resolve_peak(request, &settings, &peaks::load(&opts.state_dir)).kib();
+        let snapshot = probe_impl.snapshot(std::time::Duration::ZERO).ok();
+        let resolved = resolve_peak(request, &settings, &peaks::load(&opts.state_dir));
+        let peak = match &snapshot {
+            Some(snapshot) => resolved.within_limit(snapshot, &settings),
+            None => resolved,
+        }
+        .kib();
         let named = std::env::var(seats::HELD_ENV).ok();
         let gate = seats::gate(&dir).map_err(fail)?;
         seats::sweep(&dir);
@@ -241,10 +248,7 @@ impl Seating {
             }
         }
         // What can never start takes no seat: others would count it until it is refused.
-        let limit = probe_impl
-            .snapshot(std::time::Duration::ZERO)
-            .ok()
-            .and_then(|s| s.caller_limit);
+        let limit = snapshot.and_then(|s| s.caller_limit);
         if crate::admit::never_fits(&settings, request.floor_slots, peak, limit) {
             drop(gate);
             settings.seats.inside = outer.map(|s| s.place.id);
@@ -338,6 +342,25 @@ fn run_held(command: &[String], seat_id: &str) -> Result<i32, String> {
     status
         .map(child_exit_code)
         .map_err(|e| format!("cannot wait for '{prog}': {e}"))
+}
+
+/// What a run without a scope teaches its class: a measured peak, or nothing.
+fn record_held_peak(
+    state_dir: &Path,
+    request: &Request,
+    measured: Result<u64, &str>,
+    settings: &Settings,
+) {
+    match measured {
+        Ok(kib) => {
+            let repo = request.repo.as_deref();
+            match peaks::record_and_save_for(state_dir, &request.class, repo, kib, settings) {
+                Ok(()) => eprintln!("cida admit: measured peak {kib} KiB recorded"),
+                Err(e) => eprintln!("cida admit: the measured peak is not recorded: {e}"),
+            }
+        }
+        Err(why) => eprintln!("cida admit: peak unmeasured, nothing recorded: {why}"),
+    }
 }
 
 enum AttemptOutcome {
@@ -517,9 +540,15 @@ fn run_scope_attempt(
         }
     }
     if !scope {
-        eprintln!("cida admit: no scope; the reservation is held by this process (no MemoryHigh, no TasksMax, no measured peak)");
-        return AttemptOutcome::Done(match run_held(&opts.command, &id) {
+        eprintln!("cida admit: no scope; the reservation is held by this process (no MemoryHigh, no TasksMax)");
+        let me = std::process::id();
+        let before = held_peak::largest_child_kib();
+        let meter = held_peak::Meter::begin(&opts.proc_root, &opts.cgroup_root, me, before);
+        let ran = run_held(&opts.command, &id);
+        let measured = meter.end(held_peak::largest_child_kib());
+        return AttemptOutcome::Done(match ran {
             Ok(code) => {
+                record_held_peak(state_dir, request, measured, settings);
                 if code == 0 {
                     note_run_time(seat.as_ref(), request, settings);
                     if let Some(work_id) = request.work_id.as_deref() {
