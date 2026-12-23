@@ -235,7 +235,7 @@ impl Seating {
             .snapshot(std::time::Duration::ZERO)
             .ok()
             .and_then(|s| s.caller_limit);
-        if request.floor_slots == 0 && crate::admit::never_fits(&settings, peak, limit) {
+        if crate::admit::never_fits(&settings, request.floor_slots, peak, limit) {
             drop(gate);
             settings.seats.inside = outer.map(|s| s.place.id);
             return Ok(Start::Seated(Box::new(Seating {

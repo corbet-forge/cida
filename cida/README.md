@@ -310,12 +310,14 @@ The seat names the holder (pid, start time, uid, host); the lock, not the pid, s
 The seat directory is the machine's **shared directory** when one is configured, in this order:
 `--shared-dir`, `$CIDA_ADMIT_SHARED_DIR`, the config key `shared_dir`, or the one line of
 `/etc/cida/shared-dir`. Without one it is `<state dir>/seats`. A configured directory is never
-created by `cida` and never replaced by a private one: when it is missing, unreadable, not writable
-or full, `admit run`, `admit reserve` and `cida nix` (on what it would book) refuse with exit 3, the
-plain gate with exit 1, and nothing is started. A live seat that cannot be read is the same case,
+created by `cida` and never replaced by a private one: when it is missing, unreadable or not
+writable, `admit run`, `admit reserve` and `cida nix` (on what it would book) refuse with exit 3, the
+plain gate with exit 1, and nothing is started. When it is only full, no seat can be written:
+`admit run` and `cida nix` refuse with exit 3; the plain gate and `reserve` take no seat there and
+are not refused for it. A live seat that cannot be read is the same case,
 with the reason `seats`: no floor passes it. A request larger than the machine's `MemTotal`, or than
 the caller's own memory limit, is refused with the added reason `too-large` and is never waited on
-(a caller with a floor is left as it is: its floor may still grant it). A seat file is never changed
+(a floor may still grant what is larger than the machine; it never lifts the caller's own limit). A seat file is never changed
 in place, a new content is renamed over it, so readers need no lock.
 
 Whoever declares the directory gives write access to the accounts that admit (a group, setgid, no

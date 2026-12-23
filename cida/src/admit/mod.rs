@@ -1145,7 +1145,14 @@ pub fn decide_with_reserved(
     }
     let allow = granted >= 1 && (reasons.is_empty() || floored);
     // A refusal that no waiting can clear is not waited on. A floor may still grant it later.
-    if !allow && request.floor_slots == 0 && never_fits(settings, peak_kib, snapshot.caller_limit) {
+    if !allow
+        && never_fits(
+            settings,
+            request.floor_slots,
+            peak_kib,
+            snapshot.caller_limit,
+        )
+    {
         reasons.push("too-large".to_string());
     }
 
@@ -1166,12 +1173,18 @@ pub fn decide_with_reserved(
     }
 }
 
-/// Larger than the whole machine, or than the caller's own limit. Judged only for an entry point
+/// Larger than the whole machine, or than the caller's own limit. A floor may grant what is larger
+/// than the machine, never what is larger than the caller's limit. Judged only for an entry point
 /// that read `MemTotal`; a library caller that set none keeps its reasons as they were.
-pub(crate) fn never_fits(settings: &Settings, peak_kib: u64, caller_limit: Option<u64>) -> bool {
-    settings
-        .mem_total_kib
-        .is_some_and(|total| peak_kib > total || caller_limit.is_some_and(|limit| peak_kib > limit))
+pub(crate) fn never_fits(
+    settings: &Settings,
+    floor_slots: u64,
+    peak_kib: u64,
+    caller_limit: Option<u64>,
+) -> bool {
+    settings.mem_total_kib.is_some_and(|total| {
+        (floor_slots == 0 && peak_kib > total) || caller_limit.is_some_and(|limit| peak_kib > limit)
+    })
 }
 
 /// The cooldown refusal: when a cooldown is configured and the last admission is

@@ -506,6 +506,17 @@ fn what_can_never_start_is_refused_at_once_and_holds_nobody_up() {
     assert_eq!(code, Some(3), "{err}");
     assert!(err.contains("too-large"), "{err}");
     assert!(start.elapsed() < Duration::from_secs(20), "it waited");
+    // A floor does not lift the caller's own limit, so it does not wait on it either.
+    let floor = ["--floor-slots", "1", "--wait", "--wait-timeout-s", "60"];
+    let (code, err) = finish(w.hold("a", 4096, "a", &floor));
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("too-large"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(20), "it waited");
+    assert!(w.seats().is_empty());
+    // Without such a limit a floor still grants more than the machine has, when nothing else runs.
+    std::fs::write(w.root.join("cgroup/worker1/memory.max"), "max\n").expect("write");
+    let (code, err) = finish(w.hold("a", 102_400, "solo", &floor).tap_release(&w, "solo"));
+    assert_eq!(code, Some(0), "{err}");
 }
 
 #[test]

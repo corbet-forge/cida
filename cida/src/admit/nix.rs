@@ -357,7 +357,7 @@ fn book_seat(
     )
     .ok()
     .and_then(|s| s.caller_limit);
-    if never_fits(&settings, peak_kib, limit) {
+    if never_fits(&settings, 0, peak_kib, limit) {
         return Err(NotBooked::Refused("too-large".to_string()));
     }
     let uid = reservations::self_uid(&proc_root_of(parsed));
