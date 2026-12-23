@@ -27,12 +27,12 @@
 //! Each such start is counted in `<id>.passed` beside the seat, and after [`PASSES`] of them
 //! nothing passes it any more, so it gets the room as soon as what runs has ended.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The machine's own setting: one line, the absolute path of the shared directory.
 pub const MACHINE_FILE: &str = "/etc/cida/shared-dir";
@@ -173,7 +173,7 @@ pub fn prepare(dir: &Path, shared: bool) -> Result<(), String> {
 }
 
 /// Create a file for every account that may use the directory, whatever this process's umask is.
-fn create_for_all(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_for_all(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -186,6 +186,28 @@ fn create_for_all(path: &Path) -> std::io::Result<File> {
 
 /// Take the gate: blocks until no other caller is between its check and its reservation.
 pub fn gate(dir: &Path) -> Result<Gate, String> {
+    let (file, path) = gate_file(dir)?;
+    file.lock()
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(Gate { _file: file })
+}
+
+/// [`gate`] for a caller that has something to lose by waiting: it gives up after `limit`.
+pub(crate) fn gate_within(dir: &Path, limit: Duration) -> Result<Gate, String> {
+    let (file, path) = gate_file(dir)?;
+    let end = Instant::now() + limit;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Gate { _file: file }),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+        }
+    }
+}
+
+fn gate_file(dir: &Path) -> Result<(File, PathBuf), String> {
     let path = dir.join("gate.lock");
     let file = match create_for_all(&path) {
         Ok(f) => f,
@@ -196,9 +218,7 @@ pub fn gate(dir: &Path) -> Result<Gate, String> {
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?,
         Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
     };
-    file.lock()
-        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-    Ok(Gate { _file: file })
+    Ok((file, path))
 }
 
 fn now_ns() -> u64 {

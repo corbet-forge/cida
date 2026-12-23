@@ -273,6 +273,21 @@ impl Seating {
     }
 }
 
+/// A successful run tells how long its class takes. Never fails the run.
+fn note_run_time(seat: Option<&seats::Held>, request: &Request, settings: &Settings) {
+    let Some(since) = seat.and_then(|held| held.seat.since) else {
+        return;
+    };
+    let Some(dir) = &settings.seats.dir else {
+        return;
+    };
+    let seconds = u64::try_from(reservations::now_epoch().saturating_sub(since)).unwrap_or(0);
+    let window = settings.peak_window;
+    if let Err(e) = crate::admit::durations::record(dir, &request.class, seconds, window) {
+        eprintln!("cida admit: the run time is not recorded: {e}");
+    }
+}
+
 /// A run inside a run that already holds enough: the command, without a second reservation.
 fn run_covered(opts: &RunToEnter) -> i32 {
     spawn_and_wait(&opts.command).unwrap_or_else(|e| {
@@ -506,6 +521,7 @@ fn run_scope_attempt(
         return AttemptOutcome::Done(match run_held(&opts.command, &id) {
             Ok(code) => {
                 if code == 0 {
+                    note_run_time(seat.as_ref(), request, settings);
                     if let Some(work_id) = request.work_id.as_deref() {
                         let _ = crate::admit::requeue::clear_mark(state_dir, work_id);
                     }
@@ -592,6 +608,9 @@ fn run_scope_attempt(
     if still_pending {
         eprintln!("cida admit: the scope could not be started (systemd-run exited {code})");
         return AttemptOutcome::Done(5);
+    }
+    if code == 0 {
+        note_run_time(seat.as_ref(), request, settings);
     }
     AttemptOutcome::Done(code)
 }

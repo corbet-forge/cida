@@ -1121,7 +1121,8 @@ impl Dispatcher {
                 } else {
                     format!(
                         "memory: free {} - reserved {} - want {} < floor {}",
-                        reading.headroom_kib.saturating_mul(1024),
+                        dispatch_free_kib(reading, self.rule.arc_credit_percent)
+                            .saturating_mul(1024),
                         decision.reserved_kib.saturating_mul(1024),
                         decision.allowance_kib.saturating_mul(1024),
                         decision.floor_kib.saturating_mul(1024)

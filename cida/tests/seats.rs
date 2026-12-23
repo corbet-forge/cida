@@ -714,3 +714,79 @@ fn a_waiter_that_does_not_fit_although_nothing_runs_holds_nobody_up_and_says_so(
         "{err}"
     );
 }
+
+#[test]
+fn successful_runs_leave_their_time_and_overdue_reads_it() {
+    let w = World::new();
+    let overdue = |now: i64| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.args(["admit", "overdue", "--now-epoch", &now.to_string()])
+            .arg("--proc-root")
+            .arg(w.root.join("proc"))
+            .arg("--shared-dir")
+            .arg(&w.shared)
+            .arg("--state-dir")
+            .arg(w.root.join("state-of/probe"));
+        let out = cmd.output().expect("run");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let record = || std::fs::read_to_string(w.shared.join("durations.json")).unwrap_or_default();
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs(),
+    )
+    .expect("time");
+    // A run that fails teaches nothing.
+    let (code, err) = finish(w.run("a", 64, &[], "exit 7").spawn().expect("spawn"));
+    assert_eq!(code, Some(7), "{err}");
+    assert_eq!(record(), "");
+    let held = w.hold("a", 64, "first", &[]);
+    until("first", || w.started() == ["first"]);
+    let (code, out) = overdue(now + 100_000);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.starts_with("no-history state=running class=heavy "),
+        "{out}"
+    );
+    w.release("first");
+    assert_eq!(finish(held).0, Some(0));
+    assert!(record().contains("\"heavy\":["), "{}", record());
+    assert_eq!(overdue(now + 100_000), (Some(0), String::new()));
+    let held = w.hold("a", 64, "second", &[]);
+    until("second", || w.started().len() == 2);
+    assert_eq!(overdue(now + 60).0, Some(0));
+    let (code, out) = overdue(now + 100_000);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(
+        out.starts_with("overdue state=running class=heavy pid=") && out.contains(" limit_s=3600 "),
+        "{out}"
+    );
+    w.release("second");
+    assert_eq!(finish(held).0, Some(0));
+    // Seats that cannot be read are not "nothing is overdue".
+    std::fs::write(w.shared.join("durations.json"), "junk").expect("write");
+    assert_eq!(overdue(now).0, Some(1));
+}
+
+#[test]
+fn a_busy_gate_does_not_hold_a_run_that_has_ended() {
+    let w = World::new();
+    let script = "echo first >> \"$ROOT/started\"; while [ ! -e \"$ROOT/release-first\" ]; do sleep 0.02; done";
+    let held = w
+        .run("a", 64, &[], script)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    until("first", || w.started() == ["first"]);
+    let gate = std::fs::File::open(w.shared.join("gate.lock")).expect("gate");
+    gate.lock().expect("lock");
+    w.release("first");
+    let (code, err) = finish(held);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("the run time is not recorded"), "{err}");
+}

@@ -1483,6 +1483,9 @@ allowance_mib = 1024
     // Both reviews passed the job that does not fit. The first started while nothing ran, which is
     // not counted; the second beside it.
     assert_eq!(seats::passes(&dir, "big"), 1);
+    // The jobs that ended with 0 left their run time for their kind.
+    let times = fs::read_to_string(dir.join("durations.json")).expect("durations");
+    assert!(times.contains("\"review\":["), "{times}");
     // The held attempt keeps a waiting place, which asks for its peak and the headroom floor.
     let places: Vec<_> = seats::scan(&dir)
         .expect("scan")

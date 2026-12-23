@@ -352,6 +352,27 @@ gate's figure, ARC credit included. A job is inside its own item's run and no ot
 names the seat in the job's environment, and for a job that clears it the seat covers the process
 tree of that job only. While the ledger takes nothing, the dispatcher gives up its waiting seats.
 
+`admit overdue` lists who holds a seat for longer than its class takes, for an alarm. It only reads,
+runs as any account that admits (the seats, `gate.lock` and `durations.json` are 0660 for their
+group) and takes `--shared-dir`, `--state-dir` and `--config`. Exit 0: nothing is
+overdue; 3: something is; 1: the seats or the record cannot be read, or `gate.lock` cannot be had in
+10 s. One line per finding, `key=value`, never a path or an argument:
+
+```
+overdue state=running class=<kind> pid=<n> uid=<n> host=<name> age_s=<n> limit_s=<n> longest_s=<n> id=<seat>
+overdue state=waiting class=<kind> pid=<n> uid=<n> host=<name> age_s=<n> limit_s=120 longest_s=<n> id=<seat>
+no-history state=running class=<kind> pid=<n> uid=<n> host=<name> age_s=<n> id=<seat>
+```
+
+The times are those of `admit run` and of the jobs of `cida run` that ended with 0: the last
+`peak_window` of each class, in `durations.json` in the seat directory. The limit is twice the longest
+of them and at least 3600 s; a longer run is recorded as the limit, so that a class that really grew
+gets there in a few runs. A class without history is listed as `no-history` and is not overdue. A
+waiter is overdue when no seat runs and it has waited more than 120 s. Work that holds no seat
+(`admit reserve`, jobs a restarted dispatcher adopted) does not count as running, so a waiter beside
+it is reported. `cida nix` bookings give
+no times: their end is not seen.
+
 Not covered: `admit reserve` counts the seats, but its own reservation stays in its account's
 `reservations.json`, which other accounts do not read; jobs a restarted dispatcher adopts have no
 seat.
@@ -759,7 +780,7 @@ to the forge a commit is just pushed.
 expired/dead leases, samples host/cgroup memory and pressure sensors, commissions ready slices,
 and starts every ready item that fits until none fits:
 
-- **Fits**: effective headroom `H = min(MemAvailable, finite cgroup limit - current)` minus
+- **Fits**: effective headroom `H = min(MemAvailable + the ARC credit, finite cgroup limit - current)` minus
   outstanding startup allowances `B` minus the job's own allowance `A` is at least 4 GiB, and
   sustained memory pressure (`full` PSI >= 1% AND swap-out >= 10 MiB/s across two consecutive
   5-second windows) is false. Swap-in alone never vetoes; elapsed time never forces admission.

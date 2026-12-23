@@ -22,6 +22,7 @@
 //! and arms the reservation), and the watcher stops ONLY such a scope — eligibility by
 //! exclusion (pid trees, attached cgroups, pre-existing scopes) is gone by construction.
 
+pub mod durations;
 pub mod events;
 pub mod nix;
 pub mod peaks;
@@ -1674,7 +1675,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--priority queue|normal|background] [--shared-dir <dir>] [--no-scope] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--priority queue|normal|background] [--shared-dir <dir>] [--no-scope] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit overdue [--shared-dir <dir>] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -2335,7 +2336,7 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                 let v = value(&mut i)?;
                 settings.stops_file = Some(v);
             }
-            "--now-epoch" if mode == "status" || mode == "reserve" || mode == "release" => {
+            "--now-epoch" if matches!(mode, "status" | "reserve" | "release" | "overdue") => {
                 let v = value(&mut i)?;
                 p.now_epoch = Some(
                     v.parse::<i64>()
@@ -2399,26 +2400,34 @@ pub(crate) fn use_seats(parsed: &mut Parsed, state_dir: &std::path::Path) -> Res
     use_seats_in(&mut parsed.settings, state_dir, proc_root.as_deref())
 }
 
-/// [`use_seats`] for a caller with settings of its own.
-pub(crate) fn use_seats_in(
-    settings: &mut Settings,
-    state_dir: &std::path::Path,
+/// The machine's shared seat directory, when one is configured. Touches nothing in it.
+fn shared_seat_dir(
+    settings: &Settings,
     faked_proc_root: Option<&std::path::Path>,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let faked_proc = faked_proc_root.is_some();
-    let meminfo = faked_proc_root
-        .unwrap_or(std::path::Path::new("/proc"))
-        .join("meminfo");
-    settings.mem_total_kib = std::fs::read_to_string(meminfo)
-        .ok()
-        .and_then(|c| probe::parse_mem_total(&c));
     let machine_file = match env_var("CIDA_ADMIT_SHARED_DIR_FILE") {
         Ok(f) => Some(PathBuf::from(f)),
         // A caller that fakes /proc (the tests) is not this machine.
         Err(_) if faked_proc => None,
         Err(_) => Some(PathBuf::from(seats::MACHINE_FILE)),
     };
-    let shared = seats::configured(settings.shared_dir.as_deref(), machine_file.as_deref())?;
+    seats::configured(settings.shared_dir.as_deref(), machine_file.as_deref())
+}
+
+/// [`use_seats`] for a caller with settings of its own.
+pub(crate) fn use_seats_in(
+    settings: &mut Settings,
+    state_dir: &std::path::Path,
+    faked_proc_root: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let meminfo = faked_proc_root
+        .unwrap_or(std::path::Path::new("/proc"))
+        .join("meminfo");
+    settings.mem_total_kib = std::fs::read_to_string(meminfo)
+        .ok()
+        .and_then(|c| probe::parse_mem_total(&c));
+    let shared = shared_seat_dir(settings, faked_proc_root)?;
     if let Some(dir) = &shared {
         seats::prepare(dir, true)?;
     }
@@ -2777,6 +2786,7 @@ pub fn admit_main(args: &[String]) -> i32 {
         Some("run") => return run_main(&args[1..]),
         Some("enter") => return enter_main(&args[1..]),
         Some("list") => return list_main(&args[1..]),
+        Some("overdue") => return overdue_main(&args[1..]),
         Some("watch") => return watch_main(&args[1..]),
         _ => {}
     }
@@ -3232,6 +3242,43 @@ fn record_main(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("cida admit: {e}");
+            1
+        }
+    }
+}
+
+/// `cida admit overdue`: the holders of the machine's seats that are past their class's run times
+/// (see [`durations::look`]). Reads only. Exit 0 nothing overdue, 3 something is, 1 the seats
+/// cannot be read, 2 usage.
+fn overdue_main(args: &[String]) -> i32 {
+    let parsed = match parse_args(args, "overdue") {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let now = parsed.now_epoch.unwrap_or_else(reservations::now_epoch);
+    let found = shared_seat_dir(&parsed.settings, parsed.proc_root.as_deref()).and_then(|shared| {
+        let own = state_dir.join("seats");
+        match shared {
+            Some(dir) => durations::look(&dir, now),
+            // Nothing was ever admitted from this state directory.
+            None if !own.exists() => Ok(durations::Findings::default()),
+            None => durations::look(&own, now),
+        }
+    });
+    match found {
+        Ok(found) => {
+            for line in &found.lines {
+                print_line(line);
+            }
+            if found.overdue {
+                3
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("cida admit overdue: {e}");
             1
         }
     }

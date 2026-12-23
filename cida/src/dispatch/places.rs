@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::admit::seats::{self, Own, Room};
-use crate::admit::{never_fits, reservations, Settings};
+use crate::admit::{durations, never_fits, reservations, Settings};
 use crate::ledger::model::ItemKind;
 
 /// A landing and its check go first; `cida run` has no background work of its own.
@@ -124,6 +124,18 @@ impl Places {
         };
         let _gate = seats::gate(dir)?;
         held.covers(pid)
+    }
+
+    /// The item's job has ended with 0: how long it ran is part of what its class takes.
+    pub(super) fn ran(&self, item: &str, settings: &Settings, now: i64) -> Result<(), String> {
+        let (Some(dir), Some(held)) = (&settings.seats.dir, self.running.get(item)) else {
+            return Ok(());
+        };
+        let Some(since) = held.seat.since else {
+            return Ok(());
+        };
+        let seconds = u64::try_from(now.saturating_sub(since)).unwrap_or(0);
+        durations::record(dir, &held.seat.class, seconds, settings.peak_window)
     }
 
     /// Give up the places of items that no longer wait and of jobs that no longer run.

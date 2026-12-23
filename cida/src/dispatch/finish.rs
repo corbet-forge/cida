@@ -45,7 +45,18 @@ impl Dispatcher {
         if done.timed_out {
             self.stats.timed_out += 1;
         }
-        if self.finish(&job, &done).is_err() {
+        let now = reservations::now_epoch();
+        let unstored = self.finish(&job, &done).is_err();
+        // After the outcome is in the ledger: the run time may wait for the gate.
+        if done.exit_code == 0 && !done.timed_out {
+            if let Err(e) = self
+                .places
+                .ran(&done.item_id, &self.opts.admit_settings, now)
+            {
+                eprintln!("cida run: the run time is not recorded: {e}");
+            }
+        }
+        if unstored {
             self.unfinished.push((job, done));
         }
     }
