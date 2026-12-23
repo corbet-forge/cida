@@ -621,6 +621,9 @@ fn cli_config_repo_peaks_and_blocking_wait() {
     let proc2 = proc.clone();
     let state2 = state.clone();
     let cgroup2 = cgroup.clone();
+    // Taken before the clearer starts, so that the lower bound below does not depend on how soon
+    // this thread runs again.
+    let started = std::time::Instant::now();
     let handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(400));
         let _ = hold_id;
@@ -635,7 +638,6 @@ fn cli_config_repo_peaks_and_blocking_wait() {
         let _ = std::fs::write(state2.join("reservations.json"), format!("{doc}\n"));
         let _ = (bin2, cgroup2);
     });
-    let started = std::time::Instant::now();
     let mut cmd = std::process::Command::new(bin);
     cmd.args([
         "admit",
@@ -1454,9 +1456,50 @@ fn cli_admit_run_wait_json_single_verdict() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Run `run` with a `<proc>/vmstat` that reads `first` once and `second` from then on, so that the
+/// two samples of the probe see the two readings however late its process starts. The first reading
+/// comes through a pipe; while the reader has it open, the second takes its place.
+fn with_two_vmstat_readings<T>(
+    proc: &std::path::Path,
+    first: &'static str,
+    second: &str,
+    run: impl FnOnce() -> T,
+) -> T {
+    let vmstat = proc.join("vmstat");
+    let next = proc.join("vmstat.next");
+    std::fs::write(&next, second).expect("second reading");
+    let _ = std::fs::remove_file(&vmstat);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&vmstat)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo: {made}");
+    let path = vmstat.clone();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("a reader of vmstat");
+        std::fs::rename(&next, &path).expect("second reading in place");
+        pipe.write_all(first.as_bytes()).expect("first reading");
+    });
+    let out = run();
+    // If nothing ever read it, a reader of our own lets the writer finish instead of hanging.
+    let unread = (!writer.is_finished()).then(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&vmstat)
+    });
+    writer.join().expect("writer");
+    drop(unread);
+    out
+}
+
 /// Slice 02: active swap refuses with the `swapin` reason through the real
-/// binary. The probe takes two vmstat readings `refault_window_ms` apart, so a
-/// background thread advances `pswpin`/`workingset_refault_anon` between them:
+/// binary. The probe takes two vmstat readings `refault_window_ms` apart, and
+/// `pswpin`/`workingset_refault_anon` advance between them:
 /// swap-in at/above the gate together with anon refaults refuses as `swapin`,
 /// while quiet swap admits however pressured the machine looks.
 #[test]
@@ -1513,21 +1556,12 @@ fn cli_active_swap_refuses_swapin_reason() {
     };
 
     // Quiet swap (counters barely move) under max `some` pressure: admitted.
-    std::fs::write(
-        proc.join("vmstat"),
+    let out = with_two_vmstat_readings(
+        &proc,
         "workingset_refault_file 100\nworkingset_refault_anon 100\npswpout 100\npswpin 100\n",
-    )
-    .expect("w");
-    let proc_w = proc.clone();
-    let advancer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = std::fs::write(
-            proc_w.join("vmstat"),
-            "workingset_refault_file 200\nworkingset_refault_anon 110\npswpout 200\npswpin 110\n",
-        );
-    });
-    let out = run(&[]);
-    advancer.join().expect("advancer");
+        "workingset_refault_file 200\nworkingset_refault_anon 110\npswpout 200\npswpin 110\n",
+        || run(&[]),
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1539,21 +1573,12 @@ fn cli_active_swap_refuses_swapin_reason() {
 
     // Active swap: pswpin advances 6000 pages over the 0.6 s window (10000/s,
     // above the 2560/s gate) with anon refaults advancing too: refuse `swapin`.
-    std::fs::write(
-        proc.join("vmstat"),
+    let out = with_two_vmstat_readings(
+        &proc,
         "workingset_refault_file 100\nworkingset_refault_anon 100\npswpout 100\npswpin 100\n",
-    )
-    .expect("w");
-    let proc_w = proc.clone();
-    let advancer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = std::fs::write(
-            proc_w.join("vmstat"),
-            "workingset_refault_file 200\nworkingset_refault_anon 10600\npswpout 200\npswpin 6100\n",
-        );
-    });
-    let out = run(&[]);
-    advancer.join().expect("advancer");
+        "workingset_refault_file 200\nworkingset_refault_anon 10600\npswpout 200\npswpin 6100\n",
+        || run(&[]),
+    );
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -1852,10 +1877,12 @@ fn cli_guard_single_instance_lock() {
         "the recovered pause was resumed: {events}"
     );
 
-    // Release the lock (drop): a fresh long-running guard acquires it at
+    // Release the lock: a fresh long-running guard acquires it at
     // once and starts. A long-running guard loops forever, so prove it
     // started by observing that it is still running after a grace period
-    // (a refusal would have exited 1 at once), then kill it.
+    // (a refusal would have exited 1 at once), then kill it. Released by name: closing is not
+    // enough while a child that another test is starting holds a copy of the open file.
+    holder.unlock().expect("release");
     drop(holder);
     let bin = env!("CARGO_BIN_EXE_cida");
     let mut cmd = std::process::Command::new(bin);

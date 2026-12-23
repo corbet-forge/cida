@@ -8,12 +8,14 @@ use std::process::Command;
 /// A file this process wrote cannot be relied on: another test thread may have forked while the
 /// write descriptor was open, and until that child execs, running the file fails with "Text file
 /// busy". So a child process writes a fresh copy, which this process never holds open, and renames
-/// it over the original.
+/// it over the original. `tee` and not `cp`: the copy must have blocks of its own, because a test
+/// may write the file again, and overwriting a cloned file can fail with an I/O error on some ZFS
+/// versions.
 pub fn make_executable(path: &Path) {
     let status = Command::new("sh")
         .args([
             "-c",
-            r#"cp "$1" "$1.$$" && chmod 755 "$1.$$" && mv -f "$1.$$" "$1""#,
+            r#"tee "$1.$$" <"$1" >/dev/null && chmod 755 "$1.$$" && mv -f "$1.$$" "$1""#,
             "sh",
         ])
         .arg(path)

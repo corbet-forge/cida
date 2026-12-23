@@ -1501,11 +1501,16 @@ mod tests {
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started2 = started.clone();
         let state_path = state.path().to_path_buf();
+        // The writer holds the lock until it is told: a read that waits for the lock is then told
+        // apart from a slow one without a time bound that a loaded machine can miss.
+        let (release, until_released) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
+            let mut told = false;
             let _ = reservations::with_reservations(&state_path, "b", |_| {
                 started2.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(300));
+                told = until_released.recv_timeout(Duration::from_secs(60)).is_ok();
             });
+            told
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !started.load(Ordering::SeqCst) {
@@ -1513,15 +1518,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         let settings = Settings::default();
-        let started_at = std::time::Instant::now();
         let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
-        let elapsed = started_at.elapsed();
+        let _ = release.send(());
         assert_eq!(report.workers.len(), 1);
         assert!(
-            elapsed < Duration::from_millis(100),
-            "collect_status took {elapsed:?} while the lock was held"
+            handle.join().expect("writer"),
+            "collect_status returned only after the writer had given up the lock"
         );
-        handle.join().expect("writer");
     }
 
     fn write_vmstat(proc: &Path, pswpin: u64, refault_anon: u64) {

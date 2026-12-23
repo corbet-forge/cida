@@ -6274,6 +6274,9 @@ mod tests {
             .expect("live lock creates the dir")
             .expect("holder");
         assert!(missing.exists(), "the live form creates the state dir");
+        // Released by name: closing is not enough while a child that another test is starting
+        // holds a copy of the open file.
+        held.unlock().expect("release");
         drop(held);
 
         // Existing dir under the non-creating form still locks normally.
@@ -6395,9 +6398,12 @@ mod tests {
             "admit watch must arm PSI trigger with configured stall/window"
         );
 
-        // `--no-psi --psi` (last wins): PSI armed again.
+        // `--no-psi --psi` (last wins): PSI armed again. It has a state directory of its own: the
+        // first run's lock on `guard.lock` can outlive that run for a moment, because a child
+        // that another test is starting holds a copy of the open file until it has execed.
         let mut waiter2 = events::FakeWaiter::new();
         let mut args2 = args.clone();
+        args2[1] = root.join("state2").to_string_lossy().into_owned();
         args2.push("--no-psi".into());
         args2.push("--psi".into());
         assert_eq!(watch_with_waiter(&args2, &mut waiter2, &units, Some(1)), 0);

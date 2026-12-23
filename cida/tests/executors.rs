@@ -7,7 +7,6 @@ mod test_exe;
 use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, RefusalReason, WorkItem};
 use cida::ledger::Ledger;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -674,7 +673,7 @@ fn a_replay_keeps_the_verdict_only_for_the_identical_change() {
         "#!/usr/bin/env bash\nfor a; do [ \"$a\" != diff-tree ] || exit 1; done\n\
          PATH=${PATH#*:} exec git \"$@\"\n",
     );
-    fs::set_permissions(broken.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    test_exe::make_executable(&broken.join("git"));
     let land_with = |may_rewrite: &str, path: Option<&Path>| {
         let result = rig.root.join("landing-result.json");
         let _ = fs::remove_file(&result);

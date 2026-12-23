@@ -2,6 +2,9 @@
 //! callers at once, a killed holder, a directory that cannot be used or is full, a second account,
 //! the order of the waiters and a run inside a run. No user manager: the reservation is the seat.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -329,7 +332,10 @@ fn two_accounts_share_the_seats_whatever_their_umask() {
     let out = list.output().expect("list");
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(doc["seats"][0]["uid"], serde_json::json!(4242), "{doc}");
-    // It ends (the lock is gone): it no longer counts, and the next caller removes it.
+    // It ends (the lock is gone): it no longer counts, and the next caller removes it. Released by
+    // name: closing is not enough while a child that another test is starting holds a copy of the
+    // open file.
+    file.unlock().expect("release");
     drop(file);
     w.release("b");
     let (code, err) = finish(w.hold("b", 4096, "b", &[]));
@@ -418,7 +424,7 @@ fn the_booked_nix_keeps_its_seat_and_an_unusable_directory_runs_nothing() {
     let w = World::new();
     let nix = w.root.join("nix");
     std::fs::write(&nix, "#!/bin/sh\necho nix >> \"$ROOT/started\"; while [ ! -e \"$ROOT/release-nix\" ] && [ -d \"$ROOT\" ]; do sleep 0.02; done\n").expect("write");
-    std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    test_exe::make_executable(&nix);
     let shim = |shared: &Path| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
         cmd.args(["nix", "--real-nix"])
@@ -553,7 +559,7 @@ fn a_waiter_is_not_woken_by_its_own_attempt() {
     // Every attempt of a waiter asks the user manager once: count them.
     let asked = w.root.join("asked");
     std::fs::write(&asked, "#!/bin/sh\necho x >> \"$ROOT/attempts\"\nexit 1\n").expect("write");
-    std::fs::set_permissions(&asked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    test_exe::make_executable(&asked);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
     cmd.args(["admit", "run", "--class", "heavy", "--peak-mib", "8192"])
         .args(["--wait", "--wait-timeout-s", "60", "--systemctl"])
@@ -639,7 +645,7 @@ fn stand_in_systemd_run(w: &World) -> String {
         "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift\nexec \"$@\"\n",
     )
     .expect("write");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    test_exe::make_executable(&path);
     path.display().to_string()
 }
 
@@ -687,7 +693,11 @@ fn a_waiter_that_fits_with_the_arc_credit_is_not_passed() {
             .status()
             .expect("kill")
     };
+    // Stopped while this test has the gate: it must not be stopped holding it, or the newcomer
+    // would wait for it without end.
+    let gate = cida::admit::seats::gate(&w.shared).expect("gate");
     stop("-STOP");
+    drop(gate);
     w.release("first");
     assert_eq!(finish(first).0, Some(0));
     let (code, err) = finish(w.run("b", 6144, &[], "true").spawn().expect("spawn"));

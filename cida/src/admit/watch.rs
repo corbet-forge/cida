@@ -4571,15 +4571,18 @@ mod tests {
     fn lifetime_lock_second_acquire_fails_until_first_dropped() {
         // The helper behind `guard_main`/`watch_main`: two separate opens of
         // `guard.lock`, the second `LOCK_EX|LOCK_NB` (`File::try_lock`)
-        // fails while the first descriptor is open and succeeds after it is
-        // dropped — the kernel-side semantics the single-instance guard
-        // relies on, no pidfile involved.
+        // fails while the first holds the lock and succeeds once it is
+        // released — the kernel-side semantics the single-instance guard
+        // relies on, no pidfile involved. It is released by name here:
+        // closing the descriptor is not enough while a child that another
+        // test is starting holds a copy of it.
         let w = World::new("guard-lock-twice");
         let first = crate::admit::try_guard_lock(&w.state)
             .expect("first acquire")
             .expect("first holder");
         let second = crate::admit::try_guard_lock(&w.state).expect("second attempt");
         assert!(second.is_none(), "a second holder must be refused");
+        first.unlock().expect("release");
         drop(first);
         let third = crate::admit::try_guard_lock(&w.state)
             .expect("reacquire after drop")

@@ -2,11 +2,13 @@
 //! our own workers on top of it, `cida take` and `cida hand-in`, and what `cida ledger outcome`
 //! takes from a caller; against a local bare repository as the forge.
 
+#[path = "../src/test_exe.rs"]
+mod test_exe;
+
 use cida::keep::{keep, kept_repository, Kept, NotKept, Offer};
 use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, SliceClass, WorkItem};
 use cida::ledger::Ledger;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -224,11 +226,14 @@ fn nothing_the_workers_repository_names_is_run() {
         format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
     )
     .expect("trap");
-    fs::set_permissions(&trap, fs::Permissions::from_mode(0o755)).expect("chmod");
-    let trap = trap.to_str().unwrap();
+    // Each must be able to run at once, or "nothing ran" would prove nothing.
+    test_exe::make_executable(&trap);
     for hook in ["pre-push", "post-index-change", "reference-transaction"] {
-        fs::copy(trap, worker.join(".git/hooks").join(hook)).expect("hook");
+        let hook = worker.join(".git/hooks").join(hook);
+        fs::copy(&trap, &hook).expect("hook");
+        test_exe::make_executable(&hook);
     }
+    let trap = trap.to_str().unwrap();
     for (key, value) in [
         ("core.fsmonitor", trap.to_string()),
         ("core.hooksPath", ".git/hooks".to_string()),
@@ -799,7 +804,7 @@ fn ssh_is_never_left_asking() {
         asked.display()
     );
     fs::write(&ssh, stub).expect("ssh");
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("chmod");
+    test_exe::make_executable(&ssh);
     let path = std::env::var("PATH").expect("PATH");
 
     // A commit that is not here yet, so that git has to go and ask.
@@ -848,7 +853,7 @@ fn a_piece_lost_while_its_commit_is_fetched_takes_no_result() {
          esac\nexec '{real}' \"$@\"\n"
     );
     fs::write(bin.join("git"), stub).expect("git");
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    test_exe::make_executable(&bin.join("git"));
     let path = std::env::var("PATH").expect("PATH");
     let out = Command::new(cida)
         .args(["hand-in", &slice, "--holder", "agent", "--session", "s1"])
@@ -887,7 +892,7 @@ fn take_asking(rig: &Rig, answer: &str) -> (i32, String, String, Vec<String>) {
         asked.display()
     );
     fs::write(bin.join("git"), stub).expect("git");
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    test_exe::make_executable(&bin.join("git"));
     let path = std::env::var("PATH").expect("PATH");
     let out = Command::new(env!("CARGO_BIN_EXE_cida"))
         .args(["take", "--holder", "agent", "--zone", "private"])

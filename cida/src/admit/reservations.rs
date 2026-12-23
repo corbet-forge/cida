@@ -793,8 +793,8 @@ mod tests {
 
     #[test]
     fn peek_returns_while_writer_holds_the_lock() {
-        // One thread holds a `with_reservations` critical section for 300 ms; a
-        // `peek`-based read on another thread must return in under 100 ms.
+        // One thread holds a `with_reservations` critical section; a `peek`-based read on another
+        // thread must return while it still does.
         let t = TempDir::new("peekfast");
         let state = t.path().to_path_buf();
         save(
@@ -808,11 +808,18 @@ mod tests {
         .expect("save");
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started2 = started.clone();
+        // The writer holds the lock until it is told: a read that waits for the lock is then told
+        // apart from a slow one without a time bound that a loaded machine can miss.
+        let (release, until_released) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
+            let mut told = false;
             let _ = with_reservations(&state, "b", |_| {
                 started2.store(true, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                told = until_released
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .is_ok();
             });
+            told
         });
         // Wait until the writer is inside the critical section.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -820,15 +827,13 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "writer never started");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let t0 = std::time::Instant::now();
         let got = peek_reservations(t.path(), "b");
-        let elapsed = t0.elapsed();
+        let _ = release.send(());
         assert_eq!(got.items.len(), 1);
         assert!(
-            elapsed < std::time::Duration::from_millis(100),
-            "peek took {elapsed:?} while the lock was held"
+            handle.join().expect("writer"),
+            "peek returned only after the writer had given up the lock"
         );
-        handle.join().expect("writer");
     }
 
     #[test]
