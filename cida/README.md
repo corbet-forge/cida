@@ -62,7 +62,7 @@ not be started (systemd-run exited <n>)` on stderr, no reservation left) — so 
 ```text
 cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]
 cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]
-cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--tasks-max <n>] -- <command> [args...]
+cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--tasks-max <n>] [--priority queue|normal] [--shared-dir <dir>] [--no-scope] -- <command> [args...]
 cida admit list [--json] [--state-dir <dir>] [--config <path>]
 cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]
 cida admit release --id <id> [--state-dir <dir>] [--config <path>]
@@ -299,6 +299,46 @@ which is the contract a slot script needs when a guest dies on its own. The
 reservation itself is the budget — the old 60 s backoff goes away, because
 the next reserve already sees the live reservations counted in. `--json`
 prints the gate's JSON verdict on refusal.
+
+### Seats: one gate for every account of a machine
+
+`admit run` and the booking of `cida nix` hold a **seat**: a file `<id>.seat` with an exclusive
+`flock`, held by the process that owns the reservation. It needs no timer: the kernel drops the lock
+when that process ends, also when it is killed (`kill -9`), and the next caller removes the file.
+The seat names the holder (pid, start time, uid, host); the lock, not the pid, says whether it lives.
+
+The seat directory is the machine's **shared directory** when one is configured, in this order:
+`--shared-dir`, `$CIDA_ADMIT_SHARED_DIR`, the config key `shared_dir`, or the one line of
+`/etc/cida/shared-dir`. Without one it is `<state dir>/seats`. A configured directory is never
+created by `cida` and never replaced by a private one: when it is missing, unreadable, not writable
+or full, `admit run`, `admit reserve` and `cida nix` (on what it would book) refuse with exit 3, the
+plain gate with exit 1, and nothing is started. A live seat that cannot be read is the same case,
+with the reason `seats`: no floor passes it. A request larger than the machine's `MemTotal`, or than
+the caller's own memory limit, is refused with the added reason `too-large` and is never waited on
+(a caller with a floor is left as it is: its floor may still grant it). A seat file is never changed
+in place, a new content is renamed over it, so readers need no lock.
+
+Whoever declares the directory gives write access to the accounts that admit (a group, setgid, no
+sticky bit; files are created 0660 whatever the umask). Containers of one machine see the same seats
+when the same local directory is bind-mounted into each and the group has the same id in each; a
+network file system will not do.
+
+Check and reservation are one step under `gate.lock`. Waiters are ordered by priority, then arrival:
+`--priority queue` (or `$CIDA_ADMIT_PRIORITY`, or a job of a `queue-batch/**` ref) goes before
+`normal`, and every caller counts the peaks of the waiters ahead of it, so nobody takes their room.
+A running seat counts its full peak for `growth_window_s`, then 0: by then its use is in
+MemAvailable. `--floor-slots 1` lets a job larger than the free memory run when nothing else does.
+
+A run inside a run (`$CIDA_ADMIT_HELD`, or a parent process that holds a seat when the environment
+was cleared) that asks for no more than the outer one holds starts
+directly; a larger one is gated on memory, without the outer one counted and without queueing.
+
+Without a user manager (or with `--no-scope`) `admit run` starts the command as its own child and
+passes TERM, INT and HUP on. There is then no scope: no `MemoryHigh`, no `TasksMax`, nothing for the
+watcher to pause or stop, and no measured peak, so declare one with `--peak-mib`.
+
+Not covered: `admit reserve` and the workers of `cida run` count the seats, but their own
+reservations stay in their account's `reservations.json`, which other accounts do not read.
 
 ### run and enter: only what admit itself started
 

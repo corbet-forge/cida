@@ -1230,13 +1230,16 @@ fn read_if_there(path: &Path) -> Result<Option<String>, String> {
 /// printed), 2 on usage error. Accepts the standard settings flags plus
 /// `--ledger-dir`, `--proc-root`, `--cgroup-root` and `--now-epoch <secs>`.
 pub fn status_main(args: &[String]) -> i32 {
-    let parsed = match crate::admit::parse_args(args, "status") {
+    let mut parsed = match crate::admit::parse_args(args, "status") {
         Ok(p) => p,
         Err(e) => return status_usage_err(&e),
     };
+    let state_dir = crate::admit::state_dir_from(parsed.state_dir_flag.as_ref());
+    if let Err(e) = crate::admit::use_seats(&mut parsed, &state_dir) {
+        crate::admit::seats_refusal(&e);
+    }
     let json = parsed.json;
     let settings = parsed.settings.clone();
-    let state_dir = crate::admit::state_dir_from(parsed.state_dir_flag.as_ref());
     let ledger_dir = resolve_status_ledger_dir(
         parsed.ledger_dir.as_ref(),
         parsed.state_dir_flag.as_ref(),

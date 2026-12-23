@@ -118,6 +118,14 @@ pub fn parse_meminfo(content: &str) -> Option<u64> {
     None
 }
 
+/// `MemTotal` (KiB) from `meminfo` content; `None` when the line is missing or unparsable.
+pub fn parse_mem_total(content: &str) -> Option<u64> {
+    content.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next() == Some("MemTotal:")).then(|| fields.next()?.parse().ok())?
+    })
+}
+
 /// `(size, c_min)` in KiB from ARC stats content; each is `None` when its line is missing or
 /// has fewer than three fields. The real file starts with two header lines and then has three
 /// columns `name type data`, the value being the third field in bytes.

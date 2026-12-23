@@ -19,6 +19,7 @@
 use crate::admit::peaks;
 use crate::admit::probe::{parse_proc_self_cgroup, Probe};
 use crate::admit::reservations::{self, ResState};
+use crate::admit::seats;
 use crate::admit::units::{SystemctlUnits, UnitFacts, Units as _};
 
 /// How often `enter` asks `systemctl` about its scope before it gives up.
@@ -28,6 +29,8 @@ use crate::admit::{
     cooldown_remaining, decide_with_reserved_and_cooldown, format_json, format_text,
     is_transient_reason, resolve_peak, stop_kib_for, Settings,
 };
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -78,6 +81,11 @@ pub struct RunToEnter {
     /// `--from-requeue`: this admitted start consumes the single requeue of its
     /// `--work-id` (mark `Requeued` → `Retrying`) before the scope is spawned.
     pub from_requeue: bool,
+    /// Start the command in a transient scope; `false` (or no user manager) = run it as a child,
+    /// the reservation held by this process alone.
+    pub scope: bool,
+    /// The place in the order of the waiters (`seats::PRIO_*`).
+    pub prio: u8,
 }
 
 /// The gate + scope start of `cida admit run`. `on_pending` prints the verdict line; the
@@ -99,14 +107,22 @@ pub fn run_scope_with_waiter(
     if !opts.wait {
         return run_scope_once(settings, request, probe_impl, opts, id_out);
     }
+    let mut seating = match Seating::begin(settings, request, probe_impl, opts) {
+        Ok(Start::Seated(s)) => s,
+        Ok(Start::Covered) => return run_covered(opts),
+        Err(code) => return code,
+    };
     let _ = std::fs::create_dir_all(&opts.state_dir);
     let _ = waiter.add_watch(&opts.state_dir);
+    if let Some(dir) = &seating.settings.seats.dir {
+        let _ = waiter.add_watch(dir);
+    }
     let boot_id = reservations::current_boot_id(&opts.proc_root);
     let deadline_epoch = opts
         .wait_timeout_s
         .map(|s| reservations::now_epoch().saturating_add(s as i64));
     loop {
-        match run_scope_attempt(settings, request, probe_impl, opts, id_out, false) {
+        match run_scope_attempt(&mut seating, request, probe_impl, opts, id_out, false) {
             AttemptOutcome::Done(code) => return code,
             AttemptOutcome::Refused { reasons, doc, text } => {
                 let transient =
@@ -172,6 +188,133 @@ pub fn run_scope(
     }
 }
 
+/// The seat of one `admit run`, taken before the first attempt and kept until the command ends.
+struct Seating {
+    /// The caller's settings, with its own place in the order of the seats.
+    settings: Settings,
+    seat: Option<seats::Held>,
+}
+
+enum Start {
+    Seated(Box<Seating>),
+    /// The enclosing run already holds at least what this one asks for.
+    Covered,
+}
+
+impl Seating {
+    fn begin(
+        settings: &Settings,
+        request: &Request,
+        probe_impl: &dyn Probe,
+        opts: &RunToEnter,
+    ) -> Result<Start, i32> {
+        let mut settings = settings.clone();
+        let Some(dir) = settings.seats.dir.clone() else {
+            return Ok(Start::Seated(Box::new(Seating {
+                settings,
+                seat: None,
+            })));
+        };
+        let fail = |e: String| {
+            crate::admit::seats_refusal(&e);
+            3
+        };
+        seats::prepare(&dir, settings.seats.shared).map_err(fail)?;
+        let peak = resolve_peak(request, &settings, &peaks::load(&opts.state_dir)).kib();
+        let named = std::env::var(seats::HELD_ENV).ok();
+        let gate = seats::gate(&dir).map_err(fail)?;
+        seats::sweep(&dir);
+        let outer = seats::enclosing(seats::scan(&dir).map_err(fail)?, named.as_deref());
+        if let Some(outer) = &outer {
+            if peak <= outer.peak_kib {
+                return Ok(Start::Covered);
+            }
+        }
+        // What can never start takes no seat: others would count it until it is refused.
+        let limit = probe_impl
+            .snapshot(std::time::Duration::ZERO)
+            .ok()
+            .and_then(|s| s.caller_limit);
+        if request.floor_slots == 0 && crate::admit::never_fits(&settings, peak, limit) {
+            drop(gate);
+            settings.seats.inside = outer.map(|s| s.place.id);
+            return Ok(Start::Seated(Box::new(Seating {
+                settings,
+                seat: None,
+            })));
+        }
+        let uid = reservations::self_uid(&opts.proc_root);
+        let seat = seats::take(
+            &dir,
+            &reservations::new_id(),
+            opts.prio,
+            &request.class,
+            peak,
+            uid,
+        )
+        .map_err(fail)?;
+        drop(gate);
+        settings.seats.me = Some(seat.seat.place.clone());
+        settings.seats.inside = outer.map(|s| s.place.id);
+        Ok(Start::Seated(Box::new(Seating {
+            settings,
+            seat: Some(seat),
+        })))
+    }
+}
+
+/// A run inside a run that already holds enough: the command, without a second reservation.
+fn run_covered(opts: &RunToEnter) -> i32 {
+    spawn_and_wait(&opts.command).unwrap_or_else(|e| {
+        eprintln!("cida admit: {e}");
+        1
+    })
+}
+
+/// Whether `systemd-run --user` can work for this account.
+fn has_user_manager(systemctl: &str) -> bool {
+    Command::new(systemctl)
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Run the command as a child of this process, which holds the reservation. TERM, INT and HUP are
+/// passed on, so a cancelled job ends its command and then its reservation.
+fn run_held(command: &[String], seat_id: &str) -> Result<i32, String> {
+    let Some((prog, rest)) = command.split_first() else {
+        return Err("no command given".to_string());
+    };
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])
+        .map_err(|e| format!("cannot watch for signals: {e}"))?;
+    let handle = signals.handle();
+    let mut child = Command::new(prog)
+        .args(rest)
+        .env(seats::HELD_ENV, seat_id)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("cannot start '{prog}': {e}"))?;
+    let pid = rustix::process::Pid::from_child(&child);
+    let forward = std::thread::spawn(move || {
+        for signal in signals.forever() {
+            if let Some(signal) = rustix::process::Signal::from_named_raw(signal) {
+                let _ = rustix::process::kill_process(pid, signal);
+            }
+        }
+    });
+    let status = child.wait();
+    handle.close();
+    let _ = forward.join();
+    status
+        .map(child_exit_code)
+        .map_err(|e| format!("cannot wait for '{prog}': {e}"))
+}
+
 enum AttemptOutcome {
     Done(i32),
     Refused {
@@ -183,24 +326,44 @@ enum AttemptOutcome {
     },
 }
 
-/// One gate attempt: snapshot before the lock, decide + `push_pending` under one
-/// lock (with the cooldown), then — only when admitted — spawn the scope.
+/// One gate attempt: snapshot before the locks, decide + `push_pending` under the gate of the
+/// seats and the reservations lock (with the cooldown), then — only when admitted — spawn.
 /// Returns the final exit code when the attempt decides the run, or the refusal
 /// reasons for the wait loop to classify.
 fn run_scope_attempt(
-    settings: &Settings,
+    seating: &mut Seating,
     request: &Request,
     probe_impl: &dyn Probe,
     opts: &RunToEnter,
     id_out: &mut Option<String>,
     print_verdict: bool,
 ) -> AttemptOutcome {
+    let Seating { settings, seat } = seating;
+    let settings: &Settings = settings;
     let now = reservations::now_epoch();
     let state_dir = &opts.state_dir;
+    // Without a user manager there is no scope: the seat is the whole reservation.
+    let scope = seat.is_none() || (opts.scope && has_user_manager(&opts.systemctl));
     let boot_id = reservations::current_boot_id(&opts.proc_root);
     let owner_uid = reservations::self_uid(&opts.proc_root);
     let snapshot_result = probe_impl.snapshot(settings.window_pub());
     let mut verdict: Option<(bool, u64, u64, Vec<String>, serde_json::Value, String)> = None;
+    let gate = match (&seat, &settings.seats.dir) {
+        (Some(_), Some(dir)) => match seats::gate(dir) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                crate::admit::seats_refusal(&e);
+                return AttemptOutcome::Done(3);
+            }
+        },
+        _ => None,
+    };
+    // A floor's running slots are the seats ahead, unless the caller counted its own.
+    let mut request = request.clone();
+    if request.floor_slots > 0 && request.running_slots == 0 {
+        request.running_slots = settings.seats.ahead();
+    }
+    let request = &request;
     let result = reservations::with_reservations(state_dir, &boot_id, |res| {
         let _changed = reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
         let reserved = reservations::count_reserved_kib(res, settings, now, &opts.cgroup_root);
@@ -231,7 +394,10 @@ fn run_scope_attempt(
         );
         let stop_kib = stop_kib_for(settings, &request.class, decision.peak_kib);
         let mut new_id: Option<String> = None;
-        if decision.allow && decision.granted >= 1 {
+        if decision.allow && decision.granted >= 1 && !scope {
+            res.last_admitted_at = Some(now);
+            new_id = seat.as_ref().map(|s| s.seat.place.id.clone());
+        } else if decision.allow && decision.granted >= 1 {
             new_id = Some(reservations::push_pending_with_meta(
                 res,
                 &request.class,
@@ -244,6 +410,15 @@ fn run_scope_attempt(
                 request.work_id.clone(),
                 settings.tasks_max,
             ));
+        }
+        // The recorded reservation and the seat are one: the same id, counted once.
+        if let (Some(seat), Some(_)) = (seat.as_ref(), new_id.as_ref()) {
+            let id = seat.seat.place.id.clone();
+            if let Some(r) = res.items.last_mut().filter(|_| scope) {
+                r.unit = reservations::unit_for(&id);
+                r.id = id.clone();
+            }
+            new_id = Some(id);
         }
         let text = format_text(&snapshot, settings, request, &decision);
         let doc = format_json(&snapshot, settings, request, &decision);
@@ -276,10 +451,24 @@ fn run_scope_attempt(
         }
         return AttemptOutcome::Refused { reasons, doc, text };
     }
-    print_run_verdict(request, settings, doc, text, id_out.as_deref());
     let Some(id) = id_out.clone() else {
         return AttemptOutcome::Done(1);
     };
+    if let Some(seat) = seat.as_mut() {
+        if let Err(e) = seat.run(now) {
+            crate::admit::seats_refusal(&e);
+            let _ = reservations::remove_id(state_dir, &boot_id, &id);
+            return AttemptOutcome::Done(3);
+        }
+    }
+    drop(gate);
+    print_run_verdict(
+        request,
+        settings,
+        doc,
+        text,
+        id_out.as_deref().filter(|_| scope),
+    );
     // Admitted start of a requeued `--work-id`: consume the single requeue
     // (mark Requeued → Retrying) before spawning the scope. A clean exit of
     // the retry clears the mark in `enter_scope`.
@@ -287,6 +476,23 @@ fn run_scope_attempt(
         if let Some(work_id) = request.work_id.as_deref() {
             let _ = crate::admit::requeue::consume_requeue(state_dir, work_id);
         }
+    }
+    if !scope {
+        eprintln!("cida admit: no scope; the reservation is held by this process (no MemoryHigh, no TasksMax, no measured peak)");
+        return AttemptOutcome::Done(match run_held(&opts.command, &id) {
+            Ok(code) => {
+                if code == 0 {
+                    if let Some(work_id) = request.work_id.as_deref() {
+                        let _ = crate::admit::requeue::clear_mark(state_dir, work_id);
+                    }
+                }
+                code
+            }
+            Err(e) => {
+                eprintln!("cida admit: {e}");
+                1
+            }
+        });
     }
     let unit = reservations::unit_for(&id);
     let exe = opts.current_exe.clone();
@@ -317,6 +523,9 @@ fn run_scope_attempt(
         cmd.arg(extra);
     }
     cmd.arg("--").args(&opts.command);
+    if seat.is_some() {
+        cmd.env(seats::HELD_ENV, &id);
+    }
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -372,7 +581,12 @@ pub fn run_scope_once(
 ) -> i32 {
     // One-shot and unreadable-prints-same behaviour are preserved by delegating to
     // the attempt; a refusal is exit 3 here (no wait).
-    match run_scope_attempt(settings, request, probe_impl, opts, id_out, true) {
+    let mut seating = match Seating::begin(settings, request, probe_impl, opts) {
+        Ok(Start::Seated(s)) => s,
+        Ok(Start::Covered) => return run_covered(opts),
+        Err(code) => return code,
+    };
+    match run_scope_attempt(&mut seating, request, probe_impl, opts, id_out, true) {
         AttemptOutcome::Done(code) => code,
         AttemptOutcome::Refused { .. } => 3,
     }
@@ -752,6 +966,8 @@ mod tests {
                 wait: false,
                 wait_timeout_s: None,
                 from_requeue: false,
+                scope: true,
+                prio: seats::PRIO_NORMAL,
             }
         }
     }

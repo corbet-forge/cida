@@ -1,0 +1,573 @@
+//! The seats of `cida admit`, with the built binary against a fake /proc and cgroup root: many
+//! callers at once, a killed holder, a directory that cannot be used or is full, a second account,
+//! the order of the waiters and a run inside a run. No user manager: the reservation is the seat.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct World {
+    root: PathBuf,
+    shared: PathBuf,
+}
+
+impl World {
+    /// A machine with 10 GiB available and a shared seat directory.
+    fn new() -> World {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("cida-seats-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        for dir in ["proc/pressure", "proc/self", "cgroup/worker1", "shared"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let write = |path: PathBuf, text: &str| std::fs::write(path, text).expect("write");
+        write(
+            proc.join("meminfo"),
+            "MemTotal: 65536000 kB\nMemAvailable: 10485760 kB\n",
+        );
+        write(
+            proc.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
+        write(proc.join("vmstat"), "workingset_refault_file 100\n");
+        write(proc.join("self/cgroup"), "0::/worker1\n");
+        write(root.join("cgroup/worker1/memory.current"), "1048576\n");
+        write(root.join("cgroup/worker1/memory.max"), "max\n");
+        World {
+            shared: root.join("shared"),
+            root,
+        }
+    }
+
+    fn flags(&self, cmd: &mut Command, account: &str) {
+        cmd.args(["--refault-window-ms", "0", "--wait-retry-ms", "20"])
+            .arg("--proc-root")
+            .arg(self.root.join("proc"))
+            .arg("--cgroup-root")
+            .arg(self.root.join("cgroup"))
+            .arg("--state-dir")
+            .arg(self.root.join("state-of").join(account))
+            .env_remove("CIDA_ADMIT_HELD")
+            .env_remove("CIDA_ADMIT_PRIORITY")
+            .env_remove("GITHUB_REF")
+            .env("CIDA_ADMIT_SHARED_DIR", &self.shared);
+    }
+
+    /// `cida admit run` of `account` for `mib`, without a user manager.
+    fn run(&self, account: &str, mib: u64, extra: &[&str], script: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.args(["admit", "run", "--class", "heavy", "--peak-mib"])
+            .arg(mib.to_string())
+            .args(["--systemctl", "false"]);
+        self.flags(&mut cmd, account);
+        cmd.args(extra)
+            .args(["--", "sh", "-c", script])
+            .env("ROOT", &self.root)
+            .env("BIN", env!("CARGO_BIN_EXE_cida"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// A command that runs until [`World::release`] of `name`.
+    fn hold(&self, account: &str, mib: u64, name: &str, extra: &[&str]) -> Child {
+        let script = format!(
+            "echo {name} >> \"$ROOT/started\"; while [ ! -e \"$ROOT/release-{name}\" ] && [ -d \"$ROOT\" ]; do sleep 0.02; done"
+        );
+        self.run(account, mib, extra, &script)
+            .spawn()
+            .expect("spawn")
+    }
+
+    fn release(&self, name: &str) {
+        std::fs::write(self.root.join(format!("release-{name}")), "").expect("write");
+    }
+
+    fn started(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("started"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn seats(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.shared)
+            .expect("read")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|e| e == "seat"))
+            .collect()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+trait TapRelease {
+    /// Release the holder's command before it is waited for.
+    fn tap_release(self, w: &World, name: &str) -> Child;
+}
+
+impl TapRelease for Child {
+    fn tap_release(self, w: &World, name: &str) -> Child {
+        w.release(name);
+        self
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn finish(child: Child) -> (Option<i32>, String) {
+    let out = child.wait_with_output().expect("wait");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn many_callers_at_once_never_pass_together() {
+    for _ in 0..3 {
+        let w = World::new();
+        // 10 GiB available, 4 GiB each: two fit.
+        let mut children: Vec<Child> = (0..12)
+            .map(|i| w.hold(&format!("account{}", i % 3), 4096, "all", &[]))
+            .collect();
+        until("ten refusals", || {
+            children
+                .iter_mut()
+                .filter_map(|c| c.try_wait().expect("try_wait"))
+                .count()
+                == 10
+        });
+        assert_eq!(w.seats().len(), 2, "two seats, the refused ones left none");
+        w.release("all");
+        let mut codes: Vec<Option<i32>> = children.into_iter().map(|c| finish(c).0).collect();
+        codes.sort_unstable();
+        assert_eq!(&codes[..2], &[Some(0), Some(0)]);
+        assert_eq!(&codes[2..], &[Some(3); 10]);
+        assert_eq!(w.started().len(), 2);
+        assert!(w.seats().is_empty());
+    }
+}
+
+#[test]
+fn a_killed_holder_frees_its_reservation_at_once() {
+    let w = World::new();
+    let mut holder = w.hold("a", 8192, "a", &[]);
+    until("the holder", || w.started() == ["a"]);
+    let (code, err) = finish(w.hold("b", 8192, "b", &[]));
+    assert_eq!(code, Some(3), "{err}");
+    holder.kill().expect("kill -9");
+    holder.wait().expect("wait");
+    w.release("b");
+    let (code, err) = finish(w.hold("b", 8192, "b", &[]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(w.seats().is_empty(), "the dead seat was swept");
+    w.release("a");
+}
+
+#[test]
+fn a_terminated_holder_ends_its_command() {
+    let w = World::new();
+    let script = "trap 'echo got >> \"$ROOT/started\"; exit 7' TERM; echo up >> \"$ROOT/started\"; while [ -d \"$ROOT\" ]; do sleep 0.02; done";
+    let holder = w.run("a", 1024, &[], script).spawn().expect("spawn");
+    until("the command", || w.started() == ["up"]);
+    let pid = holder.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill")
+        .success());
+    let (code, err) = finish(holder);
+    assert_eq!(code, Some(7), "{err}");
+    assert!(w.seats().is_empty());
+}
+
+#[test]
+fn a_shared_directory_that_cannot_be_used_admits_nothing() {
+    let w = World::new();
+    let missing = w.root.join("not-there");
+    let check = |mut cmd: Command, code: i32| {
+        let (got, err) = finish(cmd.spawn().expect("spawn"));
+        assert_eq!(got, Some(code), "{err}");
+        assert!(err.contains("REFUSED"), "{err}");
+    };
+    let run = || w.run("a", 1024, &[], "echo ran >> \"$ROOT/started\"");
+    let mut cmd = run();
+    cmd.env("CIDA_ADMIT_SHARED_DIR", &missing);
+    check(cmd, 3);
+    // The machine file names it: the same.
+    let machine = w.root.join("shared-dir");
+    std::fs::write(&machine, format!("{}\n", missing.display())).expect("write");
+    let mut cmd = run();
+    cmd.env_remove("CIDA_ADMIT_SHARED_DIR")
+        .env("CIDA_ADMIT_SHARED_DIR_FILE", &machine);
+    check(cmd, 3);
+    std::fs::write(&machine, "").expect("write");
+    let mut cmd = run();
+    cmd.env_remove("CIDA_ADMIT_SHARED_DIR")
+        .env("CIDA_ADMIT_SHARED_DIR_FILE", &machine);
+    check(cmd, 3);
+    // The config file names it.
+    let config = w.root.join("admit.json");
+    std::fs::write(
+        &config,
+        format!("{{\"shared_dir\":\"{}\"}}", missing.display()),
+    )
+    .expect("write");
+    let mut cmd = w.run(
+        "a",
+        1024,
+        &["--config", config.to_str().expect("utf-8")],
+        "echo ran >> \"$ROOT/started\"",
+    );
+    cmd.env_remove("CIDA_ADMIT_SHARED_DIR");
+    check(cmd, 3);
+    // Not writable for this account.
+    let locked = w.root.join("locked");
+    std::fs::create_dir(&locked).expect("mkdir");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    if std::fs::write(locked.join("probe"), "").is_err() {
+        let mut cmd = run();
+        cmd.env("CIDA_ADMIT_SHARED_DIR", &locked);
+        check(cmd, 3);
+        // The plain gate refuses too.
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.args(["admit", "--class", "heavy", "--peak-mib", "1"])
+            .stderr(Stdio::piped());
+        w.flags(&mut cmd, "a");
+        cmd.env("CIDA_ADMIT_SHARED_DIR", &locked);
+        check(cmd, 1);
+    }
+    assert!(w.started().is_empty(), "nothing ran");
+    assert!(!missing.exists(), "a shared directory is never created");
+    assert!(
+        !w.root.join("state-of/a/seats").exists(),
+        "no private fallback"
+    );
+}
+
+#[test]
+fn a_full_directory_admits_nothing() {
+    let w = World::new();
+    // A file size limit of 0 with XFSZ ignored: files can be created, not written, like a full disk.
+    let inner = w.run("a", 1024, &[], "echo ran >> \"$ROOT/started\"");
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+        .arg(inner.get_program())
+        .args(inner.get_args())
+        .stderr(Stdio::piped());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
+    let (code, err) = finish(cmd.spawn().expect("spawn"));
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("cannot write"), "{err}");
+    assert!(w.seats().is_empty());
+    assert!(!w.root.join("started").exists());
+}
+
+#[test]
+fn two_accounts_share_the_seats_whatever_their_umask() {
+    let w = World::new();
+    let inner = w.hold("a", 4096, "a", &[]);
+    until("the holder", || w.started() == ["a"]);
+    w.release("a");
+    assert_eq!(finish(inner).0, Some(0));
+
+    let script =
+        "stat -c %a \"$ROOT/shared/gate.lock\" \"$ROOT/shared\"/*.seat >> \"$ROOT/started\"";
+    std::fs::remove_file(w.shared.join("gate.lock")).expect("rm");
+    std::fs::remove_file(w.root.join("started")).expect("rm");
+    let run = w.run("a", 1024, &[], script);
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "umask 077; exec \"$0\" \"$@\""])
+        .arg(run.get_program())
+        .args(run.get_args())
+        .env("ROOT", &w.root)
+        .env("CIDA_ADMIT_SHARED_DIR", &w.shared)
+        .stderr(Stdio::piped());
+    let (code, err) = finish(cmd.spawn().expect("spawn"));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(w.started(), ["660", "660"]);
+
+    // Another account's holder, stood in for by this test process: its seat counts.
+    let seat = w.shared.join("0123.seat");
+    std::fs::write(
+        &seat,
+        "{\"prio\":1,\"ticket\":1,\"class\":\"heavy\",\"peak_kib\":8388608,\"since\":9999999999,\"pid\":1,\"uid\":4242,\"host\":\"other\"}\n",
+    )
+    .expect("write");
+    let file = std::fs::File::open(&seat).expect("open");
+    file.lock().expect("lock");
+    let (code, err) = finish(w.hold("b", 4096, "b", &[]));
+    assert_eq!(code, Some(3), "{err}");
+    let mut list = Command::new(env!("CARGO_BIN_EXE_cida"));
+    list.args(["admit", "list", "--json"])
+        .arg("--state-dir")
+        .arg(w.root.join("state-of/b"))
+        .env("CIDA_ADMIT_SHARED_DIR", &w.shared);
+    let out = list.output().expect("list");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["seats"][0]["uid"], serde_json::json!(4242), "{doc}");
+    // It ends (the lock is gone): it no longer counts, and the next caller removes it.
+    drop(file);
+    w.release("b");
+    let (code, err) = finish(w.hold("b", 4096, "b", &[]));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!seat.exists());
+}
+
+#[test]
+fn the_queue_batch_goes_first_and_nobody_overtakes_a_waiter() {
+    let w = World::new();
+    let a = w.hold("a", 8192, "a", &[]);
+    until("a", || w.started() == ["a"]);
+    let b = w.hold("b", 8192, "b", &["--wait", "--wait-timeout-s", "60"]);
+    until("b waits", || w.seats().len() == 2);
+    let c = w.hold(
+        "c",
+        8192,
+        "c",
+        &["--wait", "--wait-timeout-s", "60", "--priority", "queue"],
+    );
+    until("c waits", || w.seats().len() == 3);
+    // 2 GiB are free beside a, but the waiters are ahead of a newcomer.
+    let (code, err) = finish(w.hold("d", 1024, "d", &[]));
+    assert_eq!(code, Some(3), "{err}");
+    w.release("a");
+    until("the batch", || w.started() == ["a", "c"]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(w.started(), ["a", "c"], "b waits for the batch");
+    w.release("c");
+    until("b", || w.started() == ["a", "c", "b"]);
+    w.release("b");
+    for child in [a, b, c] {
+        assert_eq!(finish(child).0, Some(0));
+    }
+    assert!(w.seats().is_empty());
+}
+
+#[test]
+fn a_run_inside_a_run_does_not_wait_for_itself() {
+    let w = World::new();
+    let inner = |mib: u64, extra: &str| {
+        format!(
+            "\"$BIN\" admit run --class heavy --peak-mib {mib} --systemctl false --refault-window-ms 0 --proc-root \"$ROOT/proc\" --cgroup-root \"$ROOT/cgroup\" --state-dir \"$ROOT/state-of/a\" {extra} -- sh -c 'echo {mib} >> \"$ROOT/started\"'"
+        )
+    };
+    // As large as the outer one or smaller: covered by it, although nothing else fits.
+    let (code, err) = finish(
+        w.run("a", 8192, &[], &inner(8192, ""))
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(code, Some(0), "{err}");
+    // Larger than the outer one: gated on memory, without the outer one counted against it.
+    let (code, err) = finish(
+        w.run("a", 2048, &[], &inner(9216, ""))
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let (code, err) = finish(
+        w.run("a", 2048, &[], &inner(20480, ""))
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(w.started(), ["8192", "9216"]);
+    assert!(w.seats().is_empty());
+    // With the environment cleared, the parent process still says which run this is inside of.
+    let cleared = "env -i ROOT=\"$ROOT\" BIN=\"$BIN\" PATH=\"$PATH\" sh -c '\"$BIN\" admit run --class heavy --peak-mib 8192 --systemctl false --refault-window-ms 0 --proc-root \"$ROOT/proc\" --cgroup-root \"$ROOT/cgroup\" --state-dir \"$ROOT/state-of/a\" --shared-dir \"$ROOT/shared\" -- true'".to_string();
+    let (code, err) = finish(w.run("a", 8192, &[], &cleared).spawn().expect("spawn"));
+    assert_eq!(code, Some(0), "{err}");
+    // A floor of one lets a job larger than the free memory run, but only when it is alone.
+    let floor = ["--floor-slots", "1"];
+    let (code, err) = finish(w.hold("c", 20480, "solo", &floor).tap_release(&w, "solo"));
+    assert_eq!(code, Some(0), "{err}");
+    let a = w.hold("a", 1024, "a", &[]);
+    until("a", || w.started().contains(&"a".to_string()));
+    let (code, err) = finish(w.hold("c", 20480, "c", &floor));
+    assert_eq!(code, Some(3), "{err}");
+    w.release("a");
+    assert_eq!(finish(a).0, Some(0));
+}
+
+#[test]
+fn the_booked_nix_keeps_its_seat_and_an_unusable_directory_runs_nothing() {
+    let w = World::new();
+    let nix = w.root.join("nix");
+    std::fs::write(&nix, "#!/bin/sh\necho nix >> \"$ROOT/started\"; while [ ! -e \"$ROOT/release-nix\" ] && [ -d \"$ROOT\" ]; do sleep 0.02; done\n").expect("write");
+    std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let shim = |shared: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.args(["nix", "--real-nix"])
+            .arg(&nix)
+            .args(["--build-mib", "8192"]);
+        w.flags(&mut cmd, "a");
+        cmd.env("CIDA_ADMIT_SHARED_DIR", shared)
+            .env_remove("CID_NIX_BOOKED")
+            .env("ROOT", &w.root)
+            .args(["--", "build", ".#x"])
+            .stderr(Stdio::piped());
+        cmd.spawn().expect("spawn")
+    };
+    let (code, err) = finish(shim(&w.root.join("not-there")));
+    assert_eq!(code, Some(3), "{err}");
+    assert!(w.started().is_empty());
+
+    let booked = shim(&w.shared);
+    until("nix", || w.started() == ["nix"]);
+    let (code, err) = finish(w.hold("b", 4096, "b", &[]));
+    assert_eq!(code, Some(3), "{err}");
+    w.release("nix");
+    assert_eq!(finish(booked).0, Some(0));
+    w.release("b");
+    let (code, err) = finish(w.hold("b", 4096, "b", &[]));
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// A live holder whose seat is not a seat, stood in for by this test process.
+fn broken_seat(w: &World) -> std::fs::File {
+    let path = w.shared.join("bad.seat");
+    std::fs::write(&path, "nope\n").expect("write");
+    let file = std::fs::File::open(&path).expect("open");
+    file.lock().expect("lock");
+    file
+}
+
+#[test]
+fn a_seat_that_cannot_be_read_admits_nothing_and_no_floor_passes_it() {
+    let w = World::new();
+    let _held = broken_seat(&w);
+    let admit = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+        cmd.arg("admit").args(args);
+        w.flags(&mut cmd, "a");
+        cmd.output().expect("run").status.code()
+    };
+    let gate = ["--class", "x", "--peak-mib", "1"];
+    let floor = ["--class", "x", "--peak-mib", "1", "--floor-slots", "1"];
+    assert_eq!(admit(&gate), Some(1));
+    assert_eq!(admit(&floor), Some(1));
+    let reserve = ["reserve", "--class", "vm-x", "--peak-mib", "1"];
+    assert_eq!(admit(&reserve), Some(3));
+    assert_eq!(
+        admit(&[&reserve[..], &["--floor-slots", "1"]].concat()),
+        Some(3)
+    );
+    let (code, err) = finish(w.hold("a", 1, "a", &["--floor-slots", "1"]));
+    assert_eq!(code, Some(3), "{err}");
+    // `cida nix` does not run nix unbooked then.
+    let mut nix = Command::new(env!("CARGO_BIN_EXE_cida"));
+    nix.args(["nix", "--real-nix", "true"]);
+    w.flags(&mut nix, "a");
+    nix.env_remove("CID_NIX_BOOKED")
+        .args(["--", "build", ".#x"])
+        .stderr(Stdio::piped());
+    let (code, err) = finish(nix.spawn().expect("spawn"));
+    assert_eq!(code, Some(3), "{err}");
+    assert!(!err.contains("unbooked"), "{err}");
+}
+
+#[test]
+fn what_can_never_start_is_refused_at_once_and_holds_nobody_up() {
+    let w = World::new();
+    let start = Instant::now();
+    // 100 GiB on a machine of 62 GiB.
+    let (code, err) = finish(w.hold("a", 102_400, "a", &["--wait", "--wait-timeout-s", "60"]));
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("too-large"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(20), "it waited");
+    assert!(w.seats().is_empty());
+    // The same for more than the caller's own limit (1 GiB here).
+    std::fs::write(w.root.join("cgroup/worker1/memory.max"), "1073741824\n").expect("write");
+    let (code, err) = finish(w.hold("a", 4096, "a", &["--wait", "--wait-timeout-s", "60"]));
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("too-large"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(20), "it waited");
+}
+
+#[test]
+fn readers_never_meet_a_half_written_seat() {
+    use cida::admit::seats;
+    let w = World::new();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let found = seats::scan(&w.shared).expect("every seat reads");
+                    assert!(found.len() <= 1);
+                }
+            });
+        }
+        for i in 0..400 {
+            let gate = seats::gate(&w.shared).expect("gate");
+            let mut held = seats::take(&w.shared, &format!("s{i}"), 1, "x", 1, 0).expect("take");
+            held.run(1).expect("run");
+            drop(held);
+            drop(gate);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(w.seats().is_empty());
+}
+
+#[test]
+fn a_waiter_is_not_woken_by_its_own_attempt() {
+    let w = World::new();
+    let a = w.hold("a", 8192, "a", &[]);
+    until("a", || w.started() == ["a"]);
+    // Every attempt of a waiter asks the user manager once: count them.
+    let asked = w.root.join("asked");
+    std::fs::write(&asked, "#!/bin/sh\necho x >> \"$ROOT/attempts\"\nexit 1\n").expect("write");
+    std::fs::set_permissions(&asked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cida"));
+    cmd.args(["admit", "run", "--class", "heavy", "--peak-mib", "8192"])
+        .args(["--wait", "--wait-timeout-s", "60", "--systemctl"])
+        .arg(&asked);
+    w.flags(&mut cmd, "b");
+    cmd.args(["--wait-retry-ms", "60000", "--", "true"])
+        .env("ROOT", &w.root);
+    let mut waiter = cmd.spawn().expect("spawn");
+    let attempts = || {
+        std::fs::read_to_string(w.root.join("attempts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    until("the first attempt", || attempts() >= 1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        attempts() <= 2,
+        "{} attempts while nothing changed",
+        attempts()
+    );
+    w.release("a");
+    assert_eq!(finish(a).0, Some(0));
+    until("the waiter", || {
+        waiter.try_wait().expect("try_wait").is_some()
+    });
+    assert_eq!(waiter.wait().expect("wait").code(), Some(0));
+}

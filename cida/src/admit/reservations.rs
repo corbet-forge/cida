@@ -324,11 +324,16 @@ pub fn with_reservations<R>(
 ) -> Result<R, String> {
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("cannot create state directory {}: {e}", state_dir.display()))?;
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path(state_dir))
+    // Read-only when it exists: locking needs no more, and a waiter watching the state directory
+    // is not woken by its own attempt closing it.
+    let lock_file = std::fs::File::open(lock_path(state_dir))
+        .or_else(|_| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock_path(state_dir))
+        })
         .map_err(|e| format!("cannot open {}: {e}", lock_path(state_dir).display()))?;
     lock_file
         .lock()
@@ -531,7 +536,18 @@ pub fn count_reserved_kib(
     now: i64,
     cgroup_root: &Path,
 ) -> u64 {
-    let mut total: u64 = 0;
+    // Seats of other processes (see `crate::admit::seats`). Unreadable = no room at all.
+    let recorded = |id: &str| res.find(id).is_some();
+    let mut total: u64 = match settings
+        .seats
+        .count_kib(&recorded, now, settings.growth_window_s)
+    {
+        Ok(kib) => kib,
+        Err(e) => {
+            crate::admit::seats_refusal(&e);
+            return u64::MAX;
+        }
+    };
     for r in &res.items {
         match r.state {
             ResState::Pending => {

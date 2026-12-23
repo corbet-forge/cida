@@ -144,7 +144,7 @@ pub fn run_main(args: &[String]) -> i32 {
         }
     };
 
-    let admit_settings = match Settings::load_with_env(admit_config_path.as_deref()) {
+    let mut admit_settings = match Settings::load_with_env(admit_config_path.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("cida run: {e}");
@@ -154,6 +154,13 @@ pub fn run_main(args: &[String]) -> i32 {
 
     let state_dir = state_dir_from(state_dir_flag.as_ref());
     let ledger_dir = ledger_dir.unwrap_or_else(default_ledger_dir);
+    // The dispatcher counts the seats of other callers; it takes none for its own workers.
+    if let Err(e) =
+        crate::admit::use_seats_in(&mut admit_settings, &state_dir, proc_root.as_deref())
+    {
+        crate::admit::seats_refusal(&e);
+        return 3;
+    }
     let proc_root = proc_root.unwrap_or_else(|| PathBuf::from("/proc"));
     let cgroup_root = cgroup_root.unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
     let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cida"));

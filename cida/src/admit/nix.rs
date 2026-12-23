@@ -15,15 +15,17 @@
 //! without a resolvable real `nix`.
 
 use crate::admit::events::{InotifyWaiter, Waiter as _};
-use crate::admit::probe::{Probe as _, ProcProbe};
+use crate::admit::probe::{Probe as _, ProcProbe, Snapshot};
 use crate::admit::reservations;
+use crate::admit::seats;
 use crate::admit::{
-    cgroup_root_of, decide_with_reserved_and_cooldown, expand_equals, parse_args, proc_root_of,
-    reserved_now_count, resolve_peak, state_dir_from, wait_until_admitted, Parsed, PeakSource,
-    Request, Settings,
+    cgroup_root_of, decide_with_reserved_and_cooldown, expand_equals, is_transient_reason,
+    never_fits, parse_args, priority_of, proc_root_of, reserved_now_count, resolve_peak,
+    seats_refusal, state_dir_from, use_seats, Parsed, PeakSource, Request, Settings,
 };
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The environment variable the shim sets on an admitted child (and honours on
 /// re-entry): a nested `cida nix`/`nix` shim never books twice.
@@ -32,7 +34,7 @@ const DEFAULT_CLASS_CHECK: &str = "nix-flake-check";
 const DEFAULT_CLASS_BUILD: &str = "nix";
 const DEFAULT_WAIT_TIMEOUT_S: u64 = 2700;
 
-const NIX_USAGE: &str = "usage: cida nix [--class <name>] [--wait] [--wait-timeout-s <sec>] [--dry-run] [--real-nix <path>] [--check-mib <n>] [--build-mib <n>] [--state-dir <dir>] [--config <path>] [settings flags] [-- <nix args>...]";
+const NIX_USAGE: &str = "usage: cida nix [--class <name>] [--wait] [--wait-timeout-s <sec>] [--dry-run] [--real-nix <path>] [--check-mib <n>] [--build-mib <n>] [--state-dir <dir>] [--shared-dir <dir>] [--priority queue|normal] [--config <path>] [settings flags] [-- <nix args>...]";
 
 fn nix_usage_err(msg: &str) -> i32 {
     eprintln!("cida nix: {msg}");
@@ -265,17 +267,30 @@ fn refusal_line(reason: &str, nix_args: &[String]) -> String {
     )
 }
 
-/// Book (or, with `--wait`, wait for) admission, in-process through the same
-/// decision the gate makes. Returns `Ok(())` when admitted, `Err(reason)`
+/// Why a booking did not happen.
+enum NotBooked {
+    /// The gate refused; nix runs without a reservation.
+    Refused(String),
+    /// The machine's seat directory cannot be used; nix does not run.
+    Seats(String),
+}
+
+/// The one snapshot of an attempt, taken before the gate: it sleeps between its two reads.
+fn snapshot_of(parsed: &Parsed, settings: &Settings) -> Result<Snapshot, String> {
+    let mut probe_impl = ProcProbe::new(proc_root_of(parsed), cgroup_root_of(parsed));
+    probe_impl.cgroup_path = parsed.cgroup.clone();
+    probe_impl.snapshot(settings.window_pub())
+}
+
+/// The same decision the gate makes. Returns `Ok(())` when admitted, `Err(reason)`
 /// with the gate's reason list joined (`memory`, `swapin`, …) when refused.
-/// A snapshot that cannot be read refuses with its `unreadable:` reason,
-/// exactly as the gate fails closed — the caller still runs the command.
 fn book(
     parsed: &Parsed,
     settings: &Settings,
     state_dir: &Path,
     class: &str,
     mib: u64,
+    snapshot: &Snapshot,
 ) -> Result<(), String> {
     let request = Request {
         class: class.to_string(),
@@ -292,53 +307,96 @@ fn book(
     };
     let proc_root = proc_root_of(parsed);
     let cgroup_root = cgroup_root_of(parsed);
-    let mut probe_impl = ProcProbe::new(&proc_root, &cgroup_root);
-    probe_impl.cgroup_path = parsed.cgroup.clone();
-    if parsed.wait {
-        let _ = std::fs::create_dir_all(state_dir);
-        let mut waiter = InotifyWaiter::new()?;
-        let _ = waiter.add_watch(state_dir);
-        let timeout = Some(parsed.wait_timeout_s.unwrap_or(DEFAULT_WAIT_TIMEOUT_S));
-        let now_fn = || reservations::now_epoch();
-        match wait_until_admitted(
-            settings,
-            &request,
-            &probe_impl,
-            &mut waiter,
-            state_dir,
-            &proc_root,
-            &cgroup_root,
-            timeout,
-            &now_fn,
-        ) {
-            Ok(outcome) if outcome.decision.allow => Ok(()),
-            Ok(outcome) => Err(outcome.decision.reasons.join(", ")),
-            Err(reason) => Err(reason),
-        }
+    let boot = reservations::current_boot_id(&proc_root);
+    let peeked = reservations::peek_reservations(state_dir, &boot);
+    let reserved_kib =
+        reserved_now_count(state_dir, settings, Some(&proc_root), Some(&cgroup_root));
+    let state = crate::admit::peaks::load(state_dir);
+    let peak = resolve_peak(&request, settings, &state);
+    let decision = decide_with_reserved_and_cooldown(
+        snapshot,
+        settings,
+        &request,
+        peak,
+        reserved_kib,
+        peeked.last_admitted_at,
+        reservations::now_epoch(),
+    );
+    // PeakSource is carried for parity with the gate; the refusal line names
+    // only the reasons, so the source itself is not printed.
+    let _ = PeakSource::Declared(mib.saturating_mul(1024));
+    if decision.allow {
+        Ok(())
     } else {
-        let snapshot = probe_impl.snapshot(settings.window_pub())?;
-        let boot = reservations::current_boot_id(&proc_root);
-        let peeked = reservations::peek_reservations(state_dir, &boot);
-        let reserved_kib =
-            reserved_now_count(state_dir, settings, Some(&proc_root), Some(&cgroup_root));
-        let state = crate::admit::peaks::load(state_dir);
-        let peak = resolve_peak(&request, settings, &state);
-        let decision = decide_with_reserved_and_cooldown(
-            &snapshot,
-            settings,
-            &request,
-            peak,
-            reserved_kib,
-            peeked.last_admitted_at,
-            reservations::now_epoch(),
-        );
-        // PeakSource is carried for parity with the gate; the refusal line names
-        // only the reasons, so the source itself is not printed.
-        let _ = PeakSource::Declared(mib.saturating_mul(1024));
-        if decision.allow {
-            Ok(())
-        } else {
-            Err(decision.reasons.join(", "))
+        Err(decision.reasons.join(", "))
+    }
+}
+
+/// Book as a seat that goes with the process into the real nix: check and reservation are one step
+/// under the gate, and it ends when nix ends.
+fn book_seat(
+    parsed: &Parsed,
+    state_dir: &Path,
+    class: &str,
+    mib: u64,
+    prio: u8,
+) -> Result<(), NotBooked> {
+    let mut settings = parsed.settings.clone();
+    let Some(dir) = settings.seats.dir.clone() else {
+        return Err(NotBooked::Seats("no seat directory".to_string()));
+    };
+    seats::prepare(&dir, settings.seats.shared).map_err(NotBooked::Seats)?;
+    let peak_kib = mib.saturating_mul(1024);
+    // What can never start takes no seat: others would count it until it is refused.
+    let limit = snapshot_of(
+        parsed,
+        &Settings {
+            refault_window_ms: 0,
+            ..settings.clone()
+        },
+    )
+    .ok()
+    .and_then(|s| s.caller_limit);
+    if never_fits(&settings, peak_kib, limit) {
+        return Err(NotBooked::Refused("too-large".to_string()));
+    }
+    let uid = reservations::self_uid(&proc_root_of(parsed));
+    let gate = seats::gate(&dir).map_err(NotBooked::Seats)?;
+    seats::sweep(&dir);
+    let mut seat = seats::take(&dir, &reservations::new_id(), prio, class, peak_kib, uid)
+        .map_err(NotBooked::Seats)?;
+    drop(gate);
+    settings.seats.me = Some(seat.seat.place.clone());
+    let deadline = reservations::now_epoch().saturating_add(
+        i64::try_from(parsed.wait_timeout_s.unwrap_or(DEFAULT_WAIT_TIMEOUT_S)).unwrap_or(i64::MAX),
+    );
+    loop {
+        let snapshot = snapshot_of(parsed, &settings);
+        let gate = seats::gate(&dir).map_err(NotBooked::Seats)?;
+        let outcome = snapshot.and_then(|s| book(parsed, &settings, state_dir, class, mib, &s));
+        match outcome {
+            Ok(()) => {
+                seat.run(reservations::now_epoch())
+                    .map_err(NotBooked::Seats)?;
+                std::env::set_var(seats::HELD_ENV, &seat.seat.place.id);
+                drop(gate);
+                return seat.keep_across_exec().map_err(NotBooked::Seats);
+            }
+            Err(reason) => {
+                drop(gate);
+                if reason.split(", ").any(|r| r == "seats") {
+                    return Err(NotBooked::Seats("a seat in it cannot be read".to_string()));
+                }
+                let transient = reason.split(", ").all(is_transient_reason);
+                if !parsed.wait || !transient || reservations::now_epoch() >= deadline {
+                    return Err(NotBooked::Refused(reason));
+                }
+                let mut waiter = InotifyWaiter::new().map_err(NotBooked::Refused)?;
+                let _ = waiter.add_watch(&dir);
+                waiter
+                    .wait(Some(Duration::from_millis(settings.wait_retry_ms)))
+                    .map_err(NotBooked::Refused)?;
+            }
         }
     }
 }
@@ -415,6 +473,8 @@ pub fn nix_main(args: &[String], shim_mode: bool, argv0: Option<String>) -> i32 
                     "--wait-timeout-s",
                     "--state-dir",
                     "--config",
+                    "--shared-dir",
+                    "--priority",
                     "--proc-root",
                     "--cgroup-root",
                 ];
@@ -468,9 +528,12 @@ pub fn nix_main(args: &[String], shim_mode: bool, argv0: Option<String>) -> i32 
     } else {
         nix_args
     };
+    let mut parsed_nix = parsed_nix;
+    let state_dir = state_dir_from(parsed_nix.parsed.state_dir_flag.as_ref());
+    // A machine whose shared directory cannot be used runs nothing that would book.
+    let seats_error = use_seats(&mut parsed_nix.parsed, &state_dir).err();
     let parsed = &parsed_nix.parsed;
     let settings = &parsed.settings;
-    let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
     let shim_dir = shim_dir_of(argv0.as_deref());
     let real = resolve_real_nix(parsed_nix.real_nix_flag.as_ref(), shim_dir.as_deref());
 
@@ -509,11 +572,33 @@ pub fn nix_main(args: &[String], shim_mode: bool, argv0: Option<String>) -> i32 
         return exec_real_nix(&real, &nix_args, false);
     }
 
-    match book(parsed, settings, &state_dir, &class_name, mib) {
+    if let Some(e) = seats_error {
+        seats_refusal(&e);
+        return 3;
+    }
+    let prio = match priority_of(parsed.priority.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return nix_usage_err(&e),
+    };
+    // Inside a run that holds at least as much, nix is part of that reservation.
+    let covered = settings.seats.dir.as_deref().is_some_and(|dir| {
+        let named = std::env::var(seats::HELD_ENV).ok();
+        seats::enclosing(seats::scan(dir).unwrap_or_default(), named.as_deref())
+            .is_some_and(|outer| mib.saturating_mul(1024) <= outer.peak_kib)
+    });
+    if covered {
+        return exec_real_nix(&real, &nix_args, true);
+    }
+
+    match book_seat(parsed, &state_dir, &class_name, mib, prio) {
         Ok(()) => exec_real_nix(&real, &nix_args, true),
-        Err(reason) => {
+        Err(NotBooked::Refused(reason)) => {
             eprintln!("{}", refusal_line(&reason, &nix_args));
             exec_real_nix(&real, &nix_args, false)
+        }
+        Err(NotBooked::Seats(why)) => {
+            seats_refusal(&why);
+            3
         }
     }
 }

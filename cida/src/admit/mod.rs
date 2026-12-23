@@ -29,6 +29,7 @@ pub mod probe;
 pub mod requeue;
 pub mod reservations;
 pub mod run;
+pub mod seats;
 pub mod status;
 pub mod units;
 pub mod watch;
@@ -176,6 +177,13 @@ pub struct Settings {
     pub admit_cooldown_s: u64,
     /// Where stop events are appended as JSON lines; unset means `<state_dir>/stops.jsonl`.
     pub stops_events_file: Option<String>,
+    /// The machine's shared seat directory (see [`seats`]); `None` = the machine file, if any.
+    pub shared_dir: Option<String>,
+    /// The seats this caller counts; set by the entry point, not a config key.
+    pub seats: seats::View,
+    /// `MemTotal` of the machine in KiB, set by the entry point, not a config key; `None` when
+    /// it was not read.
+    pub mem_total_kib: Option<u64>,
     /// Booking size (`cida nix`) of a `flake check` in MiB: a whole flake check on
     /// the server repository can take up to 31 GiB, so the shim books 30 GiB
     /// before it (best-effort) instead of ever running unbooked three times.
@@ -226,6 +234,9 @@ impl Default for Settings {
             wait_retry_ms: 5000,
             admit_cooldown_s: 0,
             stops_events_file: None,
+            shared_dir: None,
+            seats: seats::View::default(),
+            mem_total_kib: None,
             nix_check_mib: 30720,
             nix_build_mib: 4096,
         }
@@ -451,6 +462,11 @@ impl Settings {
                 s.stops_events_file = Some(v);
             }
         }
+        if let Ok(v) = env_var("CIDA_ADMIT_SHARED_DIR") {
+            if !v.trim().is_empty() {
+                s.shared_dir = Some(v);
+            }
+        }
         take_u64("CIDA_NIX_CHECK_MIB", &mut s.nix_check_mib)?;
         take_u64("CIDA_NIX_BUILD_MIB", &mut s.nix_build_mib)?;
         if let Ok(v) = env_var("CIDA_ADMIT_CLASS_DEFAULTS") {
@@ -629,6 +645,7 @@ impl Settings {
             "wait_retry_ms",
             "admit_cooldown_s",
             "stops_events_file",
+            "shared_dir",
             "nix_check_mib",
             "nix_build_mib",
         ];
@@ -690,6 +707,9 @@ impl Settings {
         u64_key!("confirm_interval_ms", confirm_interval_ms);
         if let Some(v) = Self::config_opt_string(obj, "stops_file")? {
             self.stops_file = v;
+        }
+        if let Some(v) = Self::config_opt_string(obj, "shared_dir")? {
+            self.shared_dir = v;
         }
         u64_key!("tasks_max", tasks_max);
         u64_key!("guard_floor_mib", guard_floor_mib);
@@ -873,6 +893,11 @@ impl Settings {
         if let Ok(v) = env_var("CIDA_ADMIT_STOPS_EVENTS_FILE") {
             if !v.trim().is_empty() {
                 s.stops_events_file = Some(v);
+            }
+        }
+        if let Ok(v) = env_var("CIDA_ADMIT_SHARED_DIR") {
+            if !v.trim().is_empty() {
+                s.shared_dir = Some(v);
             }
         }
         take_u64("CIDA_NIX_CHECK_MIB", &mut s.nix_check_mib)?;
@@ -1067,7 +1092,10 @@ pub fn decide_with_reserved(
     let reserve_kib = 0u64;
     let budget_kib = snapshot.mem_available as i128 + arc_credit_kib as i128 - reserved_kib as i128;
     let slots = whole_peaks(budget_kib, peak_kib);
-    if slots == 0 {
+    // The count of what others hold is as large as can be when the seats cannot be read.
+    if reserved_kib == u64::MAX {
+        reasons.push("seats".to_string());
+    } else if slots == 0 {
         reasons.push("memory".to_string());
     }
 
@@ -1116,6 +1144,10 @@ pub fn decide_with_reserved(
         granted = floor_due;
     }
     let allow = granted >= 1 && (reasons.is_empty() || floored);
+    // A refusal that no waiting can clear is not waited on. A floor may still grant it later.
+    if !allow && request.floor_slots == 0 && never_fits(settings, peak_kib, snapshot.caller_limit) {
+        reasons.push("too-large".to_string());
+    }
 
     Decision {
         allow,
@@ -1132,6 +1164,14 @@ pub fn decide_with_reserved(
         caller_slots,
         caller_room_kib,
     }
+}
+
+/// Larger than the whole machine, or than the caller's own limit. Judged only for an entry point
+/// that read `MemTotal`; a library caller that set none keeps its reasons as they were.
+pub(crate) fn never_fits(settings: &Settings, peak_kib: u64, caller_limit: Option<u64>) -> bool {
+    settings
+        .mem_total_kib
+        .is_some_and(|total| peak_kib > total || caller_limit.is_some_and(|limit| peak_kib > limit))
 }
 
 /// The cooldown refusal: when a cooldown is configured and the last admission is
@@ -1580,7 +1620,7 @@ pub fn format_json(
 
 // ---------- the program ----------
 
-const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
+const USAGE: &str = "usage: cida admit --class <name> [--peak-mib <n>] [--want <n>] [--floor-slots <n>] [--running-slots <n>] [--cgroup <path>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--config <path>]\nusage: cida admit record --class <name> (--peak-mib <n> | --peak-kib <n> | --from-cgroup <dir>) [--state-dir <dir>] [--repo <org/repo>] [--config <path>]\nusage: cida admit run --class <name> [--peak-mib <n>] [--state-dir <dir>] [--json] [--repo <org/repo>] [--work-id <id>] [--from-requeue] [--wait] [--wait-timeout-s <sec>] [--priority queue|normal] [--shared-dir <dir>] [--no-scope] -- <command> [args...]\nusage: cida admit list [--json] [--state-dir <dir>] [--config <path>]\nusage: cida admit reserve --class <vm-os> --peak-mib <n> [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida admit release --id <id> [--state-dir <dir>] [--config <path>]\nusage: cida admit watch [--dry-run] [--once] [--confirm-now] [--no-psi] [--psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]\n(internal: cida admit enter --id <id> --state-dir <dir> -- <command...>)\n(remaining admit settings: flags --reserve-mib --arc-credit-percent --pressure-avg60-gate --pressure-avg10-gate --refault-gate-per-s --swapout-gate-per-s --swapin-gate-per-s --pressure-full-gate --refault-window-ms --default-peak-mib --unmeasured-peak-mib --peak-margin-percent --peak-window --reservation-ttl-s --growth-window-s --confirm-interval-ms --stop-factor-percent --stop-samples --grace-s --stop-over-reservation --no-stop-over-reservation --stoppable-classes --stops-file --notify-cmd --tasks-max --guard-floor-mib --guard-swapin-gate-per-s --guard-swapin-window-s --guard-resume-swapin-per-s --guard-pause-cooldown-s --psi-trigger-stall-us --psi-trigger-window-us --wait-retry-ms --admit-cooldown-s --stops-events-file --class-defaults, and CIDA_ADMIT_<NAME>; hidden: --proc-root <dir> --cgroup-root <dir> --boot-id <id> --now-epoch <secs> --systemd-run <path> --systemctl <path>)";
 
 const GUARD_USAGE: &str = "usage: cida guard [--dry-run] [--once] [--confirm-now] [--no-psi] [--log <file>] [--state-dir <dir>] [--config <path>] [settings flags]\nusage: cida guard requeued [--json] [--state-dir <dir>]\nusage: cida guard clear <work-id> [--state-dir <dir>]\nusage: cida guard status [--json] [--state-dir <dir>] [--config <path>] [--proc-root <dir>] [--cgroup-root <dir>] [settings flags]";
 
@@ -1668,7 +1708,7 @@ fn boot_id_of(parsed: &Parsed) -> String {
 /// (exit 3, same code `admit run` uses for a refused attempt), or a usage
 /// error (exit 2). The decision is [`decide_and_reserve`] only.
 fn reserve_main(args: &[String]) -> i32 {
-    let parsed = match parse_args(args, "reserve") {
+    let mut parsed = match parse_args(args, "reserve") {
         Ok(p) => p,
         Err(e) => return usage_err(&e),
     };
@@ -1684,8 +1724,12 @@ fn reserve_main(args: &[String]) -> i32 {
     if parsed.want == 0 {
         return usage_err("--want needs at least 1");
     }
-    let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    if let Err(e) = use_seats(&mut parsed, &state_dir) {
+        seats_refusal(&e);
+        return 3;
+    }
+    let settings = parsed.settings.clone();
     let boot_id = boot_id_of(&parsed);
     let now = parsed.now_epoch.unwrap_or_else(reservations::now_epoch);
     let proc_root = proc_root_of(&parsed);
@@ -1879,6 +1923,10 @@ pub(crate) struct Parsed {
     /// `--ledger-dir <dir>` (status only): ledger directory for engine counts.
     pub(crate) ledger_dir: Option<PathBuf>,
     pub(crate) textfile: Option<PathBuf>,
+    /// `--priority queue|normal`: the place in the order of the waiters.
+    pub(crate) priority: Option<String>,
+    /// `--no-scope` (run): hold the reservation by this process, without a user manager.
+    pub(crate) no_scope: bool,
 }
 
 pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> {
@@ -1937,6 +1985,8 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
         boot_id: None,
         ledger_dir: None,
         textfile: None,
+        priority: None,
+        no_scope: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -2204,6 +2254,9 @@ pub(crate) fn parse_args(args: &[String], mode: &str) -> Result<Parsed, String> 
                     .parse::<u64>()
                     .map_err(|_| format!("--admit-cooldown-s value '{v}' is not a number"))?;
             }
+            "--no-scope" if mode == "run" => p.no_scope = true,
+            "--shared-dir" => settings.shared_dir = Some(value(&mut i)?),
+            "--priority" => p.priority = Some(value(&mut i)?),
             "--stops-events-file" => {
                 let v = value(&mut i)?;
                 settings.stops_events_file = Some(v);
@@ -2282,6 +2335,69 @@ pub(crate) fn cgroup_root_of(parsed: &Parsed) -> PathBuf {
         .cgroup_root
         .clone()
         .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"))
+}
+
+/// Point `settings` at the seats this caller counts: the shared directory of the machine when one
+/// is configured, else the seats of its own state directory. A configured directory that cannot be
+/// used is an error: the caller admits nothing and never falls back to its own.
+pub(crate) fn use_seats(parsed: &mut Parsed, state_dir: &std::path::Path) -> Result<(), String> {
+    let proc_root = parsed.proc_root.clone();
+    use_seats_in(&mut parsed.settings, state_dir, proc_root.as_deref())
+}
+
+/// [`use_seats`] for a caller with settings of its own.
+pub(crate) fn use_seats_in(
+    settings: &mut Settings,
+    state_dir: &std::path::Path,
+    faked_proc_root: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let faked_proc = faked_proc_root.is_some();
+    let meminfo = faked_proc_root
+        .unwrap_or(std::path::Path::new("/proc"))
+        .join("meminfo");
+    settings.mem_total_kib = std::fs::read_to_string(meminfo)
+        .ok()
+        .and_then(|c| probe::parse_mem_total(&c));
+    let machine_file = match env_var("CIDA_ADMIT_SHARED_DIR_FILE") {
+        Ok(f) => Some(PathBuf::from(f)),
+        // A caller that fakes /proc (the tests) is not this machine.
+        Err(_) if faked_proc => None,
+        Err(_) => Some(PathBuf::from(seats::MACHINE_FILE)),
+    };
+    let shared = seats::configured(settings.shared_dir.as_deref(), machine_file.as_deref())?;
+    if let Some(dir) = &shared {
+        seats::prepare(dir, true)?;
+    }
+    settings.seats.shared = shared.is_some();
+    settings.seats.dir = Some(shared.unwrap_or_else(|| state_dir.join("seats")));
+    Ok(())
+}
+
+/// The loud refusal when the configured seat directory cannot be used.
+pub(crate) fn seats_refusal(why: &str) {
+    eprintln!("cida admit: REFUSED, nothing is admitted: the seat directory of this machine cannot be used: {why}");
+}
+
+/// The priority of this caller: `--priority`, else `$CIDA_ADMIT_PRIORITY`, else the queue's batch
+/// when the job runs for a `queue-batch/**` ref.
+pub(crate) fn priority_of(flag: Option<&str>) -> Result<u8, String> {
+    let given = flag.map(str::to_string).or_else(|| {
+        env_var("CIDA_ADMIT_PRIORITY")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
+    match given.as_deref() {
+        Some("queue") => Ok(seats::PRIO_QUEUE),
+        Some("normal") => Ok(seats::PRIO_NORMAL),
+        Some(other) => Err(format!("priority '{other}' is not queue or normal")),
+        None => Ok(
+            if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/heads/queue-batch/")) {
+                seats::PRIO_QUEUE
+            } else {
+                seats::PRIO_NORMAL
+            },
+        ),
+    }
 }
 
 /// Reserved KiB now, through the one reservations API (lock, load, count, prune
@@ -2491,6 +2607,10 @@ pub fn decide_and_reserve(
     let cg_root = cgroup_root
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+    let _gate = match &settings.seats.dir {
+        Some(dir) if dir.is_dir() => Some(seats::gate(dir)?),
+        _ => None,
+    };
     reservations::with_reservations(state_dir, boot_id, |res| {
         reservations::prune_expired_pending(res, now, settings.reservation_ttl_s);
         let reserved_now = reservations::count_reserved_kib(res, settings, now, &cg_root);
@@ -2603,7 +2723,7 @@ pub fn admit_main(args: &[String]) -> i32 {
         Some("watch") => return watch_main(&args[1..]),
         _ => {}
     }
-    let parsed = match parse_args(args, "admit") {
+    let mut parsed = match parse_args(args, "admit") {
         Ok(p) => p,
         Err(e) => return usage_err(&e),
     };
@@ -2616,8 +2736,12 @@ pub fn admit_main(args: &[String]) -> i32 {
     if parsed.peak_mib == Some(0) {
         return usage_err("--peak-mib needs a positive number");
     }
-    let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    if let Err(e) = use_seats(&mut parsed, &state_dir) {
+        seats_refusal(&e);
+        return 1;
+    }
+    let settings = parsed.settings.clone();
     // Stop-mark first, before any decision (and before --wait can block on it):
     // a stopped work-id is refused at once, never floored, never waited on.
     if let Some(work_id) = parsed.work_id.as_deref() {
@@ -2791,7 +2915,7 @@ fn run_main(args: &[String]) -> i32 {
     if command.is_empty() {
         return usage_err("run needs a command after --");
     }
-    let parsed = match parse_args(&head, "run") {
+    let mut parsed = match parse_args(&head, "run") {
         Ok(p) => p,
         Err(e) => return usage_err(&e),
     };
@@ -2801,8 +2925,16 @@ fn run_main(args: &[String]) -> i32 {
     if parsed.peak_mib == Some(0) {
         return usage_err("--peak-mib needs a positive number");
     }
-    let settings = parsed.settings.clone();
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
+    let prio = match priority_of(parsed.priority.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    if let Err(e) = use_seats(&mut parsed, &state_dir) {
+        seats_refusal(&e);
+        return 3;
+    }
+    let settings = parsed.settings.clone();
     // Stop-mark first, before the gate (and before --wait can block on it):
     // refused at once with exit 3, never floored, never waited on.
     let mut from_requeue = parsed.from_requeue;
@@ -2879,6 +3011,8 @@ fn run_main(args: &[String]) -> i32 {
         wait: parsed.wait,
         wait_timeout_s: parsed.wait_timeout_s,
         from_requeue,
+        scope: !parsed.no_scope,
+        prio,
     };
     let mut id_out: Option<String> = None;
     run::run_scope(&settings, &request, &probe_impl, &opts, &mut id_out)
@@ -3047,13 +3181,17 @@ fn record_main(args: &[String]) -> i32 {
 }
 
 fn list_main(args: &[String]) -> i32 {
-    let parsed = match parse_args(args, "list") {
+    let mut parsed = match parse_args(args, "list") {
         Ok(p) => p,
         Err(e) => return usage_err(&e),
     };
     let state_dir = state_dir_from(parsed.state_dir_flag.as_ref());
     let boot = reservations::current_boot_id(&proc_root_of(&parsed));
     let now = reservations::now_epoch();
+    if let Err(e) = use_seats(&mut parsed, &state_dir) {
+        seats_refusal(&e);
+        return 1;
+    }
     let cg_root = cgroup_root_of(&parsed);
     // Lock-free read: the file is replaced by atomic rename, so this is consistent.
     let current = reservations::peek_reservations(&state_dir, &boot).items;
@@ -3134,8 +3272,39 @@ fn list_main(args: &[String]) -> i32 {
             ));
         }
     }
+    let dir = parsed.settings.seats.dir.clone().unwrap_or_default();
+    let held = match dir.is_dir() {
+        true => match seats::scan(&dir) {
+            Ok(h) => h,
+            Err(e) => {
+                seats_refusal(&e);
+                return 1;
+            }
+        },
+        false => Vec::new(),
+    };
+    let mut seat_rows: Vec<serde_json::Value> = Vec::new();
+    for s in &held {
+        let state = if s.since.is_some() { "held" } else { "waiting" };
+        seat_rows.push(serde_json::json!({
+            "id": s.place.id, "class": s.class, "peak_kib": s.peak_kib, "state": state,
+            "priority": s.place.prio, "ticket": s.place.ticket, "since": s.since,
+            "pid": s.pid, "uid": s.uid, "host": s.host,
+        }));
+        if !parsed.json {
+            print_line(&format!(
+                "{} {} {state} {} (pid {} uid {} on {})",
+                s.place.id,
+                s.class,
+                format_gib(s.peak_kib),
+                s.pid,
+                s.uid,
+                s.host
+            ));
+        }
+    }
     if parsed.json {
-        print_line(&serde_json::json!({ "reservations": rows }).to_string());
+        print_line(&serde_json::json!({ "reservations": rows, "seats": seat_rows }).to_string());
     }
     0
 }
