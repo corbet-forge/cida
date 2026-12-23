@@ -6,6 +6,7 @@
 mod test_exe;
 
 use cida::admit::probe::{parse_proc_stat, CpuUtilization, SensorSampler, SensorSamplerConfig};
+use cida::admit::seats;
 use cida::admit::{decide_dispatch, DispatchAdmissionRule, PeakSource, Settings};
 use cida::dispatch::config::ExecutorConfig;
 use cida::dispatch::holds::{
@@ -1445,6 +1446,11 @@ allowance_mib = 1024
     );
     let cfg = ExecutorConfig::from_toml_str(&toml).expect("parse");
     let mut opts = h.base_opts(cfg);
+    // The machine's order: another caller's 8 GiB job waits ahead and does not fit.
+    let dir = h.root.join("seats");
+    fs::create_dir_all(&dir).expect("seats");
+    opts.admit_settings.seats.dir = Some(dir.clone());
+    let big = seats::take(&dir, "big", seats::PRIO_QUEUE, "other", 8 << 20, 0).expect("seat");
     opts.until_idle = false;
     opts.max_ticks = Some(8);
     let mut disp = Dispatcher::new(opts);
@@ -1473,6 +1479,26 @@ allowance_mib = 1024
     assert!(holds
         .iter()
         .any(|e| e.item == att2.id && e.reason == "memory"));
+
+    // Both reviews passed the job that does not fit. The first started while nothing ran, which is
+    // not counted; the second beside it.
+    assert_eq!(seats::passes(&dir, "big"), 1);
+    // The held attempt keeps a waiting place, which asks for its peak and the headroom floor.
+    let places: Vec<_> = seats::scan(&dir)
+        .expect("scan")
+        .into_iter()
+        .filter(|seat| seat.place.id != "big")
+        .collect();
+    assert_eq!(places.len(), 1, "{places:?}");
+    assert_eq!(places[0].class, "attempt");
+    assert_eq!(places[0].since, None);
+    assert_eq!(places[0].place.prio, seats::PRIO_NORMAL);
+    assert_eq!(
+        (places[0].peak_kib, places[0].needs_kib),
+        (3 << 20, 7 << 20)
+    );
+    drop((disp, big));
+    assert!(seats::scan(&dir).expect("scan").is_empty());
 }
 
 /// `{config_dir}` names the directory of the loaded executors file.
@@ -1670,4 +1696,128 @@ fn a_result_written_before_the_limit_struck_counts() {
         matches!(attempts[0].outcome, Some(Outcome::Passed { .. })),
         "{attempts:?}"
     );
+}
+
+/// A passed attempt of one slice, so that a review is ready, and a fresh attempt of another.
+fn a_review_and_an_attempt(h: &Harness) {
+    let ledger = h.ledger();
+    let s1 = ledger
+        .add_slice(
+            "org/r1",
+            "reviewed",
+            None,
+            None,
+            &[],
+            Some("b0"),
+            None,
+            CLASS,
+            1000,
+        )
+        .expect("s1");
+    let att1 = ledger.commission_attempt(&s1.id, 1001).expect("att1");
+    ledger
+        .record_outcome(
+            &att1.id,
+            Outcome::Passed {
+                builder_session: None,
+                base_commit: None,
+                commit_id: "tip1".into(),
+                commit_ref: "refs/cida/attempts/att1".into(),
+                builder: Some("b".into()),
+                builder_maker: Some("maker-a".into()),
+                peak_kib: None,
+            },
+            1002,
+        )
+        .expect("outcome");
+    let s2 = ledger
+        .add_slice(
+            "org/r2",
+            "big",
+            None,
+            None,
+            &[],
+            Some("b0"),
+            None,
+            CLASS,
+            1003,
+        )
+        .expect("s2");
+    ledger.commission_attempt(&s2.id, 1004).expect("att2");
+}
+
+#[test]
+fn a_jobs_own_run_is_never_covered_by_the_seat_of_another_job() {
+    // The same with the job's environment cleared: then only the process tree names its run.
+    for clear in ["", "env -u CIDA_ADMIT_HELD "] {
+        let h = Harness::new(if clear.is_empty() { "named" } else { "cleared" });
+        h.set_mem_available_gib(10);
+        a_review_and_an_attempt(&h);
+        let dir = h.root.join("seats");
+        fs::create_dir_all(&dir).expect("seats");
+        let root = h.root.display();
+        let attempt = h.write_script(
+            "a.sh",
+            &format!("#!/usr/bin/env bash\ntouch {root}/att-runs; for i in $(seq 200); do [ -e {root}/said ] && break; sleep 0.05; done; exit 0\n"),
+        );
+        // 10 GiB: the attempt holds 5, the review 1. Its own work asks for 4.5 more than it holds
+        // beside the attempt's 5: covered by the attempt's seat it would start unreserved.
+        let review = h.write_script(
+            "r.sh",
+            &format!(
+                "#!/usr/bin/env bash\nfor i in $(seq 200); do [ -e {root}/att-runs ] && break; sleep 0.05; done\n{clear}{} admit run --class nested --peak-mib 5632 --refault-window-ms 0 --systemctl false --proc-root {root}/proc --cgroup-root {root}/cgroup --state-dir {root}/state-x --shared-dir {root}/seats -- true > {root}/out 2>&1; echo \"exit $?\" >> {root}/out; touch {root}/said\nexit 1\n",
+                env!("CARGO_BIN_EXE_cida"),
+            ),
+        );
+        let toml = format!(
+            "[defaults]\nheadroom_floor_mib = 4096\nretry_wait_secs = 100\ntick_ms = 50\n[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 5120\n[executors.review]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 1024\n",
+            attempt.display(),
+            review.display()
+        );
+        let mut opts = h.base_opts(ExecutorConfig::from_toml_str(&toml).expect("parse"));
+        opts.admit_settings.seats.dir = Some(dir.clone());
+        opts.until_idle = false;
+        opts.max_ticks = Some(60);
+        Dispatcher::new(opts).run().expect("run");
+        let said = fs::read_to_string(h.root.join("out")).expect("out");
+        assert!(said.contains("exit 3"), "{clear}: {said}");
+    }
+}
+
+#[test]
+fn waiting_places_are_given_up_while_the_ledger_takes_nothing() {
+    let h = Harness::new("behind");
+    h.set_mem_available_gib(8);
+    a_review_and_an_attempt(&h);
+    let dir = h.root.join("seats");
+    fs::create_dir_all(&dir).expect("seats");
+    let ledger_dir = h.ledger_dir.display();
+    let attempt = h.write_script("a.sh", "#!/usr/bin/env bash\nexit 0\n");
+    let review = h.write_script(
+        "r.sh",
+        &format!("#!/usr/bin/env bash\nsleep 0.5; find {ledger_dir} -type d -exec chmod 555 {{}} +; find {ledger_dir} -type f -exec chmod 444 {{}} +\nexit 1\n"),
+    );
+    let toml = format!(
+        "[defaults]\nheadroom_floor_mib = 4096\nretry_wait_secs = 100\ntick_ms = 50\n[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 5120\n[executors.review]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 1024\n",
+        attempt.display(),
+        review.display()
+    );
+    let mut opts = h.base_opts(ExecutorConfig::from_toml_str(&toml).expect("parse"));
+    opts.admit_settings.seats.dir = Some(dir.clone());
+    opts.until_idle = false;
+    opts.max_ticks = Some(60);
+    let seats_then = std::thread::spawn({
+        let dir = dir.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(2000));
+            seats::scan(&dir).expect("scan")
+        }
+    });
+    let _ = Dispatcher::new(opts).run();
+    let seen = seats_then.join().expect("join");
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+rwX"])
+        .arg(&h.ledger_dir)
+        .status();
+    assert!(seen.iter().all(|seat| seat.since.is_some()), "{seen:?}");
 }

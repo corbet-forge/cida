@@ -106,9 +106,14 @@ pub struct Seat {
     pub place: Place,
     pub class: String,
     pub peak_kib: u64,
+    /// What has to be free for it to start: the peak, and what its holder keeps free besides.
+    pub needs_kib: u64,
     /// Epoch seconds since which it runs; `None` while it waits.
     pub since: Option<i64>,
     pub pid: u32,
+    /// A process that is this one, or below it, is inside this run; 0 = none. The holder itself,
+    /// but the job's own process for a seat that `cida run` holds for one of its jobs.
+    pub under: u32,
     pub uid: u32,
     pub host: String,
 }
@@ -217,7 +222,7 @@ fn start_of(pid: u32) -> u64 {
 fn to_text(s: &Seat) -> String {
     let doc = serde_json::json!({
         "prio": s.place.prio, "ticket": s.place.ticket, "class": s.class,
-        "peak_kib": s.peak_kib, "since": s.since, "pid": s.pid,
+        "peak_kib": s.peak_kib, "needs_kib": s.needs_kib, "since": s.since, "pid": s.pid, "under": s.under,
         "pid_start": start_of(s.pid), "uid": s.uid, "host": s.host,
     });
     format!("{doc}\n")
@@ -235,8 +240,10 @@ fn parse(id: &str, text: &str) -> Option<Seat> {
         },
         class: text_of("class")?.to_string(),
         peak_kib: num("peak_kib")?,
+        needs_kib: num("needs_kib").or_else(|| num("peak_kib"))?,
         since: v.get("since").and_then(serde_json::Value::as_i64),
         pid: u32::try_from(num("pid")?).ok()?,
+        under: u32::try_from(num("under").or_else(|| num("pid"))?).ok()?,
         uid: u32::try_from(num("uid")?).ok()?,
         host: text_of("host").unwrap_or_default().to_string(),
     })
@@ -266,17 +273,26 @@ fn ancestors() -> Vec<u32> {
     out
 }
 
-/// The run this process is inside of: the running seat that [`HELD_ENV`] names, or one held by a
-/// parent process of this host (the environment may have been cleared, `env -i`). The largest.
+/// The run this process is inside of: the running seat that [`HELD_ENV`] names, else the largest
+/// one whose process is a parent of this one on this host (the environment may have been cleared,
+/// `env -i`).
 pub fn enclosing(seats: Vec<Seat>, named: Option<&str>) -> Option<Seat> {
+    let running = |seat: &Seat| seat.since.is_some();
+    if let Some(seat) = seats
+        .iter()
+        .find(|s| running(s) && named == Some(s.place.id.as_str()))
+    {
+        return Some(seat.clone());
+    }
     let parents = ancestors();
     let host = hostname();
+    let me = std::process::id();
     seats
         .into_iter()
         .filter(|s| {
-            s.since.is_some()
-                && (named == Some(s.place.id.as_str())
-                    || (s.host == host && parents.contains(&s.pid)))
+            running(s)
+                && s.host == host
+                && (parents.contains(&s.under) || (s.under == me && s.under != s.pid))
         })
         .max_by_key(|s| s.peak_kib)
 }
@@ -299,8 +315,10 @@ pub fn take(
         },
         class: class.to_string(),
         peak_kib,
+        needs_kib: peak_kib,
         since: None,
         pid: std::process::id(),
+        under: std::process::id(),
         uid,
         host: hostname(),
     };
@@ -327,6 +345,27 @@ fn publish(path: &Path, seat: &Seat) -> Result<File, String> {
 }
 
 impl Held {
+    /// What a waiting seat asks for now; it keeps its place. Call it under [`gate`].
+    pub fn asks(&mut self, peak_kib: u64, needs_kib: u64) -> Result<(), String> {
+        if (self.seat.peak_kib, self.seat.needs_kib) == (peak_kib, needs_kib) {
+            return Ok(());
+        }
+        let mut seat = self.seat.clone();
+        (seat.peak_kib, seat.needs_kib) = (peak_kib, needs_kib);
+        self.file = publish(&self.path, &seat)?;
+        self.seat = seat;
+        Ok(())
+    }
+
+    /// Whose processes are inside this run (see [`Seat::under`]). Call it under [`gate`].
+    pub fn covers(&mut self, under: u32) -> Result<(), String> {
+        let mut seat = self.seat.clone();
+        seat.under = under;
+        self.file = publish(&self.path, &seat)?;
+        self.seat = seat;
+        Ok(())
+    }
+
     /// The seat is admitted. Call it under [`gate`].
     pub fn run(&mut self, now: i64) -> Result<(), String> {
         let mut seat = self.seat.clone();
@@ -508,7 +547,7 @@ impl View {
             .waiting
             .iter()
             .filter(|seat| {
-                !crate::admit::fits(seat.peak_kib, room.free_kib, taken)
+                !crate::admit::fits(seat.needs_kib, room.free_kib, taken)
                     && seat.peak_kib > room.want_kib
             })
             .filter(|seat| !standing.busy || passes(dir, &seat.place.id) < PASSES)
@@ -518,10 +557,10 @@ impl View {
 
     /// What a waiting caller says once when it does not fit although nothing runs: nobody's end
     /// will make room, so a person or its own caller has to see it.
-    pub fn alone_notice(&self, own: Own) -> Option<String> {
+    pub fn alone_notice(&self, own: Own, need_kib: u64) -> Option<String> {
         let room = self.room?;
         let dir = self.dir.as_ref()?;
-        if own.live || crate::admit::fits(room.want_kib, room.free_kib, own.kib) {
+        if own.live || crate::admit::fits(need_kib, room.free_kib, own.kib) {
             return None;
         }
         let running = |seat: &Seat| {
@@ -532,7 +571,7 @@ impl View {
         }
         Some(format!(
             "does not fit although nothing runs (asked {}, available {}); smaller requests go ahead",
-            crate::admit::format_gib(room.want_kib),
+            crate::admit::format_gib(need_kib),
             crate::admit::format_gib(room.free_kib.saturating_sub(own.kib))
         ))
     }

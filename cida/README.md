@@ -338,16 +338,23 @@ would make room for it) and says so once, with what it asked and what is availab
 A running seat counts its full peak for `growth_window_s`, then 0: by then its use is in
 MemAvailable. `--floor-slots 1` lets a job larger than the free memory run when nothing else does.
 
-A run inside a run (`$CIDA_ADMIT_HELD`, or a parent process that holds a seat when the environment
-was cleared) that asks for no more than the outer one holds starts
-directly; a larger one is gated on memory, without the outer one counted and without queueing.
+A run inside a run (the running seat `$CIDA_ADMIT_HELD` names, else one a parent process holds when
+the environment was cleared) that asks for no more than the outer one holds starts directly; a larger one is gated on memory, without the outer one counted and without queueing.
 
 Without a user manager (or with `--no-scope`) `admit run` starts the command as its own child and
 passes TERM, INT and HUP on. There is then no scope: no `MemoryHigh`, no `TasksMax`, nothing for the
 watcher to pause or stop, and no measured peak, so declare one with `--peak-mib`.
 
-Not covered: `admit reserve` and the workers of `cida run` count the seats, but their own
-reservations stay in their account's `reservations.json`, which other accounts do not read.
+`cida run` takes a place too: a ready item that waits for memory holds a waiting seat (a landing and
+its check as `queue`, the others as `normal`), a started job a running one. A seat that needs more
+than is free, the dispatcher's headroom floor included, is passed like any other. "Free" is the
+gate's figure, ARC credit included. A job is inside its own item's run and no other: the dispatcher
+names the seat in the job's environment, and for a job that clears it the seat covers the process
+tree of that job only. While the ledger takes nothing, the dispatcher gives up its waiting seats.
+
+Not covered: `admit reserve` counts the seats, but its own reservation stays in its account's
+`reservations.json`, which other accounts do not read; jobs a restarted dispatcher adopts have no
+seat.
 
 ### run and enter: only what admit itself started
 

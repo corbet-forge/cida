@@ -1277,12 +1277,15 @@ pub struct DispatchAdmissionRule {
     /// Minimum headroom left after subtracting outstanding startup allowances and the job's own
     /// allowance, in KiB (default: 4 GiB = 4 * 1024 * 1024 KiB).
     pub headroom_floor_kib: u64,
+    /// The part of the reclaimable ARC that counts as free, as the gate counts it.
+    pub arc_credit_percent: u64,
 }
 
 impl Default for DispatchAdmissionRule {
     fn default() -> Self {
         DispatchAdmissionRule {
             headroom_floor_kib: 4 * 1024 * 1024,
+            arc_credit_percent: Settings::default().arc_credit_percent,
         }
     }
 }
@@ -1302,6 +1305,21 @@ pub struct DispatchDecision {
     pub peak_source: PeakSource,
 }
 
+/// What a dispatcher job may take before anything reserved comes off: the headroom and the ARC
+/// credit the gate counts, never more than the caller's own limit leaves.
+pub(crate) fn dispatch_free_kib(reading: &probe::SensorReading, arc_credit_percent: u64) -> u64 {
+    let snapshot = &reading.snapshot;
+    let free = reading.headroom_kib.saturating_add(arc_credit_kib(
+        snapshot.arc_reclaimable(),
+        arc_credit_percent,
+    ));
+    match (snapshot.caller_limit, snapshot.caller_current) {
+        (Some(limit), Some(current)) => free.min(limit.saturating_sub(current)),
+        (Some(_), None) => 0,
+        (None, _) => free,
+    }
+}
+
 /// Pure dispatcher admission check extending `cida::admit` with the section-3 rule:
 /// - Free memory (effective headroom `H`) minus outstanding startup allowances (`B`), minus the
 ///   job's own allowance (`A`), must be at least `headroom_floor_kib` (4 GiB).
@@ -1314,11 +1332,16 @@ pub fn decide_dispatch(
     reserved_kib: u64,
 ) -> DispatchDecision {
     let allowance_kib = peak.kib().max(1);
+    let free = dispatch_free_kib(reading, rule.arc_credit_percent);
     let remaining_after_kib =
-        reading.headroom_kib as i128 - reserved_kib as i128 - allowance_kib as i128;
+        i128::from(free) - i128::from(reserved_kib) - i128::from(allowance_kib);
     let reason = if reading.sustained_pressure_veto {
         Some("pressure_veto".to_string())
-    } else if remaining_after_kib < rule.headroom_floor_kib as i128 {
+    } else if !fits(
+        allowance_kib.saturating_add(rule.headroom_floor_kib),
+        free,
+        reserved_kib,
+    ) {
         Some("memory".to_string())
     } else {
         None

@@ -18,13 +18,16 @@ mod finish;
 pub mod holds;
 mod jobs;
 mod memory;
+mod places;
 mod probe;
 mod runaway;
 
 use crate::admit::peaks;
 use crate::admit::probe::{SensorReading, SensorSampler};
 use crate::admit::reservations::{self, now_epoch};
-use crate::admit::{decide_dispatch, DispatchAdmissionRule, PeakSource, Settings};
+use crate::admit::{
+    decide_dispatch, dispatch_free_kib, DispatchAdmissionRule, PeakSource, Settings,
+};
 use crate::dispatch::config::{expand_command, item_env_vars, ExecutorConfig, KindExecutor};
 use crate::dispatch::holds::{
     EngineFaultEvent, FittingUnstarted, HoldEntry, HoldStore, ReasonClassTracker, SelfCheckTracker,
@@ -180,6 +183,8 @@ pub struct Dispatcher {
     active_jobs: BTreeMap<String, RunningJob>,
     active_publications: HashMap<String, String>,
     run_seq: u64,
+    /// The places of this dispatcher's items in the machine's order.
+    places: places::Places,
     stats: DispatchStats,
     /// Finished jobs whose outcome the ledger could not take yet; nothing starts meanwhile.
     unfinished: Vec<(RunningJob, JobCompletion)>,
@@ -211,7 +216,8 @@ impl Dispatcher {
             &opts.cgroup_root,
             opts.config.defaults.sampler_config(),
         );
-        let rule = opts.config.defaults.admission_rule();
+        let mut rule = opts.config.defaults.admission_rule();
+        rule.arc_credit_percent = opts.admit_settings.arc_credit_percent;
         let holds = HoldStore::new(&opts.state_dir);
         let self_check = SelfCheckTracker::new(opts.config.defaults.stall_fault_secs);
         let reason_tracker = ReasonClassTracker::new(
@@ -237,6 +243,7 @@ impl Dispatcher {
             active_jobs: BTreeMap::new(),
             active_publications: HashMap::new(),
             run_seq: 0,
+            places: Default::default(),
             stats: DispatchStats::default(),
             short_since: None,
             unfinished: Vec::new(),
@@ -649,10 +656,18 @@ impl Dispatcher {
         }
     }
 
+    /// Nothing starts in this pass: nobody else waits behind this dispatcher's items.
+    fn give_up_waiting_places(&mut self) {
+        let active = &self.active_jobs;
+        self.places
+            .keep(&BTreeSet::new(), &|item| active.contains_key(item));
+    }
+
     fn dispatch_pass(&mut self, now: i64, tx: &mpsc::Sender<JobCompletion>) {
         // A job whose `kept` or `landed` question is open holds back only itself.
         let ledger_behind = self.unfinished.iter().any(|(j, _)| j.unanswered.get() == 0);
         if self.draining || ledger_behind {
+            self.give_up_waiting_places();
             return;
         }
         // 1. Commission initial attempts for any Ready Slice without a custom slice executor.
@@ -687,6 +702,7 @@ impl Dispatcher {
 
         // 3. Reload ledger snapshot to see all Ready items (including newly commissioned attempts).
         let Ok(state) = self.ledger.snapshot() else {
+            self.give_up_waiting_places();
             return;
         };
 
@@ -767,6 +783,8 @@ impl Dispatcher {
         });
 
         let mut still_held: BTreeSet<String> = BTreeSet::new();
+        // The items that wait for memory keep their place in the order.
+        let mut queued: BTreeSet<String> = BTreeSet::new();
         let mut fitting_unstarted: Vec<FittingUnstarted> = Vec::new();
         let next_wakeup = now.saturating_add(
             ((self.opts.tick_duration().as_millis() as u64).div_ceil(1000) as i64).max(1),
@@ -973,6 +991,29 @@ impl Dispatcher {
                 continue;
             }
 
+            // Its place in the machine's order, under the gate of the seats until decided.
+            let ask = places::Ask {
+                item: &item.id,
+                kind: item.kind,
+                peak_kib: decide_dispatch(reading, &self.rule, peak, 0).allowance_kib,
+                free_kib: dispatch_free_kib(reading, self.rule.arc_credit_percent),
+                floor_kib: self.rule.headroom_floor_kib,
+            };
+            let entered = self
+                .places
+                .enter(&self.opts.admit_settings, &ask, self.owner_uid);
+            let (gate, settings) = match entered {
+                Ok(pair) => pair,
+                Err(why) => {
+                    crate::admit::seats_refusal(&why);
+                    self.hold_without_start(&item, &reading_res, "seats", why, now, next_wakeup);
+                    still_held.insert(item.id.clone());
+                    continue;
+                }
+            };
+            queued.insert(item.id.clone());
+            let seat_id = self.places.id(&item.id);
+
             // Atomic admission decision + reservation under `reservations.lock`.
             let admit_outcome =
                 reservations::with_reservations(&self.opts.state_dir, &self.boot_id, |res| {
@@ -981,14 +1022,16 @@ impl Dispatcher {
                         now,
                         self.opts.admit_settings.reservation_ttl_s,
                     );
+                    // As it was before this item reserves anything.
+                    let own = reservations::own(res, &settings, now, &self.opts.cgroup_root);
                     let reserved_kib = reservations::count_reserved_kib(
                         res,
-                        &self.opts.admit_settings,
+                        &settings,
                         now,
                         &self.opts.cgroup_root,
                     );
                     let decision = decide_dispatch(reading, &self.rule, peak, reserved_kib);
-                    let res_id = if decision.allow {
+                    let mut res_id = if decision.allow {
                         Some(reservations::push_pending_with_meta(
                             res,
                             item.kind.as_str(),
@@ -1005,8 +1048,25 @@ impl Dispatcher {
                     } else {
                         None
                     };
+                    // The reservation and the seat are one: the same id, counted once.
+                    if let (Some(pushed), Some(seat)) = (res_id.as_mut(), seat_id.as_ref()) {
+                        let recorded = |id: &str| res.find(id).is_some();
+                        let noted = self
+                            .places
+                            .admitted(&item.id, &settings, &recorded, own, now);
+                        if let Err(e) = noted {
+                            eprintln!("cida run: {e}");
+                        }
+                        if let Some(r) = res.items.iter_mut().find(|r| r.id == *pushed) {
+                            r.unit = reservations::unit_for(seat);
+                            r.id = seat.clone();
+                        }
+                        *pushed = seat.clone();
+                    }
                     (decision, res_id)
                 });
+
+            drop(gate);
 
             let (decision, maybe_res_id) = match admit_outcome {
                 Ok(pair) => pair,
@@ -1040,7 +1100,19 @@ impl Dispatcher {
                     .reason
                     .clone()
                     .unwrap_or_else(|| "memory".to_string());
-                let waiting_on = if reason == "pressure_veto" {
+                // Nothing running will make room for it: said in its status, for a person.
+                let alone = settings.seats.alone_notice(
+                    reservations::own(
+                        &reservations::peek_reservations(&self.opts.state_dir, &self.boot_id),
+                        &settings,
+                        now,
+                        &self.opts.cgroup_root,
+                    ),
+                    decision.allowance_kib.saturating_add(decision.floor_kib),
+                );
+                let waiting_on = if let Some(alone) = alone.filter(|_| reason == "memory") {
+                    alone
+                } else if reason == "pressure_veto" {
                     format!(
                         "psi_full={:.2}% swapout={:.1} MiB/s",
                         reading.psi_full_pct,
@@ -1154,6 +1226,8 @@ impl Dispatcher {
         }
 
         // 4. Sync active holds snapshot (`holds.json`).
+        let active = &self.active_jobs;
+        self.places.keep(&queued, &|item| active.contains_key(item));
         let _ = self.holds.sync_active(&still_held, now);
 
         // 5. Self-check: any fitting ready item unstarted for >= stall_fault_secs raises an
@@ -1481,6 +1555,11 @@ impl Dispatcher {
         };
 
         cmd.env_remove(FORGE_TOKEN).env_remove(FORGE_TOKEN_CMD);
+        // The job is inside its own run and no other (see `crate::admit::seats::enclosing`).
+        match self.places.running_id(&item.id) {
+            Some(seat) => cmd.env(crate::admit::seats::HELD_ENV, seat),
+            None => cmd.env_remove(crate::admit::seats::HELD_ENV),
+        };
         if item.kind == ItemKind::Landing {
             let gate = publish_gate(&record.result_file);
             let _ = fs::remove_file(&gate);
@@ -1516,6 +1595,12 @@ impl Dispatcher {
                 return Err(format!("spawn failed for {}: {e}", item.id));
             }
         };
+        if let Err(e) = self
+            .places
+            .covers(&item.id, &self.opts.admit_settings, child.id())
+        {
+            eprintln!("cida run: {e}");
+        }
         if let (Some(token), Some(mut input)) = (token, child.stdin.take()) {
             // A short line into an empty pipe: it cannot block, and the job reads it when it likes.
             if let Err(e) = std::io::Write::write_all(&mut input, format!("{token}\n").as_bytes()) {

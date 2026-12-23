@@ -154,7 +154,7 @@ pub fn run_main(args: &[String]) -> i32 {
 
     let state_dir = state_dir_from(state_dir_flag.as_ref());
     let ledger_dir = ledger_dir.unwrap_or_else(default_ledger_dir);
-    // The dispatcher counts the seats of other callers; it takes none for its own workers.
+    // The dispatcher stands in the order of the seats like every other caller of the machine.
     if let Err(e) =
         crate::admit::use_seats_in(&mut admit_settings, &state_dir, proc_root.as_deref())
     {

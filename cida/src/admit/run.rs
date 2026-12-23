@@ -147,7 +147,9 @@ pub fn run_scope_with_waiter(
                 let peeked = reservations::peek_reservations(&opts.state_dir, &boot_id);
                 if !told && seating.seat.is_some() {
                     let own = reservations::own(&peeked, &seating.settings, now, &opts.cgroup_root);
-                    if let Some(notice) = seating.settings.seats.alone_notice(own) {
+                    let seats = &seating.settings.seats;
+                    let asked = seats.room.map_or(0, |room| room.want_kib);
+                    if let Some(notice) = seats.alone_notice(own, asked) {
                         eprintln!("cida admit: {notice}");
                         told = true;
                     }

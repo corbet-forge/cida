@@ -418,7 +418,7 @@ fn book_seat(
                 }
                 let now = reservations::now_epoch();
                 let (_, own) = own_reservations(parsed, &settings, state_dir, now);
-                if let Some(notice) = settings.seats.alone_notice(own).filter(|_| !told) {
+                if let Some(notice) = settings.seats.alone_notice(own, peak_kib).filter(|_| !told) {
                     eprintln!("cida nix: {notice}");
                     told = true;
                 }

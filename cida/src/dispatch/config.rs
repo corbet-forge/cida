@@ -97,6 +97,7 @@ impl DefaultsConfig {
     pub fn admission_rule(&self) -> DispatchAdmissionRule {
         DispatchAdmissionRule {
             headroom_floor_kib: self.headroom_floor_mib.saturating_mul(1024),
+            ..Default::default()
         }
     }
 
