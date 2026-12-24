@@ -13,8 +13,9 @@ use crate::admit::reservations::{self, now_epoch};
 use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason, WorkItem,
 };
-use crate::ledger::{abandoning, dropped};
+use crate::ledger::{abandoning, dropped, OutcomeResult};
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,29 @@ pub(super) enum Published {
     No,
     /// No answer, and nothing else would ever ask again.
     Unanswered,
+}
+
+/// A landing's script may end without a word: its log says what came of it and what follows.
+fn say_in_log(log: &Path, outcome: &Outcome, result: &OutcomeResult) {
+    let next: Vec<String> = result
+        .created
+        .iter()
+        .map(|item| format!("{} {}", item.kind, item.id))
+        .chain(result.released.iter().map(|id| format!("{id} is free")))
+        .collect();
+    let next = if next.is_empty() {
+        "nothing".to_string()
+    } else {
+        next.join(", ")
+    };
+    let written = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .and_then(|mut log| writeln!(log, "cida: {}; next: {next}", outcome.label()));
+    if let Err(e) = written {
+        eprintln!("cida run: cannot write to a landing's log: {e}");
+    }
 }
 
 fn storage(error: &LedgerError) -> bool {
@@ -498,6 +522,9 @@ impl Dispatcher {
         match result {
             Ok(result) => {
                 self.plan_retry_wait(&id, &outcome, result.created.first(), now);
+                if job.kind == ItemKind::Landing {
+                    say_in_log(&job.record.log_file(), &outcome, &result);
+                }
                 if let Some(bound) = &result.bound_reached {
                     self.stats.faults += 1;
                     let fault = event(

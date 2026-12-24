@@ -1457,6 +1457,14 @@ echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RE
         [often.id.as_str(), other.id.as_str()],
         "{st:?}"
     );
+    // A landing's script may say nothing; its log still says what came of it.
+    let logs: String = fs::read_dir(h.p("state/logs"))
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap_or_default())
+        .collect();
+    for said in ["cida: replayed; next: ", "cida: landed; next: "] {
+        assert!(logs.contains(said), "{said}: {logs}");
+    }
 }
 
 /// Replayed three times and then left to a planner nobody configured, a slice holds nothing up:
