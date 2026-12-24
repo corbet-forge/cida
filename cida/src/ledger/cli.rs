@@ -49,6 +49,12 @@ pub fn ledger_main(args: &[String]) -> i32 {
         return 0;
     }
     let rest = &args[1..];
+    if rest.iter().any(|word| word == "--help" || word == "-h") {
+        if let Some(line) = usage_of(sub) {
+            println!("usage: cida ledger {line}");
+            return 0;
+        }
+    }
     match sub {
         "add-order" => cmd_add_order(rest),
         "add-slice" => cmd_add_slice(rest),
@@ -71,6 +77,14 @@ pub fn ledger_main(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// The line of [`USAGE`] that tells one subcommand.
+fn usage_of(sub: &str) -> Option<&'static str> {
+    USAGE
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .find(|line| line.split(' ').next() == Some(sub))
 }
 
 fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, i32> {

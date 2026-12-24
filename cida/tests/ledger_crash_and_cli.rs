@@ -468,3 +468,36 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("attempt-failed-transport"));
 }
+
+#[test]
+fn every_ledger_subcommand_answers_help() {
+    for sub in [
+        "add-order",
+        "add-slice",
+        "show",
+        "list",
+        "why",
+        "reconcile",
+        "rules",
+        "start-slice",
+        "lease",
+        "renew",
+        "release",
+        "hold",
+        "unhold",
+        "plan-empty",
+        "supersede",
+        "outcome",
+    ] {
+        let run = Command::new(cida_bin())
+            .args(["ledger", sub, "--help"])
+            .output()
+            .expect("run cida");
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.status.code(), Some(0), "{sub}: {run:?}");
+        assert!(
+            said.starts_with(&format!("usage: cida ledger {sub} ")),
+            "{sub}: {said}"
+        );
+    }
+}
