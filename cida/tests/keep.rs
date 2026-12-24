@@ -434,6 +434,12 @@ fn a_worker_takes_a_piece_and_hands_its_commit_in() {
     assert_eq!(piece["brief"], "add a work file");
     assert_eq!(piece["repository"], "org/repo");
     assert!(piece["start"].is_null(), "{piece}");
+    // The builder is told what the engine will run.
+    let check = piece["check"].as_str().unwrap_or_default();
+    assert!(
+        check.contains("runner-suite <your clone> <commit>"),
+        "{piece}"
+    );
     let item = rig.ledger().get(&attempt).expect("get").expect("attempt");
     let lease = item.lease.expect("lease");
     assert_eq!((lease.holder.as_str(), lease.pid), ("agent", 0));

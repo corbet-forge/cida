@@ -210,6 +210,8 @@ struct Piece {
     holder: String,
     /// Unix seconds: taken again before then, it stays the holder's.
     lease_expires_at: i64,
+    /// What the engine will run on the commit, so that it can be run before the hand-in.
+    check: String,
 }
 
 /// Who takes, and what.
@@ -293,6 +295,7 @@ impl Taker<'_> {
             kept: keep::kept_repository(&self.work_root, &name),
             holder: self.holder.to_string(),
             lease_expires_at: leased.lease.as_ref().map_or(now, |lease| lease.expires_at),
+            check: how_it_is_checked(),
         })
     }
 
@@ -341,6 +344,20 @@ impl Taker<'_> {
         let why: Vec<String> = unread.into_values().collect();
         Err((TRY_AGAIN, why.join("; ")))
     }
+}
+
+/// The commands of the shipped check, `executors/check.sh`, with this environment's settings.
+fn how_it_is_checked() -> String {
+    let set = |name: &str, default: &str| {
+        let value = std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        value.unwrap_or_else(|| default.to_string())
+    };
+    format!(
+        "where the repository declares CI jobs (.ci/): {} <your clone> <commit>; else, in a \
+         checkout of the commit: {}",
+        set("CIDA_RUNNER_SUITE", "runner-suite"),
+        set("CIDA_CHECK_CMD", "cargo test")
+    )
 }
 
 /// `cida take`: take a piece of work and say everything about it in one answer.
@@ -436,6 +453,7 @@ fn say(piece: &Piece, json: bool) -> i32 {
     println!("requires: {}", piece.required_commits.join(" "));
     println!("kept: {}", piece.kept.display());
     println!("held by: {} until {}", piece.holder, piece.lease_expires_at);
+    println!("check: {}", piece.check);
     println!("title: {}", piece.title);
     println!("\n{}", piece.brief);
     if let Some(review) = &piece.review {
