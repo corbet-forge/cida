@@ -521,3 +521,75 @@ fn a_held_order_is_told_as_held_and_not_as_waiting_for_a_planner() {
     assert_eq!((held.reason.as_str(), held.since), ("not yet", 150));
     assert!(!held.waiting_on.contains("planner"), "{}", held.waiting_on);
 }
+
+/// An order with open work waits for that work: the oldest hold names what really waits.
+#[test]
+fn an_order_with_open_work_is_not_the_oldest_hold() {
+    let fx = Fixture::new();
+    let ledger_dir = fx.root.join("ledger");
+    let ledger = cida::ledger::Ledger::open(&ledger_dir);
+    let order = ledger.add_order("o/r", "work", None, 100).expect("order");
+    let slice = ledger
+        .add_slice(
+            "o/r",
+            "part",
+            Some(&order.id),
+            None,
+            &[],
+            None,
+            None,
+            cida::ledger::model::SliceClass {
+                zone: cida::ledger::model::Zone::Public,
+                work_kind: cida::ledger::model::WorkKind::AgenticCoding,
+            },
+            110,
+        )
+        .expect("slice");
+    let mut holds = cida::dispatch::holds::HoldStore::new(&fx.state);
+    for (id, kind, reason, since) in [
+        (&order.id, "order", "no_executor", 100),
+        (&slice.id, "slice", "waits for a worker", 150),
+    ] {
+        holds
+            .record_hold(cida::dispatch::holds::HoldEntry {
+                item: id.clone(),
+                kind: kind.to_string(),
+                repo: "o/r".to_string(),
+                reason: reason.to_string(),
+                since,
+                recorded_at: since,
+                free_bytes: 0,
+                reservations_bytes: 0,
+                requested_bytes: 0,
+                waiting_on: "a worker".to_string(),
+                owner: None,
+                psi_full_pct: 0.0,
+                swapout_mib_per_s: None,
+                swapin_mib_per_s: None,
+                next_wakeup_epoch: 0,
+            })
+            .expect("record");
+    }
+    holds
+        .sync_active(&[order.id.clone(), slice.id.clone()].into(), 150)
+        .expect("sync");
+    let report = cida::admit::status::collect_status_with_ledger(
+        &cida::admit::Settings::default(),
+        &fx.state,
+        Some(&ledger_dir),
+        &fx.proc,
+        &fx.cgroup,
+        200,
+    );
+    let oldest = report.engine.oldest_hold.clone().expect("a hold");
+    assert_eq!(oldest.item, slice.id);
+    assert_eq!(
+        report.engine.unfinished_by_reason.get("waiting:slices"),
+        Some(&1)
+    );
+    let text = report.format_text();
+    assert!(
+        text.contains(&format!("oldest hold: slice {}", slice.id)),
+        "{text}"
+    );
+}

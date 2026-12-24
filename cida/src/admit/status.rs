@@ -29,7 +29,7 @@ use crate::admit::{format_gib, Settings};
 use crate::dispatch::holds::{self, EngineFaultEvent, HoldEntry};
 use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome};
 use crate::ledger::store::load_store;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -493,8 +493,16 @@ fn collect_engine_status(
     // A hold of the dispatcher is about a ready item it did not start. Once the ledger says
     // otherwise (a person held it, it runs, it ended), what was last written about it is stale: a
     // held order would still be told as waiting for a planner.
+    // An order with open work waits for that work and for nothing of its own.
+    let orders_with_work: HashSet<String> = ledger
+        .iter()
+        .flat_map(|l| l.state.items.values())
+        .filter(|i| i.kind != ItemKind::Order && i.state != ItemState::Terminal)
+        .filter_map(|i| i.order_id.clone())
+        .collect();
     let active_holds: Vec<HoldEntry> = holds::load_active_holds(state_dir)
         .into_iter()
+        .filter(|h| !(h.reason == "no_executor" && orders_with_work.contains(&h.item)))
         .filter(|h| {
             ledger
                 .as_ref()
@@ -623,7 +631,9 @@ fn collect_engine_status(
                             ) && held_back.is_none_or(|h| {
                                 matches!(h.reason.as_str(), "no_executor" | "order_unchanged")
                             });
-                            if unattended {
+                            if orders_with_work.contains(&item.id) {
+                                "waiting:slices".to_string()
+                            } else if unattended {
                                 consider_hold(OldestHoldSummary {
                                     item: item.id.clone(),
                                     kind: item.kind.as_str().to_string(),
@@ -1043,8 +1053,8 @@ impl StatusReport {
         }
         match &self.engine.oldest_hold {
             Some(h) => out.push_str(&format!(
-                "oldest hold: {} [{}] ({}, age {}s, waiting_on {})\n",
-                h.item, h.repo, h.reason, h.age_secs, h.waiting_on
+                "oldest hold: {} {} [{}] ({}, age {}s, waiting_on {})\n",
+                h.kind, h.item, h.repo, h.reason, h.age_secs, h.waiting_on
             )),
             None => out.push_str("oldest hold: none\n"),
         }
