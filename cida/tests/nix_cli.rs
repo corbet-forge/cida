@@ -389,7 +389,7 @@ fn shim_mode_propagates_exit_code_and_missing_real_nix_is_127() {
 }
 
 #[test]
-fn cida_nix_books_what_its_class_needed_once_it_is_recorded() {
+fn a_nix_classes_peak_is_neither_recorded_nor_booked_from_a_record() {
     let w = World::new("recorded", BIG);
     let bin = env!("CARGO_BIN_EXE_cida");
     let booked = |args: &[&str]| {
@@ -408,16 +408,27 @@ fn cida_nix_books_what_its_class_needed_once_it_is_recorded() {
             .expect("run cida nix --dry-run");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let status = std::process::Command::new(bin)
-        .args(["admit", "record", "--class", "nix-flake-check"])
-        .args(["--peak-mib", "1000", "--state-dir"])
-        .arg(&w.state)
-        .status()
-        .expect("record");
-    assert!(status.success());
-    // The record with its margin of 20 %; the class without a record keeps the configured figure.
+    // What a scope around the client measures leaves out the daemon's builds: it is not taken.
+    for class in ["nix", "nix-flake-check"] {
+        let out = std::process::Command::new(bin)
+            .args(["admit", "record", "--class", class])
+            .args(["--peak-mib", "1000", "--state-dir"])
+            .arg(&w.state)
+            .output()
+            .expect("record");
+        assert!(!out.status.success(), "{class} was recorded");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("nix daemon"), "{said}");
+    }
+    // Nor is such a figure from an earlier record used.
+    std::fs::create_dir_all(&w.state).expect("state");
+    std::fs::write(
+        w.state.join("peaks.json"),
+        r#"{"classes": {"nix-flake-check": {"peaks_kib": [1024000], "updated": ""}}}"#,
+    )
+    .expect("old record");
     let check = booked(&["flake", "check"]);
-    assert!(check.contains("mib=1200"), "{check}");
+    assert!(check.contains("mib=30720"), "{check}");
     let build = booked(&["build"]);
     assert!(build.contains("mib=4096"), "{build}");
 }

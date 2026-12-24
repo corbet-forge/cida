@@ -199,7 +199,8 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 the peak of a finished worker (`--from-cgroup` reads `memory.peak` of that cgroup directory);
 the file is rewritten atomically beside itself and renamed over, under an exclusive lock on
 `peaks.lock` in the state directory so concurrent records lose nothing. A corrupt file is moved aside to
-`peaks.json.bad` and replaced, never a panic.
+`peaks.json.bad` and replaced, never a panic. No peak is recorded or read for the classes `nix` and `nix-flake-check`:
+the nix daemon builds outside the scope and the process tree a run measures.
 
 ### Settings
 
@@ -903,8 +904,7 @@ An operator needs four commands to run and observe the factory:
 
 Heavy `nix` invocations can also be booked through the same admission gate via `cida nix -- <args...>`
 (or by placing a symlink named `nix` pointing to `cida` on `PATH`; `nix_check_mib` = 30720,
-`nix_build_mib` = 4096; once a peak is recorded for the class, the largest recorded one with its margin is booked
-instead; re-entry guarded by `CID_NIX_BOOKED=1`).
+`nix_build_mib` = 4096, re-entry guarded by `CID_NIX_BOOKED=1`).
 
 ## Executors
 

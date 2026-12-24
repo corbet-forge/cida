@@ -570,16 +570,13 @@ pub fn nix_main(args: &[String], shim_mode: bool, argv0: Option<String>) -> i32 
 
     let booking = classify(&nix_args, settings);
     let (class_name, mib) = match &booking {
-        Some(b) => {
-            let class = parsed_nix
+        Some(b) => (
+            parsed_nix
                 .class_override
                 .clone()
-                .unwrap_or_else(|| b.class.clone());
-            // What the class needed before; the configured figure only while nothing is recorded.
-            let measured = crate::admit::peaks::load(&state_dir).measured(&class, settings);
-            let mib = measured.map_or(b.mib, |(kib, _)| kib.div_ceil(1024));
-            (class, mib)
-        }
+                .unwrap_or_else(|| b.class.clone()),
+            b.mib,
+        ),
         None => ("none".to_string(), 0),
     };
 

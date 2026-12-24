@@ -9,6 +9,12 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Classes whose work the nix daemon does. What a run measures, its scope or its process tree, is the client alone, so
+/// no such figure is taken as the class's peak, and one already on record is not used.
+fn daemon_built(class: &str) -> bool {
+    matches!(class, "nix" | "nix-flake-check")
+}
+
 /// One class's recorded peaks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassPeaks {
@@ -152,14 +158,18 @@ impl Peaks {
     /// machine can hold. `None` when the record holds none.
     pub fn largest_kib(&self, settings: &Settings) -> Option<u64> {
         self.classes
-            .values()
-            .chain(self.repo_classes.values().flat_map(|m| m.values()))
-            .flat_map(|entry| entry.peaks_kib.iter().copied())
+            .iter()
+            .chain(self.repo_classes.values().flat_map(|m| m.iter()))
+            .filter(|(class, _)| !daemon_built(class))
+            .flat_map(|(_, entry)| entry.peaks_kib.iter().copied())
             .filter(|kib| *kib > 0 && settings.mem_total_kib.is_none_or(|total| *kib <= total))
             .max()
     }
 
     pub fn measured(&self, class: &str, settings: &Settings) -> Option<(u64, usize)> {
+        if daemon_built(class) {
+            return None;
+        }
         let entry = self.classes.get(class)?;
         Self::measured_entry(entry, settings)
     }
@@ -172,6 +182,9 @@ impl Peaks {
         repo: Option<&str>,
         settings: &Settings,
     ) -> Option<(u64, usize)> {
+        if daemon_built(class) {
+            return None;
+        }
         if let Some(repo) = repo.filter(|r| !r.is_empty()) {
             if let Some(entry) = self.repo_classes.get(repo).and_then(|m| m.get(class)) {
                 if let Some(got) = Self::measured_entry(entry, settings) {
@@ -217,6 +230,9 @@ impl Peaks {
         settings: &Settings,
         updated: String,
     ) {
+        if daemon_built(class) {
+            return;
+        }
         Self::record_into(&mut self.classes, class, peak_kib, settings, &updated);
         if let Some(repo) = repo.filter(|r| !r.is_empty()) {
             let map = self.repo_classes.entry(repo.to_string()).or_default();
@@ -264,6 +280,11 @@ pub fn record_and_save_for(
     peak_kib: u64,
     settings: &Settings,
 ) -> Result<(), String> {
+    if daemon_built(class) {
+        return Err(format!(
+            "no peak is recorded for class {class}: the nix daemon builds outside what a run measures"
+        ));
+    }
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("cannot create state directory {}: {e}", state_dir.display()))?;
     let lock_path = state_dir.join("peaks.lock");
