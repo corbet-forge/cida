@@ -200,7 +200,9 @@ the peak of a finished worker (`--from-cgroup` reads `memory.peak` of that cgrou
 the file is rewritten atomically beside itself and renamed over, under an exclusive lock on
 `peaks.lock` in the state directory so concurrent records lose nothing. A corrupt file is moved aside to
 `peaks.json.bad` and replaced, never a panic. No peak is recorded or read for the classes `nix` and `nix-flake-check`:
-the nix daemon builds outside the scope and the process tree a run measures.
+the nix daemon builds outside the scope and the process tree a run measures. A command of another
+class that calls nix (a check of a whole flake, say) is measured as far as it runs itself, its evaluation included, but
+without the builds the daemon does for it: that class's peak is too low by them.
 
 ### Settings
 
