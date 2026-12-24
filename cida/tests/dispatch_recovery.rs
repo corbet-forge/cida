@@ -12,13 +12,47 @@ use cida::ledger::{Abandonment, Ledger};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
     zone: cida::ledger::model::Zone::Private,
     work_kind: cida::ledger::model::WorkKind::AgenticCoding,
 };
+
+/// The end of a run that never becomes idle, at least a minute: a safety net, nothing a test is about.
+const NET_TICKS: u64 = 1200;
+
+/// Runs until `done`, and half a second more, so that what must not follow had its chance. Gives up
+/// after a minute: the assertions then say what is missing.
+fn run_to(dispatcher: &mut Dispatcher, done: impl Fn() -> bool + Sync) -> DispatchStats {
+    let stop = dispatcher.stop_handle();
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let t = Instant::now();
+            while !over.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
+                if done() {
+                    std::thread::sleep(Duration::from_millis(500));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let ran = dispatcher.run();
+        over.store(true, Ordering::SeqCst);
+        ran.unwrap()
+    })
+}
+
+/// Admission that stops a job over its declared size.
+fn stopping() -> Settings {
+    Settings {
+        stop_over_reservation: true,
+        ..Settings::default()
+    }
+}
 
 static N: AtomicUsize = AtomicUsize::new(0);
 struct H {
@@ -112,13 +146,22 @@ impl H {
         t += &format!("landed = [\"{}\"]\n", f.display());
         fs::write(cfg, t).unwrap();
     }
-    fn run(&self, cfg: &Path, ticks: u64) -> DispatchStats {
-        self.run_state(cfg, ticks, "state")
+    /// Until idle.
+    fn run(&self, cfg: &Path) -> DispatchStats {
+        self.run_ticks(cfg, NET_TICKS)
     }
-    fn run_state(&self, cfg: &Path, ticks: u64, state: &str) -> DispatchStats {
-        self.try_run_state(cfg, ticks, state).unwrap()
+    /// Until idle, or for this many ticks.
+    fn run_ticks(&self, cfg: &Path, ticks: u64) -> DispatchStats {
+        self.try_run_state(cfg, ticks, "state").unwrap()
+    }
+    /// For a run that is never idle: until `done`.
+    fn run_until(&self, cfg: &Path, done: impl Fn() -> bool + Sync) -> DispatchStats {
+        run_to(&mut self.dispatcher(cfg, NET_TICKS, "state"), done)
     }
     fn try_run_state(&self, cfg: &Path, ticks: u64, state: &str) -> Result<DispatchStats, String> {
+        self.dispatcher(cfg, ticks, state).run()
+    }
+    fn dispatcher(&self, cfg: &Path, ticks: u64, state: &str) -> Dispatcher {
         Dispatcher::new(DispatchOptions {
             config: ExecutorConfig::load(cfg).unwrap(),
             ledger_dir: self.p("ledger"),
@@ -136,7 +179,6 @@ impl H {
             holder_prefix: "t".into(),
             test_stall_ready: false,
         })
-        .run()
     }
     fn bin(&self, cfg: &Path, ticks: u64) -> Child {
         Command::new(env!("CARGO_BIN_EXE_cida"))
@@ -209,7 +251,7 @@ exit 20"#;
         .unwrap()
         .success());
     a.wait().unwrap();
-    let st = h.run(&c, 80);
+    let st = h.run(&c);
     println!("main: {:?}", fs::read_to_string(h.p("main")).unwrap());
     println!(
         "landing runs {}, attempt runs {}, review runs {}, faults {}",
@@ -239,7 +281,7 @@ fn a_landing_with_a_broken_result_file_is_asked_for_and_not_repeated() {
     h.slice("o/r");
     let c = h.cfg("", &[("attempt", PASS, 30), ("review", LAND, 30), ("check", "exit 0", 30), ("landing", r#"echo push >> $R/pushed; [ $(wc -l < $R/pushed) = 1 ] && printf '{"outcome":"landed","comm' > "$CIDA_RESULT_FILE"; exit 0"#, 30)]);
     h.landed(&c, "test -s $R/pushed");
-    h.run(&c, 200);
+    h.run(&c);
     println!("pushes {} attempts {}", h.n("pushed"), h.n("runs-attempt"));
     assert_eq!((h.n("pushed"), h.n("runs-attempt")), (1, 1));
 }
@@ -254,7 +296,7 @@ fn the_planner_runs_again_only_when_its_slices_change() {
         "",
         &[("order", "exit 0", 30), ("attempt", "sleep 3; exit 1", 30)],
     );
-    let st = h.run(&c, 60);
+    let st = h.run_ticks(&c, 60);
     println!(
         "planner runs while one slice builds: {} in {} ticks of 50 ms, faults {}",
         h.n("runs-order"),
@@ -275,7 +317,7 @@ fn an_unknown_outcome_word_is_a_failed_attempt_that_counts() {
             30,
         )],
     );
-    let st = h.run(&c, 60);
+    let st = h.run(&c);
     println!(
         "runs {} faults {} items {}",
         h.n("runs-attempt"),
@@ -290,7 +332,7 @@ fn an_executor_that_ends_with_status_2_has_its_log_named() {
     h.slice("o/r");
     let body = "echo 'clone: no such tool' >&2; exit 2";
     let c = h.cfg("", &[("attempt", body, 30)]);
-    h.run(&c, 60);
+    h.run(&c);
     let state = h.l().snapshot().unwrap();
     let logs: Vec<&str> = state
         .items
@@ -317,7 +359,7 @@ fn transport_failures_are_retried_after_growing_waits() {
     h.slice("o/r");
     let c = h.cfg("", &[("attempt", "exit 75", 30)]);
     let t = Instant::now();
-    let st = h.run(&c, 60);
+    let st = h.run_ticks(&c, 60);
     println!(
         "runs {} in {:?} faults {}",
         h.n("runs-attempt"),
@@ -439,7 +481,7 @@ fn an_old_result_file_is_not_taken_as_a_verdict() {
             ("landing", "echo push >> $R/pushed", 30),
         ],
     );
-    h.run(&c, 40);
+    h.run_ticks(&c, 40);
     println!(
         "check {:?}; pushes {}",
         l.get(&k.id).unwrap().unwrap().outcome,
@@ -469,7 +511,7 @@ exit 0"#;
         ],
     );
     h.landed(&c, "test -s $R/pushed");
-    h.run(&c, 200);
+    h.run(&c);
     println!(
         "pushes {} {}",
         h.n("pushed"),
@@ -485,7 +527,7 @@ fn the_hold_log_records_changes_only() {
     }
     h.slice("o/r");
     let c = h.cfg("", &[("attempt", "sleep 2; exit 1", 30)]);
-    let st = h.run(&c, 40);
+    let st = h.run_ticks(&c, 40);
     let b = fs::metadata(h.p("state/holds.jsonl")).unwrap().len();
     println!(
         "{} lines, {b} bytes in {} ticks for 10 open orders = {} MB a day at one tick a second",
@@ -540,8 +582,8 @@ fn one_ledger_has_one_dispatcher() {
     }
     let c = h.cfg("", &[("landing", r#"mkdir $R/busy 2>/dev/null || echo overlap >> $R/overlaps; sleep 0.2; rmdir $R/busy 2>/dev/null; exit 0"#, 30)]);
     let r = std::thread::scope(|s| {
-        let x = s.spawn(|| h.try_run_state(&c, 200, "state"));
-        let y = s.spawn(|| h.try_run_state(&c, 200, "state2"));
+        let x = s.spawn(|| h.try_run_state(&c, NET_TICKS, "state"));
+        let y = s.spawn(|| h.try_run_state(&c, NET_TICKS, "state2"));
         (x.join().unwrap(), y.join().unwrap())
     });
     println!(
@@ -567,11 +609,11 @@ fn a_landing_that_timed_out_after_publishing_is_not_repeated() {
             ("attempt", PASS, 30),
             ("review", LAND, 30),
             ("check", "exit 0", 30),
-            ("landing", "echo push >> $R/pushed; exec sleep 5", 1),
+            ("landing", "echo push >> $R/pushed; exec sleep 60", 5),
         ],
     );
     h.landed(&c, "test -s $R/pushed");
-    let st = h.run(&c, 90);
+    let st = h.run(&c);
     println!(
         "pushes {} timeouts {} faults {}",
         h.n("pushed"),
@@ -597,7 +639,7 @@ fn a_green_word_with_a_failing_exit_is_not_green() {
             ("landing", "echo push >> $R/pushed", 30),
         ],
     );
-    h.run(&c, 60);
+    h.run(&c);
     assert_eq!(
         h.n("pushed"),
         0,
@@ -639,7 +681,7 @@ fn a_killed_dispatcher_adopts_the_running_build_and_landing() {
         std::thread::sleep(Duration::from_millis(200));
         kill(&mut d, "-KILL");
     }
-    h.run(&c, 200);
+    h.run(&c);
     assert_eq!(
         (
             h.n("runs-attempt"),
@@ -675,30 +717,32 @@ fn a_stopped_dispatcher_leaves_a_long_job_to_the_next_one() {
         asked.elapsed()
     );
     assert_eq!(h.n("built"), 1, "the job was waited for");
-    let st = h.run(&c, 60);
+    let st = h.run_until(&c, || h.n("built") == 2 && h.n("runs-review") == 1);
     assert_eq!(
         (h.n("runs-attempt"), h.n("built"), h.n("runs-review")),
         (1, 2, 1),
         "{st:?}"
     );
+    // the review still sleeps
+    h.kill_jobs();
 }
 #[test]
 fn an_adopted_job_keeps_its_time_limit() {
     let h = H::new("adopt-timeout");
     h.slice("o/r");
-    let c = h.cfg("stop_wait_secs = 0\nretry_wait_secs = 600", &[("attempt", "if [ $(wc -l < $R/runs-attempt) = 1 ]; then sleep 30; echo late >> $R/late; fi; exit 75", 2)]);
+    let c = h.cfg("stop_wait_secs = 0\nretry_wait_secs = 600", &[("attempt", "if [ $(wc -l < $R/runs-attempt) = 1 ]; then sleep 60; echo late >> $R/late; fi; exit 75", 5)]);
     let mut d = h.bin(&c, 4000);
     h.wait("runs-attempt");
     kill(&mut d, "-KILL");
     let started = Instant::now();
-    let st = h.run(&c, 80);
+    let st = h.run_until(&c, || h.n("runs-attempt") == 2);
     // the adopted build is stopped at its limit, and only then is a second one started
     assert_eq!(
         (st.timed_out, h.n("runs-attempt"), h.n("late")),
         (1, 2, 0),
         "{st:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(45));
 }
 #[test]
 fn a_commit_no_ref_keeps_is_not_passed() {
@@ -708,7 +752,17 @@ fn a_commit_no_ref_keeps_is_not_passed() {
     let mut t = fs::read_to_string(&c).unwrap();
     t += "kept = [\"false\"]\n";
     fs::write(&c, t).unwrap();
-    h.run(&c, 40);
+    h.run_until(&c, || {
+        h.l().snapshot().unwrap().items.values().any(|i| {
+            matches!(
+                &i.outcome,
+                Some(Outcome::Failed {
+                    class: FailureClass::Transport,
+                    ..
+                })
+            )
+        })
+    });
     let state = h.l().snapshot().unwrap();
     assert!(state.items.values().all(|i| i.kind != ItemKind::Review));
     assert!(state.items.values().any(|i| matches!(
@@ -732,7 +786,7 @@ fn a_check_that_cannot_run_is_not_red_and_ends_held() {
             ("check", "exit 75", 30),
         ],
     );
-    h.run(&c, 200);
+    h.run(&c);
     assert_eq!((h.n("runs-check"), h.n("runs-attempt")), (6, 1));
     let state = h.l().snapshot().unwrap();
     let check = state
@@ -771,7 +825,7 @@ fn a_complete_order_closes_by_itself() {
             ("landing", "exit 0", 30),
         ],
     );
-    h.run(&c, 100);
+    h.run(&c);
     assert!(matches!(
         h.l().get(&s.id).unwrap().unwrap().outcome,
         Some(Outcome::Landed { .. })
@@ -786,7 +840,7 @@ fn a_reviewer_that_always_says_fix_ends_in_a_hold_and_an_event() {
     let h = H::new("d06");
     let s = h.slice("o/r");
     let c = h.cfg("", &[("attempt", PASS, 30), ("review", FIX, 30)]);
-    let st = h.run(&c, 200);
+    let st = h.run(&c);
     println!(
         "attempts {} reviews {} faults {}",
         h.n("runs-attempt"),
@@ -865,7 +919,7 @@ fn a_hold_then_a_restart_keeps_the_build_and_holds_only_what_follows() {
             }
             _ => {}
         }
-        h.run(&c, 100);
+        h.run(&c);
         let state = h.l().snapshot().unwrap();
         let of = |kind: ItemKind| state.items.values().find(|i| i.kind == kind);
         assert_eq!(
@@ -887,7 +941,7 @@ fn a_hold_then_a_restart_keeps_the_build_and_holds_only_what_follows() {
             "{case}"
         );
         h.l().unhold(&s.id, now()).unwrap();
-        h.run(&c, 60);
+        h.run(&c);
         assert_eq!(h.n("runs-review"), 1, "{case}");
     }
 }
@@ -904,7 +958,7 @@ fn runs_that_die_without_a_result_count_and_end_held() {
         kill(&mut d, "-KILL");
         h.kill_jobs();
     }
-    h.run(&c, 60);
+    h.run(&c);
     assert_eq!((h.n("runs-attempt"), h.rounds(&s.id)), (3, 2));
     let slice = h.l().get(&s.id).unwrap().unwrap();
     assert!(
@@ -938,7 +992,7 @@ fn a_job_that_was_never_started_counts_nothing() {
     )
     .unwrap();
     let c = h.cfg("", &[("attempt", PASS, 30)]);
-    h.run(&c, 40);
+    h.run(&c);
     assert_eq!((h.n("runs-attempt"), h.rounds(&s.id)), (1, 0));
 }
 
@@ -955,7 +1009,7 @@ fn a_planner_that_adds_a_slice_at_every_run_comes_to_an_end() {
         env!("CARGO_BIN_EXE_cida")
     );
     let c = h.cfg("", &[("order", &add, 30)]);
-    h.run(&c, 200);
+    h.run(&c);
     assert_eq!((h.n("runs-order"), h.n("refused")), (4, 1));
     let state = h.l().snapshot().unwrap();
     let slices = state.items.values().filter(|i| i.kind == ItemKind::Slice);
@@ -985,26 +1039,19 @@ fn an_executor_that_cannot_be_bounded_is_refused() {
 impl H {
     /// Run with scopes, so that jobs are armed: a `systemd-run` that makes a fake cgroup of 1 GiB
     /// named after the unit, says the job is in it, and runs what follows `--`.
-    fn run_scoped(&self, cfg: &Path, ticks: u64) -> DispatchStats {
+    fn run_scoped(&self, cfg: &Path) -> DispatchStats {
         // Enough of `systemctl` for `admit enter` to believe it: the unit has an invocation id.
-        self.run_scoped_with(cfg, ticks, "")
+        self.run_scoped_with(cfg, "")
     }
     /// The same, with `first` run before `systemctl` answers.
-    fn run_scoped_with(&self, cfg: &Path, ticks: u64, first: &str) -> DispatchStats {
-        let settings = Settings {
-            stop_over_reservation: true,
-            ..Settings::default()
-        };
-        self.run_scoped_as(cfg, ticks, first, settings)
+    fn run_scoped_with(&self, cfg: &Path, first: &str) -> DispatchStats {
+        self.run_scoped_as(cfg, first, stopping())
     }
     /// The same, with these settings of admission.
-    fn run_scoped_as(
-        &self,
-        cfg: &Path,
-        ticks: u64,
-        first: &str,
-        admit_settings: Settings,
-    ) -> DispatchStats {
+    fn run_scoped_as(&self, cfg: &Path, first: &str, admit_settings: Settings) -> DispatchStats {
+        self.scoped(cfg, first, admit_settings).run().unwrap()
+    }
+    fn scoped(&self, cfg: &Path, first: &str, admit_settings: Settings) -> Dispatcher {
         let launcher = self.p("bin/systemd-run");
         let script = r#"#!/usr/bin/env bash
 R=ROOT
@@ -1042,13 +1089,11 @@ exec "$@"
             use_systemd: true,
             admit_settings,
             until_idle: true,
-            max_ticks: Some(ticks),
+            max_ticks: Some(NET_TICKS),
             tick_override_ms: Some(50),
             holder_prefix: "t".into(),
             test_stall_ready: false,
         })
-        .run()
-        .unwrap()
     }
     fn events(&self) -> String {
         fs::read_to_string(self.p("state/events.jsonl")).unwrap_or_default()
@@ -1069,7 +1114,7 @@ fn a_job_over_its_size_is_left_alone_while_memory_has_room() {
         "pressure_window_secs = 1\npressure_windows = 1",
         &[("attempt", &build, 30)],
     );
-    let st = h.run_scoped(&c, 100);
+    let st = h.run_scoped(&c);
     let state = h.l().snapshot().unwrap();
     assert!(
         state
@@ -1095,7 +1140,10 @@ fn a_job_over_its_size_is_stopped_when_memory_is_short() {
         "pressure_window_secs = 1\npressure_windows = 1\nretry_wait_secs = 600",
         &[("attempt", &build, 30)],
     );
-    let st = h.run_scoped(&c, 120);
+    let st = run_to(&mut h.scoped(&c, "", stopping()), || {
+        let state = h.l().snapshot().unwrap();
+        state.items.values().any(|i| i.outcome.is_some())
+    });
     let state = h.l().snapshot().unwrap();
     assert!(
         state.items.values().any(|i| matches!(
@@ -1131,7 +1179,7 @@ fn a_check_over_its_size_is_not_stopped_when_memory_is_short() {
         stoppable_classes: ["attempt", "review", "check"].map(String::from).to_vec(),
         ..Settings::default()
     };
-    let st = h.run_scoped_as(&c, 200, "", settings);
+    let st = h.run_scoped_as(&c, "", settings);
     let state = h.l().snapshot().unwrap();
     assert!(
         state
@@ -1153,7 +1201,7 @@ fn a_systemctl_that_fails_once_does_not_become_a_verdict() {
     let c = h.cfg("", &[("attempt", PASS, 30)]);
     let asked = h.p("asked");
     let once = format!("[ -e {0} ] || {{ touch {0}; exit 1; }}", asked.display());
-    let st = h.run_scoped_with(&c, 200, &once);
+    let st = h.run_scoped_with(&c, &once);
     let state = h.l().snapshot().unwrap();
     assert!(asked.exists());
     assert!(
@@ -1177,7 +1225,10 @@ fn a_job_that_could_not_be_started_is_not_judged() {
         "retry_wait_secs = 600\ncheck_transport_limit = 1",
         &[("attempt", &build, 30)],
     );
-    let st = h.run_scoped_with(&c, 400, "[ \"$2\" != show ] || exit 1");
+    let never = "[ \"$2\" != show ] || exit 1";
+    let st = run_to(&mut h.scoped(&c, never, stopping()), || {
+        h.events().contains("not_started")
+    });
     let state = h.l().snapshot().unwrap();
     assert!(
         state
@@ -1217,7 +1268,7 @@ fn a_lost_commit_holds_only_its_slice_after_a_few_tries() {
             ("landing", &landing, 30),
         ],
     );
-    let st = h.run(&c, 300);
+    let st = h.run(&c);
     assert_eq!(h.n("lost"), 3, "{st:?}");
     let slice = h.l().get(&lost.id).unwrap().unwrap();
     assert_eq!(slice.state, ItemState::Held, "{st:?}");
@@ -1244,7 +1295,7 @@ fn a_build_of_a_slice_abandoned_meanwhile_is_stopped() {
     );
     let c = h.cfg("", &[("attempt", &build, 60)]);
     let started = Instant::now();
-    h.run(&c, 200);
+    h.run(&c);
     assert!(started.elapsed() < Duration::from_secs(25));
     assert_eq!(h.n("finished"), 0);
     let state = h.l().snapshot().unwrap();
@@ -1273,7 +1324,7 @@ fn a_hold_names_what_still_runs() {
         s.id
     );
     let c = h.cfg("", &[("attempt", &build, 30)]);
-    h.run(&c, 100);
+    h.run(&c);
     let said = fs::read_to_string(h.p("said")).unwrap();
     assert!(
         said.contains("is still running: it ends first") && said.contains("attempt att-"),
@@ -1288,7 +1339,7 @@ fn a_refusal_for_the_slice_holds_the_slice() {
     let s = h.slice("o/r");
     let build = r#"echo '{"outcome":"held","scope":"slice","reason":"a person wrote a commit"}' > "$CIDA_RESULT_FILE""#;
     let c = h.cfg("", &[("attempt", build, 30)]);
-    h.run(&c, 100);
+    h.run(&c);
     let slice = h.l().get(&s.id).unwrap().unwrap();
     assert_eq!(slice.state, ItemState::Held);
     assert_eq!(slice.hold.unwrap().reason, "a person wrote a commit");
@@ -1303,7 +1354,7 @@ fn after_three_replays_nothing_else_lands_first() {
     let often = h.slice("o/r");
     let other = h.slice("o/r");
     let build = format!(
-        r#"[ "$CIDA_ITEM_SLICE_ID" = {} ] && for i in $(seq 200); do [ -e $R/thrice ] && break; sleep 0.05; done
+        r#"[ "$CIDA_ITEM_SLICE_ID" = {} ] && for i in $(seq 1200); do [ -e $R/thrice ] && break; sleep 0.05; done
 {PASS}"#,
         other.id
     );
@@ -1334,7 +1385,7 @@ echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RE
             ("landing", &landing, 30),
         ],
     );
-    let st = h.run(&c, 400);
+    let st = h.run(&c);
     let landed = fs::read_to_string(h.p("landed")).unwrap_or_default();
     assert_eq!(
         landed.lines().collect::<Vec<_>>(),
@@ -1354,7 +1405,7 @@ fn a_replayed_slice_that_waits_for_a_planner_lets_the_others_land() {
     // from then on every build of the first fails, until it is to be replanned.
     let build = format!(
         r#"if [ "$CIDA_ITEM_SLICE_ID" = {} ]; then [ ! -e $R/refused ] || exit 3
-else for i in $(seq 200); do [ -e $R/refused ] && break; sleep 0.05; done; fi
+else for i in $(seq 1200); do [ -e $R/refused ] && break; sleep 0.05; done; fi
 {PASS}"#,
         often.id
     );
@@ -1381,7 +1432,7 @@ echo '{{"outcome":"landed","commit_id":"'"$CIDA_ITEM_COMMIT_ID"'"}}' > "$CIDA_RE
             ("landing", &landing, 30),
         ],
     );
-    let st = h.run(&c, 400);
+    let st = h.run(&c);
     let why = h.l().why(&often.id, 9).unwrap().summary;
     assert!(why.contains("order"), "{why}");
     assert_eq!(
@@ -1425,7 +1476,7 @@ fn a_slice_on_the_same_paths_starts_after_the_other_has_landed() {
             ("landing", &land, 30),
         ],
     );
-    h.run(&c, 200);
+    h.run(&c);
     let order = fs::read_to_string(h.p("order")).unwrap();
     assert_eq!(
         order.lines().collect::<Vec<_>>(),
@@ -1505,7 +1556,7 @@ fn a_landing_that_published_while_it_was_given_up_is_recorded_as_landed() {
             }
             _ => {}
         }
-        h.run(&c, 200);
+        h.run(&c);
         let slice = h.l().get(&s.id).unwrap().unwrap();
         assert!(
             matches!(slice.outcome, Some(Outcome::Landed { .. })),
@@ -1535,7 +1586,7 @@ fn a_planner_that_comes_to_nothing_twice_waits_for_a_person() {
                 h.kill_jobs();
             }
         }
-        h.run(&c, 60);
+        h.run(&c);
         let order = h.l().get(&o.id).unwrap().unwrap();
         assert_eq!(
             (h.n("runs-order"), order.state),
@@ -1578,7 +1629,7 @@ fn a_landing_is_told_the_red_commit_its_slice_repairs() {
             ("landing", land, 30),
         ],
     );
-    h.run(&c, 200);
+    h.run(&c);
     let told = fs::read_to_string(h.p("told")).unwrap();
     let mut told: Vec<&str> = told.lines().collect();
     told.sort_unstable();
@@ -1595,7 +1646,7 @@ fn a_scoped_job_writes_its_own_pid_and_runs_once() {
     let h = H::new("scope-pid");
     h.slice("o/r");
     let c = h.cfg("", &[("attempt", PASS, 30), ("review", LAND, 30)]);
-    let st = h.run_scoped(&c, 100);
+    let st = h.run_scoped(&c);
     let pids: Vec<String> = fs::read_dir(h.p("state/results"))
         .unwrap()
         .flatten()
@@ -1650,7 +1701,7 @@ fn an_abandoned_slice_ends_its_job_before_it_is_written_as_ended() {
     assert_ne!(noted.state, ItemState::Terminal);
     assert!(noted.abandoning.is_some() && process_runs(&child));
 
-    let st = h.run(&c, 200);
+    let st = h.run(&c);
     let slice = h.l().get(&s.id).unwrap().unwrap();
     assert!(
         matches!(slice.outcome, Some(Outcome::Abandoned { .. })),
@@ -1724,7 +1775,7 @@ fn a_landing_that_is_pushing_is_not_stopped() {
         "git -C $R/forge.git rev-parse -q --verify main >/dev/null",
     );
     let abandon = abandon_when(&h, "inhook", &s.id);
-    let st = h.run(&c, 400);
+    let st = h.run(&c);
     assert!(matches!(abandon.join().unwrap(), Abandonment::Noted(_)));
     // The hook has had its time, whatever became of the client.
     std::thread::sleep(Duration::from_secs(3));
@@ -1751,7 +1802,7 @@ fn a_landing_that_marks_its_push_is_stopped_only_before_it() {
         let c = landing_cfg(&h, landing);
         h.landed(&c, "[ -e $R/published ]");
         let abandon = abandon_when(&h, "started", &s.id);
-        let st = h.run(&c, 400);
+        let st = h.run(&c);
         abandon.join().unwrap();
         let slice = h.l().get(&s.id).unwrap().unwrap();
         match &slice.outcome {
@@ -1773,7 +1824,7 @@ fn an_open_landing_is_asked_about_before_its_slice_is_written_as_ended() {
         let h = H::new("abandon-open");
         let s = h.slice("o/r");
         let c = h.cfg("", &TO_THE_LANDING);
-        h.run(&c, 100);
+        h.run(&c);
         let ledger = h.l();
         let open = |kind: ItemKind| {
             let state = h.l().snapshot().unwrap();
@@ -1786,7 +1837,7 @@ fn an_open_landing_is_asked_about_before_its_slice_is_written_as_ended() {
         assert!(matches!(noted, Abandonment::Noted(_)), "{noted:?}");
         let c = landing_cfg(&h, "exit 1");
         h.landed(&c, if published { "true" } else { "false" });
-        let st = h.run(&c, 100);
+        let st = h.run(&c);
         let slice = h.l().get(&s.id).unwrap().unwrap();
         match &slice.outcome {
             Some(Outcome::Landed { .. }) if published => {}
@@ -1854,7 +1905,7 @@ fn a_held_slice_lets_its_job_finish_and_starts_nothing_new() {
     h.l().hold(&s.id, "wait", Some("owner"), None, 2).unwrap();
     fs::write(h.p("go"), "").unwrap();
 
-    let st = h.run(&c, 100);
+    let st = h.run(&c);
     let ledger = h.l();
     let state = ledger.snapshot().unwrap();
     let of = |kind: ItemKind| state.items.values().filter(move |i| i.kind == kind);

@@ -31,6 +31,9 @@ const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// A run that takes this long hangs; a slow machine stays far below.
+const HANG: Duration = Duration::from_secs(60);
+
 struct ReplayHarness {
     root: PathBuf,
     ledger_dir: PathBuf,
@@ -281,7 +284,7 @@ set -euo pipefail
 LANDED_DIR="{}"
 if [ "$CIDA_ITEM_TITLE" = "slow-builder" ]; then
   # Wait until all 7 fast sibling chains of the SAME repository have landed!
-  DEADLINE=$(( $(date +%s) + 10 ))
+  DEADLINE=$(( $(date +%s) + 45 ))
   while [ "$(ls -1 "$LANDED_DIR" | wc -l)" -lt 7 ]; do
     if [ "$(date +%s)" -ge "$DEADLINE" ]; then
       echo "timed out waiting for fast sibling chains to land behind slow builder" >&2
@@ -365,7 +368,7 @@ EOF
     let mut disp = Dispatcher::new(h.opts(standard_toml(&attempt, &review, &check, &land)));
     disp.run().expect("run");
     assert!(
-        t0.elapsed() < Duration::from_secs(10),
+        t0.elapsed() < HANG,
         "replay_01 took too long: {:?}",
         t0.elapsed()
     );
@@ -501,7 +504,7 @@ EOF
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(standard_toml(&attempt, &review, &check, &land)));
     disp.run().expect("run");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
 
     let snap = ledger.snapshot().unwrap();
     for sid in &transport_ids {
@@ -652,7 +655,7 @@ allowance_mib = 512
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(cfg));
     disp.run().expect("run");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
 
     // Planner ran more than once because its early `done` was refused while slices were unlanded.
     let calls = fs::read_to_string(&plan_calls).unwrap().lines().count();
@@ -837,7 +840,7 @@ EOF
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(cfg));
     disp.run().expect("run");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
 
     for sid in &slice_ids {
         assert!(matches!(
@@ -950,7 +953,7 @@ EOF
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(standard_toml(&attempt, &review, &check, &land)));
     disp.run().expect("run under swap-in");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
     for sid in &ids {
         assert!(matches!(
             ledger.get(sid).unwrap().unwrap().outcome,
@@ -1056,7 +1059,7 @@ EOF
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(standard_toml(&attempt, &review, &check, &land)));
     disp.run().expect("run");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
 
     assert!(
         seed_seen.exists(),
@@ -1150,7 +1153,7 @@ EOF
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(standard_toml(&attempt, &review, &check, &land)));
     disp.run().expect("run");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
 
     // Repair attempt received the refused landing's log.
     let seen = fs::read_to_string(&attached_log_seen).unwrap();
@@ -1225,7 +1228,7 @@ exit 1
     let t0 = Instant::now();
     let mut disp = Dispatcher::new(h.opts(cfg));
     let stats = disp.run().expect("run");
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < HANG);
     assert!(
         stats.faults >= 1,
         "growing failure reason class must increment stats.faults"

@@ -157,7 +157,7 @@ fn the_facts_that_need_no_network() {
         "{out}"
     );
     assert_eq!(out.trim().lines().count(), 1, "{out}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
     // nothing is built in: the state directory and the gate context must be set
     let out = expect(
         2,

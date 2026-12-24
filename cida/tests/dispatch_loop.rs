@@ -13,12 +13,12 @@ use cida::dispatch::holds::{
     events_log_path, holds_log_path, load_active_holds, load_engine_faults, FittingUnstarted,
     HoldEntry, SelfCheckTracker,
 };
-use cida::dispatch::{DispatchOptions, Dispatcher};
+use cida::dispatch::{DispatchOptions, DispatchStats, Dispatcher};
 use cida::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, SourceTier};
 use cida::ledger::Ledger;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,32 @@ const CLASS: cida::ledger::model::SliceClass = cida::ledger::model::SliceClass {
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The end of a run that never becomes idle, at least a minute: a safety net, nothing a test is about.
+const NET_TICKS: u64 = 1200;
+
+/// Runs until `done`, and half a second more, so that what must not follow had its chance. Gives up
+/// after a minute: the assertions then say what is missing.
+fn run_to(dispatcher: &mut Dispatcher, done: impl Fn() -> bool + Sync) -> DispatchStats {
+    let stop = dispatcher.stop_handle();
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let t = Instant::now();
+            while !over.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
+                if done() {
+                    std::thread::sleep(Duration::from_millis(500));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let ran = dispatcher.run();
+        over.store(true, Ordering::SeqCst);
+        ran.expect("run")
+    })
+}
 
 struct Harness {
     root: PathBuf,
@@ -355,7 +381,7 @@ fn failed_and_timed_out_jobs_start_successors_automatically() {
     let trace_file = h.root.join("trace.log");
 
     // Attempt 1: fails with exit 1 (build failure) -> creates attempt 2 (standard, streak=1).
-    // Attempt 2: sleeps 5s, killed by timeout_secs=1 -> TimedOut -> creates attempt 3 (stronger, streak=2).
+    // Attempt 2: sleeps 30s, killed by timeout_secs=5 -> TimedOut -> creates attempt 3 (stronger, streak=2).
     // Attempt 3: succeeds (`stronger` tier!) -> creates review -> check -> landing -> slice landed!
     let attempt_script = h.write_script(
         "flaky_attempt.sh",
@@ -367,7 +393,7 @@ if [ "$CIDA_ITEM_ATTEMPT_NUMBER" = "1" ]; then
   echo '{{"outcome":"build_err","reason":"compile error"}}' > "$CIDA_RESULT_FILE"
   exit 1
 elif [ "$CIDA_ITEM_ATTEMPT_NUMBER" = "2" ]; then
-  sleep 10
+  sleep 30
   exit 0
 else
   cat > "$CIDA_RESULT_FILE" <<EOF
@@ -406,7 +432,7 @@ tick_ms = 50
 [executors.attempt]
 zones = ["private"]
 command = ["{}"]
-timeout_secs = 1
+timeout_secs = 5
 allowance_mib = 1024
 [executors.attempt.outcomes]
 build_err = "failed:build"
@@ -609,10 +635,18 @@ allowance_mib = 2048
     opts.systemd_run = fake_systemd_run.to_string_lossy().into_owned();
     opts.systemctl = fake_systemctl.to_string_lossy().into_owned();
     opts.until_idle = false;
-    opts.max_ticks = Some(10);
+    opts.max_ticks = Some(NET_TICKS);
 
     let mut disp = Dispatcher::new(opts);
-    let stats = disp.run().expect("run");
+    let second_is_held = || {
+        let snap = ledger.snapshot().expect("snap");
+        let holds = load_active_holds(&h.state_dir);
+        snap.items.values().any(|it| {
+            matches!(&it.details, ItemDetails::Attempt(a) if a.attempt_number == 2)
+                && holds.iter().any(|e| e.item == it.id)
+        })
+    };
+    let stats = run_to(&mut disp, second_is_held);
     assert_eq!(
         stats.started, 1,
         "only attempt 1 should start; attempt 2 must be held by the raised allowance: {stats:?}"
@@ -766,6 +800,7 @@ allowance_mib = 512
 
     let proc_clone = h2.proc_root.clone();
     let ledger_dir_clone = h2.ledger_dir.clone();
+    let heartbeat = cida::dispatch::holds::heartbeat_path(&h2.state_dir);
     let stop_feeder = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_feeder_t = Arc::clone(&stop_feeder);
     let feeder = std::thread::spawn(move || {
@@ -777,10 +812,11 @@ allowance_mib = 512
         let mut pswpout = 0u64;
         let mut total_us = 0u64;
         let mut added = false;
-        let start = Instant::now();
+        // The turns of the dispatcher's loop, told apart by the second its heartbeat names.
+        let mut beats = std::collections::BTreeSet::new();
         while !stop_feeder_t.load(Ordering::Acquire) {
-            pswpout += 5120; // 20 MiB every 200ms = 100 MiB/s >> 10 MiB/s
-            total_us += 10_000; // 5% full PSI
+            pswpout += 51_200; // 200 MiB every 200ms: far over 10 MiB/s on a slow machine too
+            total_us += 100_000; // 50% full PSI
             replace("vmstat", format!("pswpin 0\npswpout {pswpout}\n"));
             replace(
                 "pressure/memory",
@@ -789,8 +825,10 @@ allowance_mib = 512
                      full avg10=3.00 avg60=3.00 avg300=1.00 total={total_us}\n"
                 ),
             );
-            // Add the slice after 2.4s so 2 consecutive 1s windows are already sustained!
-            if !added && start.elapsed() >= Duration::from_millis(2400) {
+            beats.extend(fs::read_to_string(&heartbeat));
+            // Add the slice once the dispatcher has turned for 3s: 2 consecutive 1s windows are
+            // then sustained, however late it started.
+            if !added && beats.len() >= 4 {
                 let l = Ledger::with_proc_root(&ledger_dir_clone, &proc_clone);
                 let _ = l.add_slice(
                     "org/p",
@@ -811,10 +849,13 @@ allowance_mib = 512
 
     let mut opts = h2.base_opts(cfg);
     opts.until_idle = false;
-    opts.max_ticks = Some(18); // ~3.6s total
+    opts.max_ticks = Some(NET_TICKS);
     opts.tick_override_ms = Some(200);
     let mut disp = Dispatcher::new(opts);
-    let stats = disp.run().expect("run under pressure");
+    let stats = run_to(&mut disp, || {
+        let holds = load_active_holds(&h2.state_dir);
+        holds.iter().any(|e| e.reason == "pressure_veto")
+    });
     stop_feeder.store(true, Ordering::Release);
     feeder.join().expect("join feeder");
 
@@ -1452,9 +1493,12 @@ allowance_mib = 1024
     opts.admit_settings.seats.dir = Some(dir.clone());
     let big = seats::take(&dir, "big", seats::PRIO_QUEUE, "other", 8 << 20, 0).expect("seat");
     opts.until_idle = false;
-    opts.max_ticks = Some(8);
+    opts.max_ticks = Some(NET_TICKS);
     let mut disp = Dispatcher::new(opts);
-    let stats = disp.run().expect("run");
+    let stats = run_to(&mut disp, || {
+        let snap = ledger.snapshot().expect("snap");
+        snap.items.values().any(|it| it.kind == ItemKind::Check)
+    });
     assert_eq!(
         stats.completed, 2,
         "both small reviews should run: {stats:?}"
@@ -1548,8 +1592,11 @@ fn stale_result_file_is_not_read_as_a_new_jobs_verdict() {
     .expect("toml");
     let mut opts = h.base_opts(cfg);
     opts.until_idle = false;
-    opts.max_ticks = Some(10);
-    Dispatcher::new(opts).run().expect("run");
+    opts.max_ticks = Some(NET_TICKS);
+    run_to(&mut Dispatcher::new(opts), || {
+        let done = ledger.get(&att.id).expect("get").expect("att");
+        done.outcome.is_some()
+    });
 
     let done = ledger.get(&att.id).expect("get").expect("att");
     assert!(
@@ -1620,7 +1667,7 @@ fn a_lease_the_dispatcher_runs_nothing_for_does_not_stay() {
         )
         .expect("lease");
     let mut opts = h.base_opts(cfg);
-    opts.max_ticks = Some(100);
+    opts.max_ticks = Some(NET_TICKS);
     Dispatcher::new(opts).run().expect("run");
     let after = ledger.get(&attempt.id).expect("get").expect("attempt");
     assert_ne!(after.state, ItemState::Running, "{after:?}");
@@ -1661,7 +1708,7 @@ fn a_kept_question_without_an_answer_is_asked_again_and_drops_nothing() {
         .add_slice("org/repo", "s", None, None, &[], None, None, CLASS, 1000)
         .expect("slice");
     let mut opts = h.base_opts(cfg);
-    opts.max_ticks = Some(40);
+    opts.max_ticks = Some(NET_TICKS);
     Dispatcher::new(opts).run().expect("run");
     assert_eq!(fs::read_to_string(&runs).expect("runs"), "x\n");
     assert_eq!(fs::read_to_string(&asked).expect("asked"), "x\nx\nx\n");
@@ -1761,14 +1808,14 @@ fn a_jobs_own_run_is_never_covered_by_the_seat_of_another_job() {
         let root = h.root.display();
         let attempt = h.write_script(
             "a.sh",
-            &format!("#!/usr/bin/env bash\ntouch {root}/att-runs; for i in $(seq 200); do [ -e {root}/said ] && break; sleep 0.05; done; exit 0\n"),
+            &format!("#!/usr/bin/env bash\ntouch {root}/att-runs; for i in $(seq 1200); do [ -e {root}/said ] && break; sleep 0.05; done; exit 0\n"),
         );
         // 10 GiB: the attempt holds 5, the review 1. Its own work asks for 4.5 more than it holds
         // beside the attempt's 5: covered by the attempt's seat it would start unreserved.
         let review = h.write_script(
             "r.sh",
             &format!(
-                "#!/usr/bin/env bash\nfor i in $(seq 200); do [ -e {root}/att-runs ] && break; sleep 0.05; done\n{clear}{} admit run --class nested --peak-mib 5632 --refault-window-ms 0 --systemctl false --proc-root {root}/proc --cgroup-root {root}/cgroup --state-dir {root}/state-x --shared-dir {root}/seats -- true > {root}/out 2>&1; echo \"exit $?\" >> {root}/out; touch {root}/said\nexit 1\n",
+                "#!/usr/bin/env bash\nfor i in $(seq 1200); do [ -e {root}/att-runs ] && break; sleep 0.05; done\n{clear}{} admit run --class nested --peak-mib 5632 --refault-window-ms 0 --systemctl false --proc-root {root}/proc --cgroup-root {root}/cgroup --state-dir {root}/state-x --shared-dir {root}/seats -- true > {root}/out 2>&1; echo \"exit $?\" >> {root}/out; touch {root}/said\nexit 1\n",
                 env!("CARGO_BIN_EXE_cida"),
             ),
         );
@@ -1780,8 +1827,8 @@ fn a_jobs_own_run_is_never_covered_by_the_seat_of_another_job() {
         let mut opts = h.base_opts(ExecutorConfig::from_toml_str(&toml).expect("parse"));
         opts.admit_settings.seats.dir = Some(dir.clone());
         opts.until_idle = false;
-        opts.max_ticks = Some(60);
-        Dispatcher::new(opts).run().expect("run");
+        opts.max_ticks = Some(NET_TICKS);
+        run_to(&mut Dispatcher::new(opts), || h.root.join("said").exists());
         let said = fs::read_to_string(h.root.join("out")).expect("out");
         assert!(said.contains("exit 3"), "{clear}: {said}");
     }
@@ -1796,28 +1843,35 @@ fn waiting_places_are_given_up_while_the_ledger_takes_nothing() {
     fs::create_dir_all(&dir).expect("seats");
     let ledger_dir = h.ledger_dir.display();
     let attempt = h.write_script("a.sh", "#!/usr/bin/env bash\nexit 0\n");
+    let shut = h.root.join("shut");
     let review = h.write_script(
         "r.sh",
-        &format!("#!/usr/bin/env bash\nsleep 0.5; find {ledger_dir} -type d -exec chmod 555 {{}} +; find {ledger_dir} -type f -exec chmod 444 {{}} +\nexit 1\n"),
+        &format!("#!/usr/bin/env bash\nsleep 0.5; find {ledger_dir} -type d -exec chmod 555 {{}} +; find {ledger_dir} -type f -exec chmod 444 {{}} +; touch {}\nexit 1\n", shut.display()),
     );
     let toml = format!(
-        "[defaults]\nheadroom_floor_mib = 4096\nretry_wait_secs = 100\ntick_ms = 50\n[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 5120\n[executors.review]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 1024\n",
+        "[defaults]\nheadroom_floor_mib = 4096\nretry_wait_secs = 100\nstop_wait_secs = 0\ntick_ms = 50\n[executors.attempt]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 5120\n[executors.review]\nzones = [\"private\"]\ncommand = [\"{}\"]\nallowance_mib = 1024\n",
         attempt.display(),
         review.display()
     );
     let mut opts = h.base_opts(ExecutorConfig::from_toml_str(&toml).expect("parse"));
     opts.admit_settings.seats.dir = Some(dir.clone());
     opts.until_idle = false;
-    opts.max_ticks = Some(60);
-    let seats_then = std::thread::spawn({
-        let dir = dir.clone();
-        move || {
-            std::thread::sleep(Duration::from_millis(2000));
-            seats::scan(&dir).expect("scan")
+    opts.max_ticks = Some(NET_TICKS);
+    // The seats as they were last seen while the dispatcher ran with its ledger shut.
+    let seen = std::sync::Mutex::new(None);
+    run_to(&mut Dispatcher::new(opts), || {
+        if !shut.exists() {
+            return false;
         }
+        let seats = seats::scan(&dir).expect("scan");
+        let given_up = seats.iter().all(|seat| seat.since.is_some());
+        *seen.lock().expect("seen") = Some(seats);
+        given_up
     });
-    let _ = Dispatcher::new(opts).run();
-    let seen = seats_then.join().expect("join");
+    let seen = seen
+        .into_inner()
+        .expect("seen")
+        .expect("the ledger was shut");
     let _ = std::process::Command::new("chmod")
         .args(["-R", "u+rwX"])
         .arg(&h.ledger_dir)
