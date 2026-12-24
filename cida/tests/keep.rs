@@ -646,6 +646,28 @@ fn verdict(rig: &Rig, review: &str, base: &str, tip: &str, holder: Option<&str>)
 }
 
 #[test]
+fn a_verdict_needs_no_name_twice_and_no_range_the_ledger_has() {
+    let rig = Rig::new("short-verdict");
+    let (_, review, _, _) = under_review(&rig);
+    let (code, _, err) = rig.cida(&["ledger", "lease", &review, "--holder", "judge"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = rig.cida(&[
+        "ledger",
+        "outcome",
+        &review,
+        "--outcome",
+        "land",
+        "--holder",
+        "judge",
+        "--reviewer-maker",
+        "b",
+        "--session",
+        "read",
+    ]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
 fn an_outcome_is_taken_only_from_the_holder_of_the_lease() {
     let rig = Rig::new("holder");
     let (_, review, base, commit) = under_review(&rig);
