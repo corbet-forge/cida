@@ -18,7 +18,8 @@ keep_repo || exit 2
 ref=refs/cida-probe/$$
 git -C "$KEEP" fetch -q "$url" "+refs/heads/main:$ref" || exit 2
 ci=0
-main_ci "$main" "$KEEP" || ci=$?
+# What a command of one's own says is not the answer: only the commit goes to stdout.
+main_ci "$main" "$KEEP" >&2 || ci=$?
 git -C "$KEEP" update-ref -d "$ref"
 [ "$ci" = 1 ] && [ "${CIDA_ITEM_REPAIRS:-}" = "$main" ] && ci=0
 [ "$ci" = 0 ] || exit 1

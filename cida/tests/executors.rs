@@ -667,7 +667,7 @@ fn the_dispatcher_goes_on_while_main_is_asked_about() {
     rig.env.push((
         "CIDA_MAIN_CI_CMD",
         format!(
-            "[ -e '{a}' ] || {{ b=$(cat '{h}'); sleep 3; \
+            "echo talking; [ -e '{a}' ] || {{ b=$(cat '{h}'); sleep 3; \
              if [ \"$b\" = \"$(cat '{h}')\" ]; then echo stood; else echo went on; fi > '{a}'; }}",
             a = asked.display(),
             h = beat.display()
