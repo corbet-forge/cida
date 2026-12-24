@@ -214,7 +214,7 @@ pub fn parse(input: &str) -> Result<Vec<Snapshot>, String> {
         let mut jobs = Vec::new();
         let mut class_old = Vec::new();
         for item in raw {
-            let (job, old) = parse_job(item).map_err(&at)?;
+            let (job, old) = parse_job(item).map_err(at)?;
             jobs.push(job);
             class_old.push(old);
         }
@@ -230,7 +230,7 @@ pub fn parse(input: &str) -> Result<Vec<Snapshot>, String> {
                 served.insert(Scope::new(kind, name), time);
             }
         }
-        let pool = parse_pool(&value).map_err(&at)?;
+        let pool = parse_pool(&value).map_err(at)?;
         out.push(Snapshot {
             label,
             jobs,
