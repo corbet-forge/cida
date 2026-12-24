@@ -668,6 +668,22 @@ fn a_verdict_needs_no_name_twice_and_no_range_the_ledger_has() {
 }
 
 #[test]
+fn a_reader_sees_who_held_an_item_after_the_lease_ended() {
+    let rig = Rig::new("last-lease");
+    let (_, review, _, _) = under_review(&rig);
+    let (code, _, err) = rig.cida(&["ledger", "lease", &review, "--holder", "judge"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = rig.cida(&["ledger", "release", &review, "--holder", "judge"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = rig.cida(&["ledger", "show", &review, "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let shown: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert!(shown["lease"].is_null(), "{out}");
+    assert_eq!(shown["last_lease"]["holder"], "judge", "{out}");
+    assert!(shown["last_lease"]["expires_at"].is_i64(), "{out}");
+}
+
+#[test]
 fn an_outcome_is_taken_only_from_the_holder_of_the_lease() {
     let rig = Rig::new("holder");
     let (_, review, base, commit) = under_review(&rig);

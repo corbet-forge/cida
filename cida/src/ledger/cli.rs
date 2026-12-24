@@ -31,9 +31,10 @@ usage: cida ledger <subcommand> [options]
   supersede <slice-id> --by <slice-id>... [--state-dir <dir>] [--json]
   outcome <item-id> --outcome <kind> [outcome flags] [--holder <name>] [--state-dir <dir>] [--json]
 An outcome is taken from the holder of the item's lease only (--holder); a lease without --pid
-lives by its renewals. For a verdict one of --holder and --reviewer is enough where both are the
-same name, and --base and --tip default to the review's range. A build result comes in by `cida hand-in`, never by outcome. A commit an
-outcome names has to be kept by a ref.
+lives by its renewals. For a verdict --reviewer defaults to the holder, and --base and --tip to the
+review's range.
+A build result comes in by `cida hand-in`, never by outcome. A commit an outcome names has to be
+kept by a ref.
 A repository is <forge host>/<org>/<repo>; <org>/<repo> is completed from CIDA_FORGE_URL.
 A verdict (land, fix) is a model's (--reviewer <name> --reviewer-maker <maker>) or a person's
 (--reviewer-kind person --reviewer <login@host>).";

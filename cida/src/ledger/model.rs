@@ -702,6 +702,10 @@ pub struct WorkItem {
     pub prerequisites: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<Lease>,
+    /// The latest lease as it was taken or renewed. It stays when the lease ends, so that a
+    /// reader sees who held the item and until when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lease: Option<Lease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

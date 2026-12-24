@@ -394,6 +394,7 @@ impl Ledger {
                 slice_id: None,
                 prerequisites: Vec::new(),
                 lease: None,
+                last_lease: None,
                 hold: None,
                 outcome: None,
                 successor_ids: Vec::new(),
@@ -595,6 +596,7 @@ impl Ledger {
                 slice_id: Some(id),
                 prerequisites: dedup_prereqs,
                 lease: None,
+                last_lease: None,
                 hold,
                 outcome: None,
                 successor_ids: Vec::new(),
@@ -837,6 +839,7 @@ impl Ledger {
                 slice_id: Some(slice.id.clone()),
                 prerequisites: Vec::new(),
                 lease: None,
+                last_lease: None,
                 hold: None,
                 outcome: None,
                 successor_ids: Vec::new(),
@@ -946,6 +949,7 @@ impl Ledger {
                 renewed_at: now,
                 expires_at: now.saturating_add(ttl_secs),
             });
+            item.last_lease.clone_from(&item.lease);
             item.updated_at = now;
 
             Ok((
@@ -995,6 +999,7 @@ impl Ledger {
             }
             lease.renewed_at = now;
             lease.expires_at = now.saturating_add(ttl_secs);
+            item.last_lease.clone_from(&item.lease);
             item.updated_at = now;
             Ok((
                 StatePatch {
@@ -1104,6 +1109,7 @@ impl Ledger {
                 renewed_at: now,
                 expires_at: now.saturating_add(ttl_secs),
             });
+            item.last_lease.clone_from(&item.lease);
             item.updated_at = now;
             Ok((
                 StatePatch {
@@ -1409,6 +1415,7 @@ impl Ledger {
                     slice_id: Some(new_id.clone()),
                     prerequisites: prereqs,
                     lease: None,
+                    last_lease: None,
                     hold: None,
                     outcome: None,
                     successor_ids: Vec::new(),

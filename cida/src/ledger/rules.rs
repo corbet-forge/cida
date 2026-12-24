@@ -727,6 +727,7 @@ pub fn build_single_successor(
         slice_id: item.slice_id.clone(),
         prerequisites: Vec::new(),
         lease: None,
+        last_lease: None,
         hold: None,
         outcome: None,
         successor_ids: Vec::new(),
