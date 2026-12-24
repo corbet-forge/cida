@@ -330,9 +330,13 @@ Check and reservation are one step under `gate.lock`. Waiters are ordered by pri
 `normal`, which goes before `background`, and every caller counts the peaks of the waiters ahead of
 it, so nobody takes their room. A waiter that does not fit holds nobody back who asks for less: the
 smaller request passes it. "Fits" is the gate's own answer: no more than MemAvailable and the ARC
-credit, less what runs and what the caller has reserved itself. After 8 such starts nothing passes it
-any more, so it gets the room as soon as what runs has ended; a count, because it is the one rule
-that is plain to test, and 8 lets one round of small jobs by. Passes count only while a seat or a
+credit, less what runs and what the caller has reserved itself. After 8 such starts a smaller one passes it only
+if it cannot delay it: the waiter, the request and whatever started after the waiter came and still runs
+fit together into what is there once the older runs have ended (what is free now, and the declared peaks
+of the runs older than `growth_window_s`). So it waits for nothing but what ran before it, and a long old
+run does not leave the rest idle. The waiter is delayed by nothing that started after it only as far as the
+declarations do: a run that declared more than it holds gives back less than counted, and the waiter can
+then wait for the small ones started on that count. Passes count only while a seat or a
 reservation is running. A waiter that does not fit although nothing runs stays passable (nobody's end
 would make room for it) and says so once, with what it asked and what is available.
 A running seat counts its full peak for `growth_window_s`, then 0: by then its use is in

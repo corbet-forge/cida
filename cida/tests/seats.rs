@@ -603,14 +603,20 @@ fn smaller_requests_pass_a_waiter_that_does_not_fit_but_not_without_end() {
         let out = world.run("b", 1024, &[], "true").output().expect("run");
         assert_eq!(out.status.code(), Some(0), "pass {n}: {out:?}");
     }
-    let out = world.run("b", 1024, &[], "true").output().expect("run");
+    // The ninth: 3 GiB beside the waiter's 8 are more than the 10 there are, so it would delay the waiter.
+    let out = world.run("b", 3072, &[], "true").output().expect("run");
     assert_eq!(out.status.code(), Some(3), "the ninth: {out:?}");
-    assert_eq!(world.started(), ["first"], "the large one still waits");
-    // What ran has ended: the large one gets its turn, though smaller ones went past it.
+    // 1 GiB fits beside it once the first run has ended: it delays nobody and starts.
+    let beside = world.hold("b", 1024, "beside", &[]);
+    until("beside it starts", || {
+        world.started() == ["first", "beside"]
+    });
+    // What ran before the large one has ended: it gets its turn while the one started later still runs.
     world.release("first");
     until("big starts", || world.started().iter().any(|n| n == "big"));
+    world.release("beside");
     world.release("big");
-    for child in [held, big] {
+    for child in [held, big, beside] {
         assert!(child.wait_with_output().expect("wait").status.success());
     }
 }

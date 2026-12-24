@@ -25,7 +25,10 @@
 //!
 //! A waiter that does not fit now holds nobody back who asks for less: a smaller request passes it.
 //! Each such start is counted in `<id>.passed` beside the seat, and after [`PASSES`] of them
-//! nothing passes it any more, so it gets the room as soon as what runs has ended.
+//! a smaller request passes it only when it cannot delay it: the waiter, the request and whatever started
+//! after the waiter came and still runs fit together into what is there once the older runs have ended. So
+//! the waiter waits for nothing but what ran before it, and the memory beside an old long run is not left
+//! idle. What has run longer than the growth window is taken to give back the peak it declared.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
@@ -73,6 +76,12 @@ struct Standing {
     /// Any seat or own reservation is running.
     busy: bool,
     waiting: Vec<Seat>,
+    /// Every other seat that runs, whether it counts or not.
+    runs: Vec<Seat>,
+    /// The peaks of the runs older than the growth window: theirs comes back when they end.
+    old_kib: u64,
+    /// What the caller's own reservations hold that no seat shows to be running.
+    unseated_kib: u64,
 }
 
 /// A position in the order of the waiters.
@@ -110,6 +119,8 @@ pub struct Seat {
     pub needs_kib: u64,
     /// Epoch seconds since which it runs; `None` while it waits.
     pub since: Option<i64>,
+    /// When it started to run, in the unit of [`Place::ticket`]; 0 while it waits.
+    pub began: u64,
     pub pid: u32,
     /// A process that is this one, or below it, is inside this run; 0 = none. The holder itself,
     /// but the job's own process for a seat that `cida run` holds for one of its jobs.
@@ -242,7 +253,7 @@ fn start_of(pid: u32) -> u64 {
 fn to_text(s: &Seat) -> String {
     let doc = serde_json::json!({
         "prio": s.place.prio, "ticket": s.place.ticket, "class": s.class,
-        "peak_kib": s.peak_kib, "needs_kib": s.needs_kib, "since": s.since, "pid": s.pid, "under": s.under,
+        "peak_kib": s.peak_kib, "needs_kib": s.needs_kib, "since": s.since, "began": s.began, "pid": s.pid, "under": s.under,
         "pid_start": start_of(s.pid), "uid": s.uid, "host": s.host,
     });
     format!("{doc}\n")
@@ -262,6 +273,11 @@ fn parse(id: &str, text: &str) -> Option<Seat> {
         peak_kib: num("peak_kib")?,
         needs_kib: num("needs_kib").or_else(|| num("peak_kib"))?,
         since: v.get("since").and_then(serde_json::Value::as_i64),
+        // A seat of an earlier version says only the second.
+        began: num("began").unwrap_or_else(|| {
+            let since = v.get("since").and_then(serde_json::Value::as_u64);
+            since.map_or(0, |s| s.saturating_mul(1_000_000_000))
+        }),
         pid: u32::try_from(num("pid")?).ok()?,
         under: u32::try_from(num("under").or_else(|| num("pid"))?).ok()?,
         uid: u32::try_from(num("uid")?).ok()?,
@@ -337,6 +353,7 @@ pub fn take(
         peak_kib,
         needs_kib: peak_kib,
         since: None,
+        began: 0,
         pid: std::process::id(),
         under: std::process::id(),
         uid,
@@ -390,6 +407,7 @@ impl Held {
     pub fn run(&mut self, now: i64) -> Result<(), String> {
         let mut seat = self.seat.clone();
         seat.since = Some(now);
+        seat.began = now_ns();
         self.file = publish(&self.path, &seat)?;
         self.seat = seat;
         Ok(())
@@ -529,6 +547,9 @@ impl View {
             running_kib: 0,
             busy: own.live,
             waiting: Vec::new(),
+            runs: Vec::new(),
+            old_kib: 0,
+            unseated_kib: own.kib,
         };
         for seat in scan(dir)? {
             let id = seat.place.id.as_str();
@@ -536,6 +557,17 @@ impl View {
                 continue;
             }
             out.busy |= seat.since.is_some();
+            if let Some(since) = seat.since {
+                if now.saturating_sub(since) > growth_window_s as i64 {
+                    out.old_kib = out.old_kib.saturating_add(seat.peak_kib);
+                }
+                if recorded(id) {
+                    out.unseated_kib = out.unseated_kib.saturating_sub(seat.peak_kib);
+                }
+                if self.inside.as_deref() != Some(id) {
+                    out.runs.push(seat.clone());
+                }
+            }
             if recorded(id) || self.inside.as_deref() == Some(id) {
                 continue;
             }
@@ -570,7 +602,11 @@ impl View {
                 !crate::admit::fits(seat.needs_kib, room.free_kib, taken)
                     && seat.peak_kib > room.want_kib
             })
-            .filter(|seat| !standing.busy || passes(dir, &seat.place.id) < PASSES)
+            .filter(|seat| {
+                !standing.busy
+                    || passes(dir, &seat.place.id) < PASSES
+                    || cannot_delay(seat, standing, room)
+            })
             .map(|seat| seat.place.id.clone())
             .collect()
     }
@@ -649,6 +685,22 @@ impl View {
     }
 }
 
+/// The waiter, the caller and everything that started after the waiter came fit together into what is
+/// there once the older runs have ended. Then the caller takes nothing that the waiter will wait for.
+fn cannot_delay(waiter: &Seat, standing: &Standing, room: Room) -> bool {
+    let later = standing
+        .runs
+        .iter()
+        .filter(|run| run.began >= waiter.place.ticket)
+        .fold(0u64, |total, run| total.saturating_add(run.peak_kib));
+    let need = waiter
+        .needs_kib
+        .saturating_add(later)
+        .saturating_add(room.want_kib);
+    let whole = room.free_kib.saturating_add(standing.old_kib);
+    crate::admit::fits(need, whole, standing.unseated_kib)
+}
+
 /// How often the waiter `id` has been passed. A count that cannot be read is a full one.
 pub fn passes(dir: &Path, id: &str) -> u32 {
     match std::fs::read_to_string(dir.join(format!("{id}.passed"))) {
@@ -715,6 +767,54 @@ mod passing {
         drop(waiter);
         sweep(&dir);
         assert!(!dir.join("big.passed").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10000 in all: an old run holds 6000, so 4000 are free; a waiter of 8000 has been passed often
+    /// enough. What cannot delay it still starts.
+    #[test]
+    fn a_waiter_passed_often_enough_still_lets_past_what_cannot_delay_it() {
+        let dir = std::env::temp_dir().join(format!("cida-pass-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let seat = |id: &str, peak| take(&dir, id, PRIO_NORMAL, "heavy", peak, 0).expect("seat");
+        let full = |id: &str| {
+            std::fs::write(dir.join(format!("{id}.passed")), format!("{PASSES}\n")).expect("write");
+        };
+        let mut old = seat("old", 6000);
+        old.run(0).expect("run");
+        let first = seat("w1", 8000);
+        full("w1");
+        let now = 1000;
+        let counted = |want_kib, me: Option<&Place>| {
+            View {
+                dir: Some(dir.clone()),
+                room: Some(Room {
+                    free_kib: 4000,
+                    want_kib,
+                }),
+                me: me.cloned(),
+                ..View::default()
+            }
+            .count_kib(&|_| false, Own::default(), now, 60)
+            .expect("count")
+        };
+        // Up to the whole budget less the waiter's need it goes on; over it, it waits as before.
+        assert_eq!(counted(2000, None), 0);
+        assert_eq!(counted(2001, None), 8000);
+        // What started after the waiter came counts, so many small ones never add up past it.
+        let mut small = seat("s1", 1500);
+        small.run(now).expect("run");
+        assert_eq!(counted(500, None), 1500);
+        assert_eq!(counted(501, None), 9500);
+        // Two waiters: the second counts the first ahead of it, and a small one must delay neither.
+        let second = seat("w2", 9800);
+        full("w2");
+        assert_eq!(counted(200, None), 1500);
+        assert_eq!(counted(201, None), 1500 + 9800);
+        assert_eq!(counted(9800, Some(&second.seat.place)), 1500 + 8000);
+        assert_eq!(counted(8000, Some(&first.seat.place)), 1500);
+        drop((old, first, small, second));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
