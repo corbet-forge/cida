@@ -556,6 +556,57 @@ fn a_moved_main_is_replayed_without_a_worker_and_checked_again() {
     );
 }
 
+/// Main moved while the review was out: the change is replayed before the check, so that one
+/// check runs, on what lands.
+#[test]
+fn a_main_that_moved_before_the_check_is_replayed_first() {
+    let mut rig = Rig::new("moved-early");
+    let mover = rig.root.join("mover");
+    let checked = rig.root.join("checked");
+    rig.set(
+        "STANDIN_VERDICT",
+        &format!(
+            "git clone -q '{f}' '{c}' >&2 && cd '{c}' && echo other > other.txt && \
+             git add other.txt && git commit -qm 'somebody else' >&2 && \
+             git push -q origin HEAD:main >&2; echo LAND",
+            f = rig.forge().display(),
+            c = mover.display()
+        ),
+    );
+    rig.set(
+        "CIDA_CHECK_CMD",
+        &format!("git rev-parse HEAD >> '{}'", checked.display()),
+    );
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(
+        rig.main_log(),
+        ["work 1", "somebody else", "initial commit"]
+    );
+    let checks = rig.outcomes(ItemKind::Check);
+    assert!(
+        matches!(
+            &checks[..],
+            [
+                Outcome::Replayed {
+                    identical: true,
+                    ..
+                },
+                Outcome::Green
+            ]
+        ),
+        "{checks:?}"
+    );
+    assert_eq!(rig.items(ItemKind::Landing).len(), 1);
+    assert_eq!(
+        fs::read_to_string(checked).unwrap().trim(),
+        rig.main_tip(),
+        "the one check ran on what landed"
+    );
+}
+
 #[test]
 fn a_conflict_with_the_moved_main_goes_back_to_a_worker() {
     let mut rig = Rig::new("conflict");

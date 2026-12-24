@@ -211,4 +211,59 @@ remove_tree() {
   rm -rf "$1" || echo "cida: could not remove $1" >&2
 }
 
+# changes <from> <to>: each commit of the range with what it says and which file it takes from
+# which content to which. So a file main has changed too is never the same change. Fails when
+# it cannot list all of it.
+changes() {
+  local c list
+  list=$(git -C "$dir/repo" rev-list --reverse "$1..$2") && [ -n "$list" ] || return 1
+  for c in $list; do
+    git -C "$dir/repo" -c log.showSignature=false log -1 --format='commit %an <%ae> %ai%n%B' "$c" &&
+      git -C "$dir/repo" diff-tree -r --root --no-commit-id --no-renames --full-index "$c" ||
+      return 1
+  done
+}
+
+# names <log arguments>: the files the commits of a range touch, one per line. -m: merges too.
+names() {
+  local out
+  out=$(git -C "$dir/repo" log -m --no-renames --name-only --format= "$1") || return 1
+  printf '%s\n' "$out" | sed '/^$/d'
+}
+
+# untouched <base> <commit> <main>: main has left every file of the change alone since the
+# reviewed base. A file it changed and changed back was touched too.
+untouched() {
+  local ours theirs
+  ours=$(names "$1..$2") && theirs=$(names "$1..$3") && [ -n "$ours" ] || return 1
+  ! printf '%s\n' "$ours" | grep -qxF -f <(printf '%s\n' "$theirs" | sed '/^$/d')
+}
+
+# replay <base> <commit> <main>: rebases the commits base..commit, checked out in $dir/repo, on the
+# moved main and keeps the result: sets new and identical. Only our own builders' commits are
+# rewritten. Fails with replay_refusal and replay_why where it cannot.
+replay() {
+  local base=$1 commit=$2 main=$3 c was now
+  replay_refusal=conflict
+  [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] && [ "$base" != EMPTY ] ||
+    { replay_why="main moved to $main, which $commit does not contain"; return 1; }
+  [ -z "$(git -C "$dir/repo" rev-list --merges "$base..$commit")" ] ||
+    { replay_why="main moved to $main, and a change with a merge is not replayed"; return 1; }
+  git -C "$dir/repo" rebase -q --onto "$main" "$base" >> "$log" 2>&1 ||
+    { replay_why="main moved to $main and $commit does not apply to it, see $log"; return 1; }
+  new=$(git -C "$dir/repo" rev-parse HEAD)
+  [ "$new" != "$main" ] || { replay_why="main $main already holds the change of $commit"; return 1; }
+  for c in $(git -C "$dir/repo" rev-list "$main..$new"); do
+    git -C "$dir/repo" cat-file commit "$c" | grep '^gpgsig' > /dev/null ||
+      { replay_refusal=policy replay_why="the replayed commit $c is not signed"; return 1; }
+  done
+  git -C "$dir/repo" push -q "$KEEP" "HEAD:refs/cida/replays/$ID-${new:0:16}" >> "$log" 2>&1 ||
+    { replay_refusal=transport replay_why="cannot keep the replayed $new, see $log"; return 1; }
+  identical=no
+  if untouched "$base" "$commit" "$main" && was=$(changes "$base" "$commit") &&
+    now=$(changes "$main" "$new") && [ "$was" = "$now" ]; then
+    identical=yes
+  fi
+}
+
 mkdir -p "$LOGS"

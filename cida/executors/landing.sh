@@ -55,56 +55,10 @@ elif [ -z "$before" ] || ! git -C "$dir/repo" merge-base --is-ancestor "$base" "
   refused conflict "main (${before:-absent}) does not contain the reviewed base ${base:-unknown}: publishing $commit would publish more than was reviewed"
 fi
 
-# changes <from> <to>: each commit of the range with what it says and which file it takes from
-# which content to which. So a file main has changed too is never the same change. Fails when
-# it cannot list all of it.
-changes() {
-  local c list
-  list=$(git -C "$dir/repo" rev-list --reverse "$1..$2") && [ -n "$list" ] || return 1
-  for c in $list; do
-    git -C "$dir/repo" -c log.showSignature=false log -1 --format='commit %an <%ae> %ai%n%B' "$c" &&
-      git -C "$dir/repo" diff-tree -r --root --no-commit-id --no-renames --full-index "$c" ||
-      return 1
-  done
-}
-
-# names <log arguments>: the files the commits of a range touch, one per line. -m: merges too.
-names() {
-  local out
-  out=$(git -C "$dir/repo" log -m --no-renames --name-only --format= "$1") || return 1
-  printf '%s\n' "$out" | sed '/^$/d'
-}
-
-# untouched: main has left every file of the change alone since the reviewed base. A file it
-# changed and changed back was touched too.
-untouched() {
-  local ours theirs
-  ours=$(names "$base..$commit") && theirs=$(names "$base..$before") && [ -n "$ours" ] || return 1
-  ! printf '%s\n' "$ours" | grep -qxF -f <(printf '%s\n' "$theirs" | sed '/^$/d')
-}
-
 # Main moved under the reviewed change. Our own builders' commits are replayed on it, without a
 # session, and checked again; anybody else's are never rewritten.
 if [ -n "$before" ] && ! git -C "$dir/repo" merge-base --is-ancestor "$before" "$commit" 2>/dev/null; then
-  [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] && [ "$base" != EMPTY ] ||
-    refused conflict "main moved to $before, which $commit does not contain"
-  [ -z "$(git -C "$dir/repo" rev-list --merges "$base..$commit")" ] ||
-    refused conflict "main moved to $before, and a change with a merge is not replayed"
-  git -C "$dir/repo" rebase -q --onto "$before" "$base" >> "$log" 2>&1 ||
-    refused conflict "main moved to $before and $commit does not apply to it, see $log"
-  new=$(git -C "$dir/repo" rev-parse HEAD)
-  [ "$new" != "$before" ] || refused conflict "main $before already holds the change of $commit"
-  for c in $(git -C "$dir/repo" rev-list "$before..$new"); do
-    git -C "$dir/repo" cat-file commit "$c" | grep '^gpgsig' > /dev/null ||
-      refused policy "the replayed commit $c is not signed"
-  done
-  git -C "$dir/repo" push -q "$KEEP" "HEAD:refs/cida/replays/$ID-${new:0:16}" >> "$log" 2>&1 ||
-    refused transport "cannot keep the replayed $new, see $log"
-  identical=no
-  if untouched && was=$(changes "$base" "$commit") && now=$(changes "$before" "$new") &&
-    [ "$was" = "$now" ]; then
-    identical=yes
-  fi
+  replay "$base" "$commit" "$before" || refused "$replay_refusal" "$replay_why"
   result outcome replayed base_commit "$before" commit_id "$new" identical "$identical"
 fi
 

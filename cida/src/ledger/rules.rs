@@ -33,6 +33,8 @@ pub enum RuleTrigger {
     ReviewAbandoned,
     CheckGreen,
     CheckRed,
+    CheckReplayed,
+    CheckReplayedChanged,
     CheckAbandoned,
     LandingLanded,
     LandingQueued,
@@ -69,6 +71,8 @@ impl RuleTrigger {
         RuleTrigger::ReviewAbandoned,
         RuleTrigger::CheckGreen,
         RuleTrigger::CheckRed,
+        RuleTrigger::CheckReplayed,
+        RuleTrigger::CheckReplayedChanged,
         RuleTrigger::CheckAbandoned,
         RuleTrigger::LandingLanded,
         RuleTrigger::LandingQueued,
@@ -412,6 +416,22 @@ pub const SUCCESSOR_TABLE: &[SuccessorRule] = &[
         successor_label: "seed attempt for signed first commit on empty repo",
     },
     SuccessorRule {
+        id: "check-replayed",
+        kind: ItemKind::Check,
+        trigger: RuleTrigger::CheckReplayed,
+        outcome_label: "replayed(unchanged)",
+        action: SuccessorAction::CheckReplayed,
+        successor_label: "check of the replayed tip (the verdict carries over)",
+    },
+    SuccessorRule {
+        id: "check-replayed-changed",
+        kind: ItemKind::Check,
+        trigger: RuleTrigger::CheckReplayedChanged,
+        outcome_label: "replayed(changed)",
+        action: SuccessorAction::ReviewReplayed,
+        successor_label: "review of the replayed range (then check)",
+    },
+    SuccessorRule {
         id: "landing-replayed",
         kind: ItemKind::Landing,
         trigger: RuleTrigger::LandingReplayed,
@@ -582,6 +602,11 @@ pub fn classify_outcome(item: &WorkItem, outcome: &Outcome) -> Result<RuleTrigge
             }
             Ok(RuleTrigger::LandingQueued)
         }
+        (ItemKind::Check, Outcome::Replayed { identical, .. }) => Ok(if *identical {
+            RuleTrigger::CheckReplayed
+        } else {
+            RuleTrigger::CheckReplayedChanged
+        }),
         (ItemKind::Landing, Outcome::Replayed { identical, .. }) => Ok(if *identical {
             RuleTrigger::LandingReplayed
         } else {
@@ -937,8 +962,10 @@ pub fn build_single_successor(
         }
 
         SuccessorAction::CheckReplayed | SuccessorAction::ReviewReplayed => {
-            let prev = match &item.details {
-                ItemDetails::Landing(l) => l,
+            // A check finds main moved before it runs, a landing when it publishes.
+            let (old_base, old_tip, review_id) = match &item.details {
+                ItemDetails::Check(c) => (&c.base_commit, &c.commit_id, &c.review_id),
+                ItemDetails::Landing(l) => (&l.base_commit, &l.commit_id, &l.review_id),
                 _ => return None,
             };
             let Outcome::Replayed {
@@ -956,12 +983,12 @@ pub fn build_single_successor(
                         commit_id: commit_id.clone(),
                         commit_ref: None,
                         base_commit: Some(base_commit.clone()),
-                        review_id: prev.review_id.clone(),
+                        review_id: review_id.clone(),
                         suite: "default".to_string(),
                         first_push: false,
                         replayed_from: Some(CommitRange {
-                            base_commit: prev.base_commit.clone().unwrap_or_default(),
-                            tip_commit: prev.commit_id.clone(),
+                            base_commit: old_base.clone().unwrap_or_default(),
+                            tip_commit: old_tip.clone(),
                         }),
                     }),
                 )

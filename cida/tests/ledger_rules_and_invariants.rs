@@ -1006,10 +1006,13 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
         covered.insert(res.rule_id);
     }
 
-    // 30 and 31. landing replayed on a moved main -> check again, or review again if it changed
-    for (identical, rule, kind) in [
-        (true, "landing-replayed", ItemKind::Check),
-        (false, "landing-replayed-changed", ItemKind::Review),
+    // 30 to 33. replayed on a moved main, by the check before it runs or by the landing
+    // -> check again, or review again if it changed
+    for (at_check, identical, rule, kind) in [
+        (false, true, "landing-replayed", ItemKind::Check),
+        (false, false, "landing-replayed-changed", ItemKind::Review),
+        (true, true, "check-replayed", ItemKind::Check),
+        (true, false, "check-replayed-changed", ItemKind::Review),
     ] {
         let dir = temp_dir(&format!("row-{rule}"));
         let ledger = Ledger::open(&dir);
@@ -1035,13 +1038,17 @@ fn every_row_of_successor_table_executes_atomically_and_persists() {
         let res = ledger
             .record_outcome(&res.created[0].id, land, 104)
             .unwrap();
-        let res = ledger
-            .record_outcome(&res.created[0].id, Outcome::Green, 105)
-            .unwrap();
-        let lnd = res.created[0].id.clone();
+        let res = if at_check {
+            res
+        } else {
+            ledger
+                .record_outcome(&res.created[0].id, Outcome::Green, 105)
+                .unwrap()
+        };
+        let moved = res.created[0].id.clone();
         let res = ledger
             .record_outcome(
-                &lnd,
+                &moved,
                 Outcome::Replayed {
                     base_commit: "base2".into(),
                     commit_id: "tip2".into(),

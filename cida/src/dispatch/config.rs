@@ -223,7 +223,9 @@ impl MappedOutcome {
                 matches!(self, M::Passed | M::Failed(_) | M::TimedOut | M::Abandoned)
             }
             ItemKind::Review => matches!(self, M::Land | M::Fix | M::Invalid | M::Abandoned),
-            ItemKind::Check => matches!(self, M::Green | M::Red | M::Abandoned),
+            ItemKind::Check => {
+                matches!(self, M::Green | M::Red | M::Replayed | M::Abandoned)
+            }
             ItemKind::Landing => {
                 matches!(
                     self,
@@ -920,6 +922,30 @@ pub fn resolve_execution_outcome(
             reason: reason_text(),
         }),
         (ItemKind::Check, MappedOutcome::Green) => Ok(Outcome::Green),
+        (ItemKind::Check | ItemKind::Landing, MappedOutcome::Replayed) => {
+            let given = |v: Option<&String>| v.filter(|s| !s.trim().is_empty()).cloned();
+            match (
+                given(payload.and_then(|p| p.base_commit.as_ref())),
+                given(payload.and_then(|p| p.commit_id.as_ref())),
+            ) {
+                (Some(base_commit), Some(commit_id)) => Ok(Outcome::Replayed {
+                    base_commit,
+                    commit_id,
+                    identical: payload.and_then(|p| p.identical.as_deref()) == Some("yes"),
+                }),
+                _ => {
+                    let why = "replayed without base_commit or commit_id".to_string();
+                    Ok(if item.kind == ItemKind::Check {
+                        Outcome::Red { log: why }
+                    } else {
+                        Outcome::Refused {
+                            reason: RefusalReason::Conflict,
+                            log: why,
+                        }
+                    })
+                }
+            }
+        }
         (ItemKind::Check, _) => Ok(Outcome::Red { log: reason_text() }),
         (ItemKind::Landing, MappedOutcome::Landed) => {
             let fallback_cid = match &item.details {
@@ -939,23 +965,6 @@ pub fn resolve_execution_outcome(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("queue/{}", item.id));
             Ok(Outcome::Queued { queue_ref })
-        }
-        (ItemKind::Landing, MappedOutcome::Replayed) => {
-            let given = |v: Option<&String>| v.filter(|s| !s.trim().is_empty()).cloned();
-            match (
-                given(payload.and_then(|p| p.base_commit.as_ref())),
-                given(payload.and_then(|p| p.commit_id.as_ref())),
-            ) {
-                (Some(base_commit), Some(commit_id)) => Ok(Outcome::Replayed {
-                    base_commit,
-                    commit_id,
-                    identical: payload.and_then(|p| p.identical.as_deref()) == Some("yes"),
-                }),
-                _ => Ok(Outcome::Refused {
-                    reason: RefusalReason::Conflict,
-                    log: "replayed without base_commit or commit_id".to_string(),
-                }),
-            }
         }
         (ItemKind::Landing, MappedOutcome::Refused(reason)) => Ok(Outcome::Refused {
             reason,

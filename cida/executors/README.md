@@ -81,6 +81,11 @@ fill` and whatever else the account can.
 What it publishes is the reviewed range and nothing below it: main must hold the range's
 base already.
 
+A check looks at main first: where main has moved since the review, the change is replayed as
+described below and `check.sh` reports `replayed` instead of checking the old base, so the check
+runs once, on what will land. Where it cannot be replayed, the reviewed commit is checked as it
+is.
+
 When main moved and no longer is part of the checked commit, `landing.sh` publishes nothing. For
 commits of our own workers (`CIDA_ITEM_MAY_REWRITE=1`) without a merge among them it rebases them
 on the new main, keeps the result under `refs/cida/replays/`, and reports

@@ -21,6 +21,27 @@ fresh_checkout "$dir/repo" "$commit" > "$log" 2>&1 ||
 
 transport() { result outcome failed class transport reason "$1"; }
 
+# Main moved since the review: the change is replayed first, so that it is checked once, on what
+# it will land on. Where that cannot be done, the reviewed commit is checked as it is and the
+# landing says why it does not publish it.
+base=${CIDA_ITEM_BASE_COMMIT:-}
+if [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] && [ -n "$base" ] && [ "$base" != EMPTY ] &&
+  [ -n "${CIDA_FORGE_URL:-}" ] && our_forge; then
+  url=$(forge_url)
+  if main=$(git ls-remote "$url" refs/heads/main 2>> "$log") && main=${main%%[[:space:]]*} && [ -n "$main" ] &&
+    git -C "$dir/repo" fetch -q "$url" refs/heads/main >> "$log" 2>&1 &&
+    ! git -C "$dir/repo" merge-base --is-ancestor "$main" "$commit" 2>> "$log" &&
+    git -C "$dir/repo" merge-base --is-ancestor "$base" "$main" 2>> "$log"; then
+    if replay "$base" "$commit" "$main"; then
+      result outcome replayed base_commit "$main" commit_id "$new" identical "$identical"
+    fi
+    echo "not replayed: $replay_why" >> "$log"
+    git -C "$dir/repo" rebase --abort >> "$log" 2>&1 || true
+    git -C "$dir/repo" -c advice.detachedHead=false checkout -q --detach "$commit" >> "$log" 2>&1 ||
+      transport "cannot check out $commit again, see $log"
+  fi
+fi
+
 # The tested code can write into its cargo home and build output, so each check has new ones, which
 # go with it. The account's cargo configuration is copied, not shared. A file it includes by a
 # relative path is named by its full one in the copy: from the new home it would not be found.
