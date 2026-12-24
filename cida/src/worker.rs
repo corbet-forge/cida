@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::keep::{self, NotKept, Offer};
+use crate::ledger::cli::lease_end;
 use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, WorkItem, Zone};
 use crate::ledger::store::LedgerState;
 use crate::ledger::{check_person, current_epoch, default_ledger_dir, Ledger};
@@ -212,6 +213,9 @@ struct Piece {
     lease_expires_at: i64,
     /// What the engine will run on the commit, so that it can be run before the hand-in.
     check: String,
+    /// The holder had it already: the text answer is one line then.
+    #[serde(skip)]
+    renewed: bool,
 }
 
 /// Who takes, and what.
@@ -259,6 +263,7 @@ impl Taker<'_> {
                 .map_err(refused)?,
         };
         let now = current_epoch();
+        let renewed = attempt.state == ItemState::Running && attempt.lease.is_some();
         let leased = match &attempt.lease {
             Some(lease) if attempt.state == ItemState::Running => {
                 if lease.holder != self.holder {
@@ -296,6 +301,7 @@ impl Taker<'_> {
             holder: self.holder.to_string(),
             lease_expires_at: leased.lease.as_ref().map_or(now, |lease| lease.expires_at),
             check: how_it_is_checked(),
+            renewed,
         })
     }
 
@@ -440,19 +446,32 @@ fn say(piece: &Piece, json: bool) -> i32 {
             }
         };
     }
-    let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_string());
+    let until = lease_end(piece.lease_expires_at, current_epoch());
+    if piece.renewed {
+        println!(
+            "renewed {} for {} until {until} (all of it again: --json)",
+            piece.attempt, piece.holder
+        );
+        return 0;
+    }
     println!("attempt: {}", piece.attempt);
     println!("slice: {}", piece.slice);
-    println!("order: {}", or_dash(&piece.order));
+    if let Some(order) = &piece.order {
+        println!("order: {order}");
+    }
     println!("repository: {}", piece.repository);
     println!("tier: {}", piece.tier);
     println!("zone: {}", piece.zone);
     println!("work: {}", piece.work_kind);
     println!("base: {}", piece.base);
-    println!("start: {}", or_dash(&piece.start));
-    println!("requires: {}", piece.required_commits.join(" "));
+    if let Some(start) = &piece.start {
+        println!("start: {start}");
+    }
+    if !piece.required_commits.is_empty() {
+        println!("requires: {}", piece.required_commits.join(" "));
+    }
     println!("kept: {}", piece.kept.display());
-    println!("held by: {} until {}", piece.holder, piece.lease_expires_at);
+    println!("held by: {} until {until}", piece.holder);
     println!("check: {}", piece.check);
     println!("title: {}", piece.title);
     println!("\n{}", piece.brief);

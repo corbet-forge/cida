@@ -218,14 +218,9 @@ fn status_text_reports_the_same_facts_for_humans_and_the_bar() {
     );
     assert!(text.contains("reserved 3.2 GiB"), "reserved:\n{text}");
     assert!(text.contains("budget 52.2 GiB"), "budget:\n{text}");
-    assert!(
-        text.contains("swapin: not available"),
-        "swapin line:\n{text}"
-    );
-    assert!(
-        text.contains("refaults-anon: not available"),
-        "refaults-anon line:\n{text}"
-    );
+    // What was not measured is left out.
+    assert!(!text.contains("not available"), "{text}");
+    assert!(!text.contains("swapin"), "{text}");
     assert!(text.contains("pressure-full avg10 0.00 %"), "full:\n{text}");
     assert!(text.contains("workers: 2"), "workers:\n{text}");
     assert!(text.contains("step-1"), "armed worker:\n{text}");

@@ -965,24 +965,21 @@ impl StatusReport {
         if let Some(reason) = &m.unreadable {
             out.push_str(&format!("memory: unreadable ({reason})\n"));
         } else {
-            // Rate segments: a number with "/s" when the cache holds a previous
-            // reading, otherwise "swapin: not available" (no "/s" tail). The
+            // Rate segments need a previous reading; what has none is left out. The
             // guard-floor figure stays in the JSON `guard_floor_kib` echo for
             // compatibility but is no longer printed on this line.
-            let swapin = match m.swapin_per_s {
-                Some(rate) => format!("swapin {}/s", format_rate_value(rate)),
-                None => "swapin: not available".to_string(),
-            };
-            let swapout = match m.swapout_per_s {
-                Some(rate) => format!("swapout {}/s", format_rate_value(rate)),
-                None => "swapout: not available".to_string(),
-            };
-            let refaults_anon = match m.refault_anon_per_s {
-                Some(rate) => format!("refaults-anon {}/s", format_rate_value(rate)),
-                None => "refaults-anon: not available".to_string(),
-            };
+            let rates: String = [
+                ("swapin", m.swapin_per_s),
+                ("swapout", m.swapout_per_s),
+                ("refaults-anon", m.refault_anon_per_s),
+            ]
+            .iter()
+            .filter_map(|(name, rate)| {
+                rate.map(|rate| format!(", {name} {}/s", format_rate_value(rate)))
+            })
+            .collect();
             out.push_str(&format!(
-                "memory: free {}, reserved {}, budget {}, {swapin}, {swapout}, {refaults_anon}, pressure-full avg10 {:.2} %\n",
+                "memory: free {}, reserved {}, budget {}{rates}, pressure-full avg10 {:.2} %\n",
                 format_gib(m.mem_available_kib.unwrap_or(0)),
                 format_gib(m.reserved_kib),
                 crate::admit::format_gib_signed(m.budget_kib.unwrap_or(0)),
@@ -1018,11 +1015,7 @@ impl StatusReport {
                 .procs_blocked
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".to_string());
-            out.push_str(&format!(
-                "cpu: busy not available, procs running {running} blocked {blocked}\n"
-            ));
-        } else {
-            out.push_str("cpu: not available\n");
+            out.push_str(&format!("cpu: procs running {running} blocked {blocked}\n"));
         }
         // Engine one-screen summary: items by state, landed/h, unfinished by reason, oldest hold.
         let s = &self.engine.items_by_state;
@@ -2008,8 +2001,8 @@ mod tests {
         let settings = Settings::default();
         let report = collect_status(&settings, state.path(), proc.path(), cg.path(), NOW);
         let text = report.format_text();
-        assert!(text.contains("swapin: not available"), "{text}");
-        assert!(text.contains("refaults-anon: not available"), "{text}");
+        assert!(!text.contains("swapin"), "{text}");
+        assert!(!text.contains("refaults-anon"), "{text}");
         assert!(text.contains("pressure-full avg10 0.00 %"), "{text}");
     }
 }

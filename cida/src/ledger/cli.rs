@@ -2,6 +2,7 @@
 //!
 //! Exit codes follow `cida` conventions: `0` success, `1` operational/ledger error, `2` usage.
 
+use crate::admit::peaks;
 use crate::keep;
 use crate::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, Outcome, RefusalReason,
@@ -85,6 +86,26 @@ fn usage_of(sub: &str) -> Option<&'static str> {
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
         .find(|line| line.split(' ').next() == Some(sub))
+}
+
+/// A time for a person: the hour and minute here.
+fn local_time(epoch: i64) -> String {
+    std::process::Command::new("date")
+        .args(["-d", &format!("@{epoch}"), "+%H:%M %Z"])
+        .output()
+        .ok()
+        .filter(|run| run.status.success())
+        .map(|run| String::from_utf8_lossy(&run.stdout).trim().to_string())
+        .unwrap_or_else(|| peaks::format_iso8601_utc(epoch))
+}
+
+/// A lease's end for a person: the local time and the minutes left.
+pub(crate) fn lease_end(expires_at: i64, now: i64) -> String {
+    let local = local_time(expires_at);
+    match expires_at - now {
+        left if left > 0 => format!("{local} ({} min left)", (left + 59) / 60),
+        _ => format!("{local} (ran out)"),
+    }
 }
 
 fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, i32> {
@@ -389,6 +410,7 @@ fn cmd_show(args: &[String]) -> i32 {
                 print_json(&item)
             } else {
                 print_item_human(&item);
+                print_context(&ledger, &item);
                 0
             }
         }
@@ -397,6 +419,63 @@ fn cmd_show(args: &[String]) -> i32 {
             1
         }
         Err(e) => report_err(e),
+    }
+}
+
+/// What an item's own record does not say: where a reader gets its commit, and the way of an
+/// order.
+fn print_context(ledger: &Ledger, item: &WorkItem) {
+    let commit = match &item.details {
+        ItemDetails::Review(d) => Some(&d.tip_commit),
+        ItemDetails::Check(d) => Some(&d.commit_id),
+        ItemDetails::Landing(d) => Some(&d.commit_id),
+        _ => None,
+    };
+    if let Some(commit) = commit {
+        // The ledger names a repository with its forge host; what is kept, without.
+        let name = match item.repo.split('/').collect::<Vec<_>>()[..] {
+            [_, org, repo] => format!("{org}/{repo}"),
+            _ => item.repo.clone(),
+        };
+        let kept = keep::kept_repository(&keep::default_work_root(), &name);
+        println!(
+            "read it: git clone {0} read && git -C read fetch {0} {commit} && git -C read checkout {commit}",
+            kept.display()
+        );
+    }
+    if item.kind != ItemKind::Order {
+        return;
+    }
+    let Ok(mut items) = ledger.list(None, None, None, Some(&item.id)) else {
+        return;
+    };
+    items.retain(|other| other.id != item.id);
+    items.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    println!("items (start, end, result):");
+    for other in &items {
+        let end = match other.state {
+            ItemState::Terminal => peaks::format_iso8601_utc(other.updated_at),
+            _ => "-".to_string(),
+        };
+        println!(
+            "  {}\t{}\t{end}\t{}",
+            other.id,
+            peaks::format_iso8601_utc(other.created_at),
+            result_of(ledger, other)
+        );
+    }
+}
+
+/// An item's result in a list, or what it waits for.
+fn result_of(ledger: &Ledger, item: &WorkItem) -> String {
+    match (&item.outcome, item.state) {
+        // "passed" reads as if the check had passed.
+        (Some(Outcome::Passed { .. }), _) => "handed in".to_string(),
+        (Some(outcome), _) => outcome.label().to_string(),
+        (None, ItemState::Waiting | ItemState::Held) => ledger
+            .why(&item.id, current_epoch())
+            .map_or_else(|_| "-".to_string(), |why| why.summary),
+        (None, _) => "-".to_string(),
     }
 }
 
@@ -419,8 +498,15 @@ fn print_item_human(item: &WorkItem) {
     }
     if let Some(l) = &item.lease {
         println!(
-            "lease: holder={} pid={} expires_at={}",
-            l.holder, l.pid, l.expires_at
+            "lease: {} until {}",
+            l.holder,
+            lease_end(l.expires_at, current_epoch())
+        );
+    } else if let Some(l) = &item.last_lease {
+        println!(
+            "last holder: {} (lease until {})",
+            l.holder,
+            local_time(l.expires_at)
         );
     }
     if let Some(h) = &item.hold {
@@ -616,11 +702,15 @@ fn cmd_list(args: &[String]) -> i32 {
             if json {
                 print_json(&items)
             } else {
+                println!("id\tkind\tstate\trepository\tresult");
                 for item in &items {
-                    let outcome = item.outcome.as_ref().map(Outcome::label).unwrap_or("-");
                     println!(
                         "{}\t{}\t{}\t{}\t{}",
-                        item.id, item.kind, item.state, item.repo, outcome
+                        item.id,
+                        item.kind,
+                        item.state,
+                        item.repo,
+                        result_of(&ledger, item)
                     );
                 }
                 0
@@ -793,6 +883,12 @@ fn cmd_start_slice(args: &[String]) -> i32 {
     }
 }
 
+fn until(item: &WorkItem) -> String {
+    item.lease.as_ref().map_or_else(String::new, |lease| {
+        format!(" until {}", lease_end(lease.expires_at, current_epoch()))
+    })
+}
+
 fn cmd_lease(args: &[String]) -> i32 {
     let mut item_id = None;
     let mut holder = None;
@@ -858,7 +954,11 @@ fn cmd_lease(args: &[String]) -> i32 {
             if json {
                 print_json(&item)
             } else {
-                println!("leased {} to {} (pid {})", item.id, holder, pid);
+                let pid = match pid {
+                    0 => String::new(),
+                    pid => format!(" (pid {pid})"),
+                };
+                println!("leased {} to {holder}{pid}{}", item.id, until(&item));
                 0
             }
         }
@@ -918,7 +1018,7 @@ fn cmd_renew(args: &[String]) -> i32 {
             if json {
                 print_json(&item)
             } else {
-                println!("renewed {} for {}", item.id, holder);
+                println!("renewed {} for {holder}{}", item.id, until(&item));
                 0
             }
         }

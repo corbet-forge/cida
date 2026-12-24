@@ -739,6 +739,13 @@ cida ledger lease <item-id> --holder <name> [--ttl <sec>] [--pid <n>] [--json]
 cida ledger outcome <item-id> --outcome <kind> [--holder <name>] [...]
 ```
 
+`list` says of each item its result, or what it waits for. `show` of an order gives its items with
+start, end and result; `show` of a review, check or landing gives the git line that fetches its
+commit. An item keeps its latest lease as `last_lease`, so that who held it stays readable.
+Nothing is decided on it: where an older `cida` rewrites the item and drops it, only the shown
+last holder is gone.
+For a verdict `--reviewer` defaults to `--holder`, and `--base` and `--tip` to the review's range.
+
 A lease without `--pid` lives by its renewals only: it holds until it runs out (`--ttl`, 300 s;
 `renew` extends it), also over a reboot. With `--pid` it also ends when that process is gone.
 

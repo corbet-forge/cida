@@ -687,6 +687,9 @@ fn a_reader_sees_who_held_an_item_after_the_lease_ended() {
     assert!(shown["lease"].is_null(), "{out}");
     assert_eq!(shown["last_lease"]["holder"], "judge", "{out}");
     assert!(shown["last_lease"]["expires_at"].is_i64(), "{out}");
+    let (code, text, err) = rig.cida(&["ledger", "show", &review]);
+    assert_eq!(code, 0, "{err}");
+    assert!(text.contains("last holder: judge (lease until "), "{text}");
 }
 
 #[test]
@@ -1006,4 +1009,55 @@ fn a_repository_that_cannot_be_read_is_asked_once() {
     assert!(out.contains("repository: org/repo"), "{out}");
     assert!(err.contains("its pieces were passed over"), "{err}");
     assert_eq!(asked.len(), 2, "{asked:?}");
+}
+
+#[test]
+fn the_text_answers_say_what_a_person_needs() {
+    let rig = Rig::new("words");
+    let slice = rig.slice();
+    let take = [
+        "take", "--zone", "private", "--holder", "agent", "--ttl", "600",
+    ];
+    let (code, first, err) = rig.cida(&take);
+    assert_eq!(code, 0, "{err}");
+    assert!(first.contains(" (10 min left)"), "{first}");
+    assert!(
+        !first.contains("start:") && !first.contains("requires:"),
+        "{first}"
+    );
+    let mut named = take.to_vec();
+    named.insert(1, &slice);
+    let (code, again, err) = rig.cida(&named);
+    assert_eq!(code, 0, "{err}");
+    assert!(again.starts_with("renewed att-"), "{again}");
+    assert_eq!(again.lines().count(), 1, "{again}");
+
+    let (_, list, _) = rig.cida(&["ledger", "list"]);
+    assert!(
+        list.starts_with("id\tkind\tstate\trepository\tresult\n"),
+        "{list}"
+    );
+    let waiting = list
+        .lines()
+        .find(|line| line.starts_with(&slice))
+        .expect("the slice");
+    assert!(!waiting.ends_with("\t-"), "{list}");
+
+    let rig = Rig::new("words-review");
+    let (_, review, _, commit) = under_review(&rig);
+    let (_, list, _) = rig.cida(&["ledger", "list", "--kind", "attempt"]);
+    assert!(list.contains("\thanded in"), "{list}");
+    // The line that hands a reader the commit does so.
+    let (_, shown, _) = rig.cida(&["ledger", "show", &review]);
+    let line = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("read it: "))
+        .expect("how to read it");
+    let run = std::process::Command::new("sh")
+        .args(["-c", line])
+        .current_dir(&rig.root)
+        .output()
+        .expect("sh");
+    assert!(run.status.success(), "{line}: {run:?}");
+    assert_eq!(git(&rig.root.join("read"), &["rev-parse", "HEAD"]), commit);
 }

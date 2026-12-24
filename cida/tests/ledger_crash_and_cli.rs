@@ -381,7 +381,8 @@ fn cli_add_order_add_slice_show_list_why_and_order_guard() {
     assert!(out.status.success());
     let list_waiting = String::from_utf8_lossy(&out.stdout);
     assert!(list_waiting.contains("slc-core"));
-    assert!(!list_waiting.contains("slc-lib"));
+    // slc-lib is named as what slc-core waits for, but it has no line of its own.
+    assert!(!list_waiting.lines().any(|line| line.starts_with("slc-lib")));
 
     // why slc-core names prerequisite slc-lib
     let out = run(&["why", "slc-core"]);
