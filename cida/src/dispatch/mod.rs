@@ -1310,15 +1310,17 @@ impl Dispatcher {
 
     /// Asked before a check that may replay: the commit of main that can be built on now. A
     /// main that is red, or whose state nobody here knows, gives none.
-    fn green_main(&self, exec: &KindExecutor, env: &BTreeMap<String, String>) -> Option<String> {
+    fn green_main(&self, exec: &KindExecutor, env: &[(String, String)]) -> Option<String> {
         let argv = exec.green_main.as_ref()?;
-        if env.get("CIDA_ITEM_MAY_REWRITE").map(String::as_str) != Some("1") {
+        let may = env
+            .iter()
+            .any(|(k, v)| k == "CIDA_ITEM_MAY_REWRITE" && v == "1");
+        if !may {
             return None;
         }
         let token = self.forge_token_cmd.as_deref().and_then(forge_token);
-        let env: Vec<(String, String)> = env.clone().into_iter().collect();
         let timeout = Duration::from_secs(self.opts.config.defaults.probe_timeout_secs);
-        probe::line(argv, &env, token.as_deref(), timeout)
+        probe::line(argv, env, token.as_deref(), timeout)
     }
 
     fn landed_before_start(&self, item: &WorkItem, exec: &KindExecutor) -> Option<probe::Answer> {

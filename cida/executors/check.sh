@@ -28,10 +28,12 @@ transport() { result outcome failed class transport reason "$1"; }
 # it will land on. Where that cannot be done, the reviewed commit is checked as it is and the
 # landing says why it does not publish it.
 base=${CIDA_ITEM_BASE_COMMIT:-}
-if [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] && [ -n "$base" ] && [ "$base" != EMPTY ] &&
+# Only onto the main the engine names as one that can be built on: a check has no token to ask.
+green=${CIDA_GREEN_MAIN:-}
+if [ -n "$green" ] && [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] && [ -n "$base" ] && [ "$base" != EMPTY ] &&
   [ -n "${CIDA_FORGE_URL:-}" ] && our_forge; then
   url=$(forge_url)
-  if main=$(git ls-remote "$url" refs/heads/main 2>> "$log") && main=${main%%[[:space:]]*} && [ -n "$main" ] &&
+  if main=$(git ls-remote "$url" refs/heads/main 2>> "$log") && main=${main%%[[:space:]]*} && [ "$main" = "$green" ] &&
     git -C "$dir/repo" fetch -q "$url" refs/heads/main >> "$log" 2>&1 &&
     ! git -C "$dir/repo" merge-base --is-ancestor "$main" "$commit" 2>> "$log" &&
     git -C "$dir/repo" merge-base --is-ancestor "$base" "$main" 2>> "$log"; then

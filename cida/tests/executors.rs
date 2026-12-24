@@ -608,6 +608,45 @@ fn a_main_that_moved_before_the_check_is_replayed_first() {
 }
 
 /// A read the file system fails is no verdict on the change: the check is repeated once.
+/// A check has no token: the engine says which main it may replay onto. Onto a red main and onto
+/// one of unknown state nothing is replayed, and nothing is built or reviewed again for it.
+#[test]
+fn a_moved_main_that_is_not_known_green_is_not_replayed_onto() {
+    for (name, ci) in [("main-red", "exit 1"), ("main-unknown", "exit 2")] {
+        let mut rig = Rig::new(name);
+        let mover = rig.root.join("mover");
+        rig.set(
+            "STANDIN_VERDICT",
+            &format!(
+                "git clone -q '{f}' '{c}' >&2 && cd '{c}' && echo other > other.txt && \
+                 git add other.txt && git commit -qm 'somebody else' >&2 && \
+                 git push -q origin HEAD:main >&2; echo LAND",
+                f = rig.forge().display(),
+                c = mover.display()
+            ),
+        );
+        rig.env.push(("CIDA_MAIN_CI_CMD", ci.to_string()));
+        rig.add_slice();
+        let mut child = rig.spawn();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        // The landing has had its answer: it waits for main.
+        while rig.outcomes(ItemKind::Landing).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let checks = rig.outcomes(ItemKind::Check);
+        assert!(
+            matches!(&checks[..], [Outcome::Green]),
+            "{name}: {checks:?}"
+        );
+        assert_eq!(rig.items(ItemKind::Attempt).len(), 1, "{name}");
+        assert_eq!(rig.items(ItemKind::Review).len(), 1, "{name}");
+        assert_eq!(rig.main_log()[0], "somebody else", "{name}");
+    }
+}
+
 #[test]
 fn a_file_system_fault_in_a_check_is_not_a_red() {
     for (name, faults) in [("io-once", 1), ("io-twice", 9)] {

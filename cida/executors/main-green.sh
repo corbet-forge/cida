@@ -12,6 +12,8 @@ url=$(forge_url)
 main=$(git ls-remote "$url" refs/heads/main) || exit 2
 main=${main%%[[:space:]]*}
 [ -n "$main" ] || exit 1
+# A main that has not moved is not replayed onto: nothing to ask.
+[ "$main" != "${CIDA_ITEM_BASE_COMMIT:-}" ] || exit 1
 keep_repo || exit 2
 ref=refs/cida-probe/$$
 git -C "$KEEP" fetch -q "$url" "+refs/heads/main:$ref" || exit 2
