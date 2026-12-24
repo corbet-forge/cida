@@ -1405,10 +1405,12 @@ pub fn resolve_peak(request: &Request, settings: &Settings, state: &peaks::Peaks
         return PeakSource::Default(settings.default_peak_mib.saturating_mul(1024));
     }
     // A class nobody has seen is not assumed far above what anything on record ever needed: a
-    // too large assumption keeps it, and whoever waits behind it, out for nothing.
+    // too large assumption keeps it, and whoever waits behind it, out for nothing. The record
+    // lowers the assumption no further than the default: a few small runs say nothing about it.
     let assumed = settings.unmeasured_peak_mib.saturating_mul(1024);
+    let least = assumed.min(settings.default_peak_mib.saturating_mul(1024));
     PeakSource::Unmeasured(match state.largest_kib(settings) {
-        Some(largest) => assumed.min(largest.saturating_add(largest / 4)),
+        Some(largest) => assumed.min(largest.saturating_add(largest / 4)).max(least),
         None => assumed,
     })
 }
@@ -4481,19 +4483,26 @@ mod tests {
         let assumed = |json: &str, s: &Settings| {
             resolve_peak(&r, s, &peaks::Peaks::parse(json).expect("parse")).kib()
         };
-        // Small peaks only, the largest one in a repository's own record: that one times 1.25.
-        let small = r#"{"classes": {"a": {"peaks_kib": [409600, 716800], "updated": ""}},
-            "repo_classes": {"o/r": {"b": {"peaks_kib": [1048576], "updated": ""}}}}"#;
-        assert_eq!(assumed(small, &s), 1_310_720);
+        // The largest peak, here one in a repository's own record, times 1.25.
+        let record = r#"{"classes": {"a": {"peaks_kib": [409600], "updated": ""}},
+            "repo_classes": {"o/r": {"b": {"peaks_kib": [4194304], "updated": ""}}}}"#;
+        assert_eq!(assumed(record, &s), 5_242_880);
+        // Small runs alone say nothing about a class nobody has seen: never below the default.
+        let small = r#"{"classes": {"a": {"peaks_kib": [409600, 716800], "updated": ""}}}"#;
+        assert_eq!(assumed(small, &s), 3072 * 1024);
         // Nothing on record, or a record above the assumption: the assumption.
         assert_eq!(assumed(r#"{"classes": {}}"#, &s), 8192 * 1024);
         let large = r#"{"classes": {"a": {"peaks_kib": [31457280], "updated": ""}}}"#;
         assert_eq!(assumed(large, &s), 8192 * 1024);
         // A figure the machine cannot hold is no measurement.
         let mut small_machine = s.clone();
-        small_machine.mem_total_kib = Some(2_000_000);
-        let wrong = r#"{"classes": {"a": {"peaks_kib": [31457280, 1048576], "updated": ""}}}"#;
-        assert_eq!(assumed(wrong, &small_machine), 1_310_720);
+        small_machine.mem_total_kib = Some(6_000_000);
+        let wrong = r#"{"classes": {"a": {"peaks_kib": [31457280, 4194304], "updated": ""}}}"#;
+        assert_eq!(assumed(wrong, &small_machine), 5_242_880);
+        // An assumption configured below the default stays what it was set to.
+        let mut low = s.clone();
+        low.unmeasured_peak_mib = 1024;
+        assert_eq!(assumed(small, &low), 1024 * 1024);
     }
 
     #[test]
