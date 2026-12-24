@@ -1404,7 +1404,13 @@ pub fn resolve_peak(request: &Request, settings: &Settings, state: &peaks::Peaks
     if state.classes.contains_key(&request.class) {
         return PeakSource::Default(settings.default_peak_mib.saturating_mul(1024));
     }
-    PeakSource::Unmeasured(settings.unmeasured_peak_mib.saturating_mul(1024))
+    // A class nobody has seen is not assumed far above what anything on record ever needed: a
+    // too large assumption keeps it, and whoever waits behind it, out for nothing.
+    let assumed = settings.unmeasured_peak_mib.saturating_mul(1024);
+    PeakSource::Unmeasured(match state.largest_kib(settings) {
+        Some(largest) => assumed.min(largest.saturating_add(largest / 4)),
+        None => assumed,
+    })
 }
 
 /// The state directory: `--state-dir`, else `$CIDA_ADMIT_STATE`, else
@@ -4462,8 +4468,32 @@ mod tests {
         r.class = "stranger".to_string();
         assert_eq!(
             resolve_peak(&r, &s, &state),
-            PeakSource::Unmeasured(8192 * 1024)
+            PeakSource::Unmeasured(3145728 * 5 / 4)
         );
+    }
+
+    #[test]
+    fn unknown_class_is_assumed_at_no_more_than_the_record_shows() {
+        let s = settings();
+        let mut r = request(1);
+        r.class = "stranger".to_string();
+        r.peak_mib = None;
+        let assumed = |json: &str, s: &Settings| {
+            resolve_peak(&r, s, &peaks::Peaks::parse(json).expect("parse")).kib()
+        };
+        // Small peaks only, the largest one in a repository's own record: that one times 1.25.
+        let small = r#"{"classes": {"a": {"peaks_kib": [409600, 716800], "updated": ""}},
+            "repo_classes": {"o/r": {"b": {"peaks_kib": [1048576], "updated": ""}}}}"#;
+        assert_eq!(assumed(small, &s), 1_310_720);
+        // Nothing on record, or a record above the assumption: the assumption.
+        assert_eq!(assumed(r#"{"classes": {}}"#, &s), 8192 * 1024);
+        let large = r#"{"classes": {"a": {"peaks_kib": [31457280], "updated": ""}}}"#;
+        assert_eq!(assumed(large, &s), 8192 * 1024);
+        // A figure the machine cannot hold is no measurement.
+        let mut small_machine = s.clone();
+        small_machine.mem_total_kib = Some(2_000_000);
+        let wrong = r#"{"classes": {"a": {"peaks_kib": [31457280, 1048576], "updated": ""}}}"#;
+        assert_eq!(assumed(wrong, &small_machine), 1_310_720);
     }
 
     #[test]
@@ -5549,7 +5579,7 @@ mod tests {
         r.class = "stranger".to_string();
         assert_eq!(
             resolve_peak(&r, &s, &state),
-            PeakSource::Unmeasured(8192 * 1024)
+            PeakSource::Unmeasured(3145728 * 5 / 4)
         );
     }
 

@@ -148,6 +148,17 @@ impl Peaks {
         Some((largest, possible.len()))
     }
 
+    /// The largest peak recorded for any class of any repository, without margin, that the
+    /// machine can hold. `None` when the record holds none.
+    pub fn largest_kib(&self, settings: &Settings) -> Option<u64> {
+        self.classes
+            .values()
+            .chain(self.repo_classes.values().flat_map(|m| m.values()))
+            .flat_map(|entry| entry.peaks_kib.iter().copied())
+            .filter(|kib| *kib > 0 && settings.mem_total_kib.is_none_or(|total| *kib <= total))
+            .max()
+    }
+
     pub fn measured(&self, class: &str, settings: &Settings) -> Option<(u64, usize)> {
         let entry = self.classes.get(class)?;
         Self::measured_entry(entry, settings)

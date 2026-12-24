@@ -164,7 +164,7 @@ yet — data a host sets once, so starting values can be tuned without a rebuild
 | `pressure_full_gate` | `--pressure-full-gate` | `CIDA_ADMIT_PRESSURE_FULL_GATE` | 1.0 | PSI `full` `avg10` (percent of time all runnable tasks stalled on memory): the one PSI-full gate, read by all three: admission refuses as `swapin` at or above it together with swap-ins at or above `swapin_gate_per_s`; the guard pauses on sustained swap at or above it and resumes a paused scope below it; `cida status` reports `swap_active` at or above it. Start value, to be tuned. |
 | `refault_window_ms` | `--refault-window-ms` | `CIDA_ADMIT_REFAULT_WINDOW_MS` | 1000 | The time between the two reads of the refault counter; one second makes the rate a per-second reading. **Deprecated as a gate** (still parsed, and still controls the probe window for rate computation); admission no longer reads it as a threshold. |
 | `default_peak_mib` | `--default-peak-mib` | `CIDA_ADMIT_DEFAULT_PEAK_MIB` | 3072 | Peak of a known class when no measurement exists yet: the hand rule's 3 GiB per builder. |
-| `unmeasured_peak_mib` | `--unmeasured-peak-mib` | `CIDA_ADMIT_UNMEASURED_PEAK_MIB` | 8192 | Peak assumed for a class with neither a measurement nor `--peak-mib`; such a class is only ever admitted alone (one start). |
+| `unmeasured_peak_mib` | `--unmeasured-peak-mib` | `CIDA_ADMIT_UNMEASURED_PEAK_MIB` | 8192 | Peak assumed for a class with neither a measurement nor `--peak-mib`, but never more than 1.25 times the largest peak on record for any class; such a class is only ever admitted alone (one start). |
 | `peak_margin_percent` | `--peak-margin-percent` | `CIDA_ADMIT_PEAK_MARGIN_PERCENT` | 120 | A measured peak is multiplied by this before it is used; a later run can be larger than the earlier ones. |
 | `peak_window` | `--peak-window` | `CIDA_ADMIT_PEAK_WINDOW` | 10 | The measured peak of a class is the largest of its last N recorded runs. |
 | `reservation_ttl_s` | `--reservation-ttl-s` | `CIDA_ADMIT_RESERVATION_TTL_S` | 300 | How long, in seconds, a pending reservation (admitted, scope not yet armed) counts its full peak against the budget. It only cleans up a start that never armed; arming replaces this timer with the growth window. Older than this it is dropped. |
@@ -899,7 +899,8 @@ An operator needs four commands to run and observe the factory:
 
 Heavy `nix` invocations can also be booked through the same admission gate via `cida nix -- <args...>`
 (or by placing a symlink named `nix` pointing to `cida` on `PATH`; `nix_check_mib` = 30720,
-`nix_build_mib` = 4096, re-entry guarded by `CID_NIX_BOOKED=1`).
+`nix_build_mib` = 4096; once a peak is recorded for the class, the largest recorded one with its margin is booked
+instead; re-entry guarded by `CID_NIX_BOOKED=1`).
 
 ## Executors
 

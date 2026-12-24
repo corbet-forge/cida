@@ -389,6 +389,40 @@ fn shim_mode_propagates_exit_code_and_missing_real_nix_is_127() {
 }
 
 #[test]
+fn cida_nix_books_what_its_class_needed_once_it_is_recorded() {
+    let w = World::new("recorded", BIG);
+    let bin = env!("CARGO_BIN_EXE_cida");
+    let booked = |args: &[&str]| {
+        let out = std::process::Command::new(bin)
+            .args(["nix", "--dry-run", "--real-nix"])
+            .arg(&w.fixture)
+            .arg("--proc-root")
+            .arg(&w.proc)
+            .arg("--cgroup-root")
+            .arg(&w.cgroup)
+            .arg("--state-dir")
+            .arg(&w.state)
+            .arg("--")
+            .args(args)
+            .output()
+            .expect("run cida nix --dry-run");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let status = std::process::Command::new(bin)
+        .args(["admit", "record", "--class", "nix-flake-check"])
+        .args(["--peak-mib", "1000", "--state-dir"])
+        .arg(&w.state)
+        .status()
+        .expect("record");
+    assert!(status.success());
+    // The record with its margin of 20 %; the class without a record keeps the configured figure.
+    let check = booked(&["flake", "check"]);
+    assert!(check.contains("mib=1200"), "{check}");
+    let build = booked(&["build"]);
+    assert!(build.contains("mib=4096"), "{build}");
+}
+
+#[test]
 fn cida_nix_settings_env_and_flags_resize_the_booking() {
     let w = World::new("sizes", BIG);
     let bin = env!("CARGO_BIN_EXE_cida");

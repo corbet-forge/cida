@@ -605,7 +605,10 @@ fn smaller_requests_pass_a_waiter_that_does_not_fit_but_not_without_end() {
     }
     let out = world.run("b", 1024, &[], "true").output().expect("run");
     assert_eq!(out.status.code(), Some(3), "the ninth: {out:?}");
+    assert_eq!(world.started(), ["first"], "the large one still waits");
+    // What ran has ended: the large one gets its turn, though smaller ones went past it.
     world.release("first");
+    until("big starts", || world.started().iter().any(|n| n == "big"));
     world.release("big");
     for child in [held, big] {
         assert!(child.wait_with_output().expect("wait").status.success());
