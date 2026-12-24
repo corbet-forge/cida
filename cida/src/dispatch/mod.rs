@@ -143,6 +143,12 @@ enum Watched {
     },
 }
 
+/// The question about main before one check.
+enum GreenAsk {
+    Asking(mpsc::Receiver<Option<String>>, Instant),
+    Answered(Option<String>),
+}
+
 /// Tells a check the commit of main it may replay onto.
 const GREEN_MAIN: &str = "CIDA_GREEN_MAIN";
 
@@ -202,6 +208,8 @@ pub struct Dispatcher {
     /// `CIDA_FORGE_TOKEN_CMD`: prints the forge token. Run for a landing, which gets the token on
     /// its stdin; no job sees the command or an environment with the token.
     forge_token_cmd: Option<String>,
+    /// Questions about main put for checks that have not started yet.
+    green_asks: BTreeMap<String, GreenAsk>,
     /// Stopping on purpose: nothing new starts.
     draining: bool,
     /// Optional external stop flag (e.g. signal handler or test harness).
@@ -257,6 +265,7 @@ impl Dispatcher {
             forge_token_cmd: std::env::var(FORGE_TOKEN_CMD)
                 .ok()
                 .filter(|t| !t.is_empty()),
+            green_asks: BTreeMap::new(),
             draining: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -295,6 +304,12 @@ impl Dispatcher {
         // The lock sits beside the ledger: one dispatcher per ledger, whatever its state dir.
         let _instance_lock = acquire_dispatch_lock(&self.opts.ledger_dir)?;
         let (tx, rx) = mpsc::channel::<JobCompletion>();
+        let check = self.opts.config.executor_for(ItemKind::Check);
+        if check.is_some_and(|exec| exec.green_main.is_none()) {
+            eprintln!(
+                "cida run: executors.check has no green_main: no check replays a moved main early"
+            );
+        }
 
         while !self.check_ledger()? {
             thread::sleep(Duration::from_millis(100));
@@ -797,6 +812,10 @@ impl Dispatcher {
         peak_settings.peak_window = self.opts.config.defaults.peak_window;
         peak_settings.peak_margin_percent = self.opts.config.defaults.peak_margin_percent;
 
+        self.green_asks.retain(|id, _| {
+            let item = state.items.get(id);
+            item.is_some_and(|item| item.state == ItemState::Ready)
+        });
         for item in ready_items {
             if self.active_jobs.contains_key(&item.id) {
                 continue;
@@ -990,6 +1009,21 @@ impl Dispatcher {
                     swapin_mib_per_s: reading.swapin_mib_per_s,
                     next_wakeup_epoch: next_wakeup,
                 });
+                still_held.insert(item.id.clone());
+                continue;
+            }
+
+            // Nothing is reserved while main is asked about.
+            if item.kind == ItemKind::Check && !self.green_main_answered(&item, &exec, &state) {
+                let waiting_on = "the answer whether main is green".to_string();
+                self.hold_without_start(
+                    &item,
+                    &reading_res,
+                    "asking_main",
+                    waiting_on,
+                    now,
+                    next_wakeup,
+                );
                 still_held.insert(item.id.clone());
                 continue;
             }
@@ -1308,19 +1342,53 @@ impl Dispatcher {
         });
     }
 
-    /// Asked before a check that may replay: the commit of main that can be built on now. A
-    /// main that is red, or whose state nobody here knows, gives none.
-    fn green_main(&self, exec: &KindExecutor, env: &[(String, String)]) -> Option<String> {
-        let argv = exec.green_main.as_ref()?;
-        let may = env
-            .iter()
-            .any(|(k, v)| k == "CIDA_ITEM_MAY_REWRITE" && v == "1");
-        if !may {
-            return None;
-        }
-        let token = self.forge_token_cmd.as_deref().and_then(forge_token);
+    /// Asks, beside the loop, for the commit of main a check may replay onto. False while the
+    /// answer is not there: the check waits and everything else goes on. After the time of a
+    /// question without an answer it starts without one.
+    fn green_main_answered(
+        &mut self,
+        item: &WorkItem,
+        exec: &KindExecutor,
+        state: &crate::ledger::store::LedgerState,
+    ) -> bool {
+        let Some(argv) = exec.green_main.clone() else {
+            return true;
+        };
         let timeout = Duration::from_secs(self.opts.config.defaults.probe_timeout_secs);
-        probe::line(argv, env, token.as_deref(), timeout)
+        match self.green_asks.get(&item.id) {
+            Some(GreenAsk::Answered(_)) => return true,
+            Some(GreenAsk::Asking(answer, since)) => {
+                let main = match answer.try_recv() {
+                    Ok(main) => main,
+                    Err(mpsc::TryRecvError::Empty) if since.elapsed() < timeout => return false,
+                    Err(_) => None,
+                };
+                self.green_asks
+                    .insert(item.id.clone(), GreenAsk::Answered(main));
+                return true;
+            }
+            None => {}
+        }
+        let slice = item.slice_id.as_deref().and_then(|id| state.items.get(id));
+        let unused = self.opts.state_dir.join("results").join("probe");
+        let env: Vec<(String, String)> = item_env_vars(item, slice, &unused, &self.opts.ledger_dir)
+            .into_iter()
+            .collect();
+        if !env
+            .iter()
+            .any(|(k, v)| k == "CIDA_ITEM_MAY_REWRITE" && v == "1")
+        {
+            return true;
+        }
+        let token_cmd = self.forge_token_cmd.clone();
+        let (answered, answer) = mpsc::channel();
+        thread::spawn(move || {
+            let token = token_cmd.as_deref().and_then(forge_token);
+            let _ = answered.send(probe::line(&argv, &env, token.as_deref(), timeout));
+        });
+        self.green_asks
+            .insert(item.id.clone(), GreenAsk::Asking(answer, Instant::now()));
+        false
     }
 
     fn landed_before_start(&self, item: &WorkItem, exec: &KindExecutor) -> Option<probe::Answer> {
@@ -1595,7 +1663,7 @@ impl Dispatcher {
         }
         // Only the engine says which main may be built on; the job gets no token to ask with.
         cmd.env_remove(GREEN_MAIN);
-        if let Some(main) = self.green_main(exec, &env_vars) {
+        if let Some(GreenAsk::Answered(Some(main))) = self.green_asks.remove(&item.id) {
             cmd.env(GREEN_MAIN, main);
         }
         for (k, v) in env_vars {

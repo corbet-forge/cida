@@ -647,6 +647,57 @@ fn a_moved_main_that_is_not_known_green_is_not_replayed_onto() {
     }
 }
 
+/// The question about main is put beside the dispatch loop, which goes on while it is open.
+#[test]
+fn the_dispatcher_goes_on_while_main_is_asked_about() {
+    let mut rig = Rig::new("slow-main");
+    let mover = rig.root.join("mover");
+    let asked = rig.root.join("asked");
+    let beat = rig.root.join("state/heartbeat.json");
+    rig.set(
+        "STANDIN_VERDICT",
+        &format!(
+            "git clone -q '{f}' '{c}' >&2 && cd '{c}' && echo other > other.txt && \
+             git add other.txt && git commit -qm 'somebody else' >&2 && \
+             git push -q origin HEAD:main >&2; echo LAND",
+            f = rig.forge().display(),
+            c = mover.display()
+        ),
+    );
+    rig.env.push((
+        "CIDA_MAIN_CI_CMD",
+        format!(
+            "[ -e '{a}' ] || {{ b=$(cat '{h}'); sleep 3; \
+             if [ \"$b\" = \"$(cat '{h}')\" ]; then echo stood; else echo went on; fi > '{a}'; }}",
+            a = asked.display(),
+            h = beat.display()
+        ),
+    ));
+    let slice = rig.add_slice();
+    rig.run();
+
+    rig.assert_landed(&slice);
+    assert_eq!(fs::read_to_string(asked).expect("asked"), "went on\n");
+    let checks = rig.outcomes(ItemKind::Check);
+    assert!(
+        matches!(&checks[..], [Outcome::Replayed { .. }, Outcome::Green]),
+        "{checks:?}"
+    );
+}
+
+/// An executors file that names no `green_main` is told so when the dispatcher starts.
+#[test]
+fn a_check_without_green_main_is_said_at_the_start() {
+    let rig = Rig::new("no-green-main");
+    let mut child = rig.spawn_edited(
+        "green_main = [\"bash\", \"{config_dir}/main-green.sh\"]\n",
+        "",
+    );
+    assert!(child.wait().expect("wait").success(), "{}", rig.run_log());
+    let said = rig.run_log();
+    assert_eq!(said.matches("has no green_main").count(), 1, "{said}");
+}
+
 #[test]
 fn a_file_system_fault_in_a_check_is_not_a_red() {
     for (name, faults) in [("io-once", 1), ("io-twice", 9)] {

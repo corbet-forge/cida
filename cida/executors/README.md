@@ -89,7 +89,9 @@ A check looks at main first: where main has moved since the review, the change i
 described below and `check.sh` reports `replayed` instead of checking the old base, so the check
 runs once, on what will land. It does so only onto a main the landing would take: before the check
 the dispatcher runs `main-green.sh` (`green_main` in the executors file), which asks as the
-landing does, and hands the commit to the check as `CIDA_GREEN_MAIN`. A check gets no token. Where
+landing does, beside its loop, and hands the commit to the check as `CIDA_GREEN_MAIN`. A check gets
+no token. An executors file without `green_main` replays nothing early, which `cida run` says when
+it starts. Where
 main is red, its state is not known, or the change cannot be replayed, the reviewed commit is
 checked as it is.
 
