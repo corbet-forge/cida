@@ -143,6 +143,9 @@ enum Watched {
     },
 }
 
+/// Tells a check the commit of main it may replay onto.
+const GREEN_MAIN: &str = "CIDA_GREEN_MAIN";
+
 /// The token itself, which `cida run` refuses to start with, and the command that prints it.
 pub const FORGE_TOKEN: &str = "CIDA_FORGE_TOKEN";
 pub const FORGE_TOKEN_CMD: &str = "CIDA_FORGE_TOKEN_CMD";
@@ -1305,6 +1308,19 @@ impl Dispatcher {
         });
     }
 
+    /// Asked before a check that may replay: the commit of main that can be built on now. A
+    /// main that is red, or whose state nobody here knows, gives none.
+    fn green_main(&self, exec: &KindExecutor, env: &BTreeMap<String, String>) -> Option<String> {
+        let argv = exec.green_main.as_ref()?;
+        if env.get("CIDA_ITEM_MAY_REWRITE").map(String::as_str) != Some("1") {
+            return None;
+        }
+        let token = self.forge_token_cmd.as_deref().and_then(forge_token);
+        let env: Vec<(String, String)> = env.clone().into_iter().collect();
+        let timeout = Duration::from_secs(self.opts.config.defaults.probe_timeout_secs);
+        probe::line(argv, &env, token.as_deref(), timeout)
+    }
+
     fn landed_before_start(&self, item: &WorkItem, exec: &KindExecutor) -> Option<probe::Answer> {
         let landed = exec.landed.as_ref()?;
         (item.kind == ItemKind::Landing).then(|| self.ask(landed, item, &[]))
@@ -1574,6 +1590,11 @@ impl Dispatcher {
             .and_then(forge_token);
         if token.is_some() {
             cmd.env("CIDA_FORGE_TOKEN_STDIN", "1");
+        }
+        // Only the engine says which main may be built on; the job gets no token to ask with.
+        cmd.env_remove(GREEN_MAIN);
+        if let Some(main) = self.green_main(exec, &env_vars) {
+            cmd.env(GREEN_MAIN, main);
         }
         for (k, v) in env_vars {
             cmd.env(k, v);

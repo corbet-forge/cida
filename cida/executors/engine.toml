@@ -13,6 +13,8 @@ lease_renew_secs = 20
 [executors.check]
 zones = ["public", "private"]
 command = ["bash", "{config_dir}/check.sh"]
+# Asked before a check: the commit of main it may replay onto. No answer, no early replay.
+green_main = ["bash", "{config_dir}/main-green.sh"]
 timeout_secs = 3600
 allowance_mib = 2048
 

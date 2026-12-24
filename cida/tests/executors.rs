@@ -613,10 +613,17 @@ fn a_file_system_fault_in_a_check_is_not_a_red() {
     for (name, faults) in [("io-once", 1), ("io-twice", 9)] {
         let mut rig = Rig::new(name);
         let runs = rig.root.join("runs");
+        let account = rig.root.join("account-cargo");
+        fs::create_dir_all(&account).expect("mkdir");
+        write(&account.join("config.toml"), "# the account's own\n");
+        rig.env.push(("CARGO_HOME", account.display().to_string()));
+        // Each run also writes down what of cargo it was given, with its own folder left out.
         rig.set(
             "CIDA_CHECK_CMD",
             &format!(
-                "echo x >> '{r}'; [ $(wc -l < '{r}') -gt {faults} ] || \
+                "echo x >> '{r}'; n=$(wc -l < '{r}'); \
+                 {{ env | grep '^CARGO' | sort; cat \"$CARGO_HOME/config.toml\"; }} | \
+                 sed 's#/check/[^/]*/#/check/X/#g' > '{r}'.$n; [ $n -gt {faults} ] || \
                  {{ echo 'cat: x: Input/output error'; exit 1; }}",
                 r = runs.display()
             ),
@@ -625,6 +632,13 @@ fn a_file_system_fault_in_a_check_is_not_a_red() {
         rig.run();
 
         assert_eq!(fs::read_to_string(&runs).unwrap(), "x\nx\n", "{name}");
+        let given = |n: u8| fs::read_to_string(rig.root.join(format!("runs.{n}"))).unwrap();
+        assert!(given(1).contains("# the account's own"), "{}", given(1));
+        assert_eq!(
+            given(1),
+            given(2),
+            "{name}: the repeat got another cargo setup"
+        );
         assert_eq!(rig.items(ItemKind::Attempt).len(), 1, "{name}: repaired");
         if faults == 1 {
             rig.assert_landed(&slice);

@@ -78,8 +78,8 @@ on exactly that commit while it is red. `CIDA_FORGE_API_URL` names the forge's o
 `CIDA_FORGE_URL` is only a pointer to it.
 
 The token never is in an environment: `cida run` refuses `CIDA_FORGE_TOKEN` and takes
-`CIDA_FORGE_TOKEN_CMD`, a command that prints it, runs it for a landing and hands the token over on
-stdin. It is no wall against code a check runs: that can run the same command, `git credential
+`CIDA_FORGE_TOKEN_CMD`, a command that prints it, runs it for a landing and for `main-green.sh`
+and hands the token over on stdin. It is no wall against code a check runs: that can run the same command, `git credential
 fill` and whatever else the account can.
 
 What it publishes is the reviewed range and nothing below it: main must hold the range's
@@ -87,8 +87,11 @@ base already.
 
 A check looks at main first: where main has moved since the review, the change is replayed as
 described below and `check.sh` reports `replayed` instead of checking the old base, so the check
-runs once, on what will land. Where it cannot be replayed, the reviewed commit is checked as it
-is.
+runs once, on what will land. It does so only onto a main the landing would take: before the check
+the dispatcher runs `main-green.sh` (`green_main` in the executors file), which asks as the
+landing does, and hands the commit to the check as `CIDA_GREEN_MAIN`. A check gets no token. Where
+main is red, its state is not known, or the change cannot be replayed, the reviewed commit is
+checked as it is.
 
 When main moved and no longer is part of the checked commit, `landing.sh` publishes nothing. For
 commits of our own workers (`CIDA_ITEM_MAY_REWRITE=1`) without a merge among them it rebases them

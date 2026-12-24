@@ -158,6 +158,12 @@ pub struct KindExecutor {
     /// attempt is recorded as passed (exit 0 kept).
     #[serde(default)]
     pub kept: Option<Vec<String>>,
+    /// Check only: asks, before the check starts, for the commit of main that may be built on
+    /// now (exit 0 and the full id on stdout). The check gets the answer as `CIDA_GREEN_MAIN`;
+    /// it gets none where this is not set or gives no answer. Gets the forge token on stdin,
+    /// as a landing does.
+    #[serde(default)]
+    pub green_main: Option<Vec<String>>,
 }
 
 /// The word in `zones` for an item no slice gives a zone to.
@@ -289,7 +295,12 @@ impl ExecutorConfig {
             .to_string_lossy()
             .into_owned();
         for exec in cfg.executors.values_mut() {
-            let probes = exec.landed.iter_mut().chain(exec.kept.iter_mut()).flatten();
+            let probes = exec
+                .landed
+                .iter_mut()
+                .chain(exec.kept.iter_mut())
+                .chain(exec.green_main.iter_mut())
+                .flatten();
             for arg in exec.command.iter_mut().chain(probes) {
                 if arg.contains("{config_dir}") {
                     *arg = arg.replace("{config_dir}", &dir);

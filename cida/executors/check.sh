@@ -45,6 +45,9 @@ if [ "${CIDA_ITEM_MAY_REWRITE:-0}" = 1 ] && [ -n "$base" ] && [ "$base" != EMPTY
   fi
 fi
 
+# What the repeat after a file system fault starts with: what this run started with.
+first_env=(${CARGO_HOME+"CARGO_HOME=$CARGO_HOME"} ${CARGO_TARGET_DIR+"CARGO_TARGET_DIR=$CARGO_TARGET_DIR"})
+
 # The tested code can write into its cargo home and build output, so each check has new ones, which
 # go with it. The account's cargo configuration is copied, not shared. A file it includes by a
 # relative path is named by its full one in the copy: from the new home it would not be found.
@@ -89,7 +92,8 @@ if grep -qE 'Input/output error|\(os error 5\)' "$log"; then
   [ -z "$repeated" ] || result outcome held reason "file system fault (Input/output error) in two checks in a row, see $log"
   echo "file system fault (Input/output error): the check is repeated" >> "$log"
   remove_tree "$dir"
-  CIDA_CHECK_AGAIN=1 exec bash "${BASH_SOURCE[0]}"
+  unset CARGO_HOME CARGO_TARGET_DIR
+  exec env "${first_env[@]}" CIDA_CHECK_AGAIN=1 bash "${BASH_SOURCE[0]}"
 fi
 [ "$rc" -le 1 ] || [ -z "$runner" ] || transport "the declared checks could not run (exit $rc), see $log"
 result outcome red log "$log" suite "$suite"
