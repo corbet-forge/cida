@@ -726,6 +726,71 @@ fn a_stopped_dispatcher_leaves_a_long_job_to_the_next_one() {
     // the review still sleeps
     h.kill_jobs();
 }
+/// A lost terminal stops the dispatcher as TERM does: the job is waited for, nothing new starts.
+#[test]
+fn a_lost_terminal_waits_for_the_running_job() {
+    let h = H::new("hangup");
+    h.slice("o/r");
+    let build = format!("{FULL}{PASS}");
+    let c = h.cfg("", &[("attempt", &build, 30), ("review", LAND, 30)]);
+    let mut d = h.bin(&c, 4000);
+    h.wait("built");
+    assert!(Command::new("kill")
+        .arg("-HUP")
+        .arg(d.id().to_string())
+        .status()
+        .unwrap()
+        .success());
+    let ended = d.wait().unwrap();
+    assert!(ended.success(), "{ended:?}");
+    assert_eq!((h.n("built"), h.n("runs-review")), (2, 0));
+    let state = h.l().snapshot().unwrap();
+    assert!(state
+        .items
+        .values()
+        .any(|i| matches!(i.outcome, Some(Outcome::Passed { .. }))));
+}
+
+/// Started to outlive its terminal (`nohup`), it does.
+#[test]
+fn a_dispatcher_that_ignores_hangups_goes_on() {
+    let h = H::new("nohup");
+    h.slice("o/r");
+    let build = format!("{FULL}{PASS}");
+    let c = h.cfg("", &[("attempt", &build, 30), ("review", LAND, 30)]);
+    let mut d = Command::new("bash")
+        .args(["-c", "trap '' HUP; exec \"$@\"", "bash"])
+        .args([
+            env!("CARGO_BIN_EXE_cida"),
+            "run",
+            "--no-systemd",
+            "--until-idle",
+        ])
+        .arg("--executors")
+        .arg(&c)
+        .arg("--ledger-dir")
+        .arg(h.p("ledger"))
+        .arg("--state-dir")
+        .arg(h.p("state"))
+        .arg("--proc-root")
+        .arg(h.p("proc"))
+        .arg("--cgroup-root")
+        .arg(h.p("cg"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    h.wait("built");
+    assert!(Command::new("kill")
+        .arg("-HUP")
+        .arg(d.id().to_string())
+        .status()
+        .unwrap()
+        .success());
+    assert!(d.wait().unwrap().success());
+    assert_eq!(h.n("runs-review"), 1, "it stopped for the hangup");
+}
+
 #[test]
 fn an_adopted_job_keeps_its_time_limit() {
     let h = H::new("adopt-timeout");

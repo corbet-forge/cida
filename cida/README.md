@@ -809,8 +809,8 @@ and starts every ready item that fits until none fits:
   the same repository run side by side.
 - **Several slices of one repository**: a slice names what it changes (`add-slice --path`); while
   one is being worked, another with an overlapping path is not started. A slice without a path
-  waits for nobody. When main moved under a reviewed change of our own builder, the landing
-  replays its commits on it without a worker: the unchanged change keeps its verdict and is
+  waits for nobody. When main moved under a reviewed change of our own builder, the check
+  (before it runs) or the landing replays its commits on it without a worker: the unchanged change keeps its verdict and is
   checked again, a changed one is reviewed again, a conflict goes to a builder and counts as a
   repair round. From the replay until that slice has landed, or is held, no other landing of the
   repository runs. Commits that are not our builder's are never rewritten: one taken by
@@ -822,8 +822,10 @@ and starts every ready item that fits until none fits:
   inside a job. Code a worker runs as the same account can still call the ledger without the
   job's environment: only a sandbox around it closes that.
 - **Restarts**: running jobs are journalled beside the ledger (`jobs/`) and adopted by the next
-  dispatcher, so none is started twice. SIGTERM or SIGINT starts nothing new, waits
-  `stop_wait_secs` (30) and leaves the rest running. One dispatcher per ledger (`dispatch.lock`).
+  dispatcher, so none is started twice. SIGTERM, SIGINT or SIGHUP (the latter unless it was
+  started with it ignored, as `nohup` does) starts nothing new, waits `stop_wait_secs` (30) and
+  leaves the rest running. One dispatcher per ledger (`dispatch.lock`). For an order run by hand,
+  `--until-idle` ends the run once nothing is left to do.
 - **Hold**: a running job finishes and its result is recorded; nothing new starts. `ledger hold`
   names what still runs.
 - **Abandon**: builds, reviews and checks that run are ended first, with their whole process

@@ -201,9 +201,12 @@ pub fn run_main(args: &[String]) -> i32 {
         return 2;
     }
     let mut dispatcher = Dispatcher::new(opts);
-    // A stop on purpose: nothing new starts, running jobs are waited for and then left to the
-    // next dispatcher.
-    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+    // A stop on purpose, or a terminal that is gone: nothing new starts, running jobs are waited
+    // for and then left to the next dispatcher. Who was started to outlive its terminal (nohup)
+    // still does.
+    let hup = (!hup_ignored()).then_some(signal_hook::consts::SIGHUP);
+    let stops = [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT];
+    for signal in stops.into_iter().chain(hup) {
         if let Err(e) = signal_hook::flag::register(signal, dispatcher.stop_handle()) {
             eprintln!("cida run: cannot handle signal {signal}: {e}");
             return 1;
@@ -228,4 +231,15 @@ pub fn run_main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Whether this process was started with SIGHUP ignored: bit 1 of the mask in its status.
+fn hup_ignored() -> bool {
+    std::fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigIgn:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .is_some_and(|mask| mask & 1 != 0)
+    })
 }
