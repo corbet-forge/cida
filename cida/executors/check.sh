@@ -11,6 +11,9 @@ here=$(dirname "${BASH_SOURCE[0]}")
 . "$here/common.sh"
 
 commit=${CIDA_ITEM_COMMIT_ID:?}
+# Set for the one repeat after a file system fault; the tested code must not see it.
+repeated=${CIDA_CHECK_AGAIN:-}
+unset CIDA_CHECK_AGAIN
 mkdir -p "$WORK_ROOT/check"
 dir=$(mktemp -d "$WORK_ROOT/check/$ID.XXXXXX")
 log=$LOGS/$(basename "$dir").check.log
@@ -61,6 +64,7 @@ if [ -f "$account_cargo/config.toml" ]; then
 fi
 
 rc=0
+runner=
 if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
   git -C "$dir/repo" cat-file -e "$commit:.ci/jobs.json" 2> /dev/null; then
   # Declared checks are never replaced by a command of ours.
@@ -72,7 +76,6 @@ if git -C "$dir/repo" cat-file -e "$commit:.ci/ccid.toml" 2> /dev/null ||
   runner_path=$PATH
   grep -q '/cida-admit-[^/]*\.scope' /proc/self/cgroup && runner_path=$here/in-job-scope:$PATH
   PATH=$runner_path RUNNER_SUITE_REPO=$REPO "$runner" "$dir/repo" "$commit" >> "$log" 2>&1 < /dev/null || rc=$?
-  [ "$rc" -le 1 ] || transport "the declared checks could not run (exit $rc), see $log"
 else
   command=${CIDA_CHECK_CMD:-cargo test}
   suite="no CI declared; ran $command"
@@ -80,4 +83,13 @@ else
 fi
 echo "check exited $rc ($suite)" >> "$log"
 [ "$rc" -eq 0 ] && result outcome green suite "$suite"
+# A fault of the file system says nothing about the commit: the check is repeated once, on a new
+# checkout, and after a second one it waits for a person.
+if grep -qE 'Input/output error|\(os error 5\)' "$log"; then
+  [ -z "$repeated" ] || result outcome held reason "file system fault (Input/output error) in two checks in a row, see $log"
+  echo "file system fault (Input/output error): the check is repeated" >> "$log"
+  remove_tree "$dir"
+  CIDA_CHECK_AGAIN=1 exec bash "${BASH_SOURCE[0]}"
+fi
+[ "$rc" -le 1 ] || [ -z "$runner" ] || transport "the declared checks could not run (exit $rc), see $log"
 result outcome red log "$log" suite "$suite"

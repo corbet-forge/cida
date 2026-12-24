@@ -607,6 +607,36 @@ fn a_main_that_moved_before_the_check_is_replayed_first() {
     );
 }
 
+/// A read the file system fails is no verdict on the change: the check is repeated once.
+#[test]
+fn a_file_system_fault_in_a_check_is_not_a_red() {
+    for (name, faults) in [("io-once", 1), ("io-twice", 9)] {
+        let mut rig = Rig::new(name);
+        let runs = rig.root.join("runs");
+        rig.set(
+            "CIDA_CHECK_CMD",
+            &format!(
+                "echo x >> '{r}'; [ $(wc -l < '{r}') -gt {faults} ] || \
+                 {{ echo 'cat: x: Input/output error'; exit 1; }}",
+                r = runs.display()
+            ),
+        );
+        let slice = rig.add_slice();
+        rig.run();
+
+        assert_eq!(fs::read_to_string(&runs).unwrap(), "x\nx\n", "{name}");
+        assert_eq!(rig.items(ItemKind::Attempt).len(), 1, "{name}: repaired");
+        if faults == 1 {
+            rig.assert_landed(&slice);
+        } else {
+            let check = rig.items(ItemKind::Check).remove(0);
+            assert_eq!(check.state, ItemState::Held, "{check:?}");
+            let why = check.hold.expect("hold").reason;
+            assert!(why.starts_with("file system fault"), "{why}");
+        }
+    }
+}
+
 #[test]
 fn a_conflict_with_the_moved_main_goes_back_to_a_worker() {
     let mut rig = Rig::new("conflict");

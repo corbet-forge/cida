@@ -56,6 +56,10 @@ reporting a failure: the engine spaces retries.
 
 ## What is checked and when it lands
 
+A failed check whose log shows a fault of the file system (`Input/output error`) is no verdict:
+it is repeated once by itself, on a new checkout, and after a second one the check is held for a
+person with that reason.
+
 A commit with `.ci/ccid.toml` or `.ci/jobs.json` is checked by its declared jobs only; without
 the runner program the check does not run (retried, then held). The check's `suite` in the ledger
 says which of the two ran. Inside a job's scope, a scope the runner program starts with
