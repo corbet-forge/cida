@@ -801,6 +801,56 @@ asked.
 Both need `CIDA_FORGE_URL`; the kept commits are under `CIDA_WORK_ROOT`. Nobody else needs either:
 to the forge a commit is just pushed.
 
+## work: a workspace is opened and closed
+
+A workspace is `<root>/<name>/` with `src/` (a clone of main), `tmp/`, `target/` and a
+complete `work.json` (name, repository, owner, task, opened at, base commit); the root is
+`--root`, else `$CIDA_WORKSPACES`, else the state home. A name starts with a letter or
+digit and is not `closed.log`. `open` clones main into `<root>/.opening-<name>`, writes
+`work.json` (a relative repository path made absolute), renames the folder to `<name>` and
+prints the `src/` path; it refuses a name for which `<name>`, `.opening-<name>`,
+`.closing-<name>` or `.deleting-<name>` is there, and a failed open removes what it made.
+`close` (default: the workspace holding the current folder; `.` and a path below the
+workspace work) fetches main from the repository in `work.json` (the clone's remote
+settings play no part) and deletes only what it has proved to be there, judging again
+after renaming the folder to `.closing-<name>`; if that fails, the folder is renamed back.
+`tmp/`, `target/` and ignored files go with the workspace.
+
+No git command runs in a workspace before the folder and `src/` are real directories,
+`src/.git` is a real directory, git's top level is exactly `src/` and its common directory
+is `src/.git`, with the workspace as the ceiling for git; this holds for `close`,
+`--give-up` and `list`. The clone must be clean (ignored files do not count) and
+stash-free, and HEAD and every ref outside `refs/remotes/` must name a commit that is on
+`origin/main` (a tag on a file or a tree is passed over): as an ancestor, or by `git merge-tree` reproducing main's tree exactly
+(squash, rebase, merge; not for a tip that changes nothing since its merge base), or with
+every commit not on main marked `-` by `git cherry`, which never marks a merge. It stays
+open when the workspace folder holds anything besides `src/`, `tmp/`, `target/` and
+`work.json`, with linked worktrees (also a prunable one), with submodules (`.git/modules`
+or the folder of a tracked gitlink not empty) and with files hidden from `git status`
+(assume-unchanged, skip-worktree). Anything else stays open (exit 1, the open work named);
+every git question fails closed - a failed, timed-out or unreadable call means "not
+closed" and names the question. A fetch that cannot reach main exits 75. `--give-up
+<reason>` (non-empty) closes without those conditions. Deletion never crosses a mount
+(checked before anything is deleted) and never follows a symlink.
+
+There is no state beside the folders. `<root>/.lock` (never removed) is held only while a
+name in the root is made or renamed, and the call that closes a workspace holds a kernel
+lock on its folder, so no other call touches it. Close is: lock the folder, fetch main,
+judge, rename to `.closing-<name>`, judge again, rename to `.deleting-<name>`, delete,
+write one line to `<root>/closed.log` (time, name, repository, owner, tip, verdict).
+`--give-up` renames straight to `.deleting-<name>`, with no judgement. Every open and
+close looks once at leftovers, skipping a locked one: a `.deleting-*` folder is deleted
+unjudged; a `.closing-*` folder is judged again after a fetch - landed is deleted, and
+anything else, also a failed fetch, renames it back to `<name>`. An `.opening-<name>` left
+by a killed `open` is never removed by cida; `open` names its path.
+
+`list` prints one line per workspace (name, repository, owner, age, state), judged on the
+clone's own `origin/main`; the state is `landed`, `uncommitted changes`, `<n> commits not
+on main`, `stash`, one of the reasons above, or `unreadable:` with the reason. `remind`
+picks the owner's workspaces from `work.json` alone, takes the five oldest, and only then
+asks git, all within two seconds; a state not known by then is left out, it prints at most
+one line of at most 300 characters, and always exits 0.
+
 ## run (dispatcher loop)
 
 `cida run --executors <file.toml>` runs one self-regulating dispatch loop over the durable ledger

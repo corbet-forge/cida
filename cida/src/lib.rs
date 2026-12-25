@@ -7,6 +7,7 @@
 //! * [`ledger`]: `cida ledger` is the durable work-item ledger where every terminal outcome atomically creates its successor.
 //! * [`dispatch`]: `cida run` is the single self-regulating dispatcher loop driven by the memory admission rule and TOML executors.
 //! * [`order`]: the runner dispatcher's job order: a class for every waiting job, landing checks first, and the fair order within a class.
+//! * [`work`]: `cida work` opens a workspace (a clone with its own folders) and closes it, so none is forgotten.
 
 pub mod admit;
 pub mod config;
@@ -16,6 +17,7 @@ pub mod ledger;
 pub mod order;
 pub mod push;
 pub mod wait;
+pub mod work;
 pub mod worker;
 
 #[cfg(test)]
