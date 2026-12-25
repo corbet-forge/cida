@@ -20,24 +20,42 @@ pub(crate) const DELETING: &str = ".deleting-";
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct WorkJson {
     pub name: String,
-    pub repository: String,
     pub owner: String,
     pub task: String,
     pub opened_at: String,
     pub opened_at_epoch: i64,
+    pub clones: Vec<Source>,
+}
+
+/// One clone: `src/<dir>/`, and where it came from.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Source {
+    pub dir: String,
+    pub repository: String,
     pub base_commit: String,
 }
 
 /// The `work.json` of a folder, only when it is a plain file and complete.
-pub(crate) fn read_work_json(dir: &Path) -> Option<WorkJson> {
-    let file = dir.join("work.json");
+pub(crate) fn read_work_json(folder: &Path) -> Option<WorkJson> {
+    let file = folder.join("work.json");
     if !fs::symlink_metadata(&file).ok()?.is_file() {
         return None;
     }
     let work: WorkJson = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
-    let complete =
-        !work.repository.is_empty() && !work.owner.is_empty() && is_full_id(&work.base_commit);
-    complete.then_some(work)
+    let complete = |clone: &Source| {
+        valid_name(&clone.dir) && !clone.repository.is_empty() && is_full_id(&clone.base_commit)
+    };
+    (!work.owner.is_empty() && !work.clones.is_empty() && work.clones.iter().all(complete))
+        .then_some(work)
+}
+
+/// Replace `work.json` in one step.
+pub(crate) fn write_work_json(folder: &Path, work: &WorkJson) -> Result<(), String> {
+    let cannot = |e| format!("cannot write work.json: {e}");
+    let text = serde_json::to_string_pretty(work).map_err(|e| format!("work.json: {e}"))?;
+    let new = folder.join(".work.json.new");
+    fs::write(&new, text + "\n").map_err(cannot)?;
+    fs::rename(&new, folder.join("work.json")).map_err(cannot)
 }
 
 /// A letter or digit first, so that no name is one of the control names of the root.
@@ -119,27 +137,41 @@ pub(crate) fn delete(root: &Path, dir: &Path) -> Result<(), String> {
     fs::remove_dir_all(dir).map_err(|e| format!("cannot delete {}: {e}", dir.display()))
 }
 
-/// One line of `closed.log`: time, name, repository, owner, tip, verdict. `work` is
-/// `None` when an interrupted delete had removed `work.json` already.
+/// A line in `closed.log` for each clone: time, name, repository, owner, tip, verdict.
+/// `work` is `None` when an interrupted delete had removed `work.json` already.
 pub(crate) fn log_closed(
     root: &Path,
     name: &str,
     work: Option<&WorkJson>,
-    tip: &str,
+    tips: &[String],
     verdict: &str,
 ) {
     let time = crate::admit::peaks::format_iso8601_utc(crate::ledger::current_epoch());
-    let repository = work.map_or("-", |work| &work.repository);
     let owner = work.map_or("-", |work| &work.owner);
-    let line = [&time, name, repository, owner, tip, verdict]
-        .map(|field| field.replace(char::is_control, " "))
-        .join("\t");
+    let mut repositories: Vec<&str> = work
+        .iter()
+        .flat_map(|work| &work.clones)
+        .map(|clone| clone.repository.as_str())
+        .collect();
+    if repositories.is_empty() {
+        repositories.push("-");
+    }
+    let lines: String = repositories
+        .iter()
+        .enumerate()
+        .map(|(at, repository)| {
+            let tip = tips.get(at).map_or("-", String::as_str);
+            let line = [&time, name, repository, owner, tip, verdict]
+                .map(|field| field.replace(char::is_control, " "));
+            line.join("\t") + "\n"
+        })
+        .collect();
     let path = root.join("closed.log");
     let written = nofollow(OpenOptions::new().append(true).create(true), &path)
-        .and_then(|mut file| io::Write::write_all(&mut file, format!("{line}\n").as_bytes()));
+        .and_then(|mut file| io::Write::write_all(&mut file, lines.as_bytes()));
     if let Err(e) = written {
         eprintln!(
-            "cida work: cannot write {}: {e}; not logged: {line}",
+            "cida work: cannot write {}: {e}; not logged:\n{lines}",
             path.display()
         );
     }

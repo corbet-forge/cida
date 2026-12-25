@@ -1,8 +1,8 @@
-//! The one judgement, for close, leftovers, list and remind: does the clone still hold
-//! work that is not on `origin/main`?
+//! The one judgement, for close, leftovers, sweep, list and remind: does a workspace
+//! still hold work that is not on the main branch its clones came from?
 //!
-//! No git command runs in a workspace before the folder and `src/` are real directories,
-//! `src/.git` is a real directory and git's top level is exactly `src/`. Every git call
+//! No git command runs in a clone before the workspace folder, `src/`, the clone and its
+//! `.git` are real directories and git's top level is exactly the clone. Every git call
 //! fails closed. A tip is on main as an ancestor, or when merging it into main gives
 //! main's tree (squash, rebase, merge), or when `git cherry` marks every commit that is
 //! not on main `-` (it never marks a merge).
@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::folder::{is_real_dir, read_work_json};
+use super::folder::{is_real_dir, read_work_json, WorkJson};
 
 /// The limit for a clone, a fetch and a whole judgement.
 pub(crate) const LONG: Duration = Duration::from_secs(300);
@@ -59,13 +59,15 @@ impl Git {
         }
     }
 
-    /// The git of a workspace's `src/`, after the checks that make it safe to run.
-    pub fn open(folder: &Path, deadline: Instant) -> Result<Git, String> {
+    /// The git of the clone `src/<name>/`, after the checks that make it safe to run.
+    pub fn open(folder: &Path, name: &str, deadline: Instant) -> Result<Git, String> {
         let src = folder.join("src");
+        let dir = src.join(name);
         for (path, what) in [
-            (folder, "the workspace folder"),
-            (&src, "src/"),
-            (&src.join(".git"), "src/.git"),
+            (folder, "the workspace folder".to_string()),
+            (&src, "src/".to_string()),
+            (&dir, format!("src/{name}")),
+            (&dir.join(".git"), format!("src/{name}/.git")),
         ] {
             if !is_real_dir(path) {
                 return Err(format!("{what} is not a real directory"));
@@ -74,16 +76,16 @@ impl Git {
         if read_work_json(folder).is_none() {
             return Err("work.json is missing, a symlink or incomplete".to_string());
         }
-        let git = Git::new(&src, folder, deadline);
+        let git = Git::new(&dir, folder, deadline);
         let top = git.run(&["rev-parse", "--show-toplevel"])?;
-        let expected = fs::canonicalize(&src).map_err(|e| format!("cannot read src/: {e}"))?;
+        let expected = fs::canonicalize(&dir).map_err(|e| format!("cannot read {name}: {e}"))?;
         if Path::new(&top) != expected {
-            return Err(format!("git takes '{top}' as the top level, not src/"));
+            return Err(format!("git takes '{top}' as the top level of src/{name}"));
         }
         let common = git.run(&["rev-parse", "--git-common-dir"])?;
-        if fs::canonicalize(src.join(&common)).ok() != Some(expected.join(".git")) {
+        if fs::canonicalize(dir.join(&common)).ok() != Some(expected.join(".git")) {
             return Err(format!(
-                "git keeps this clone in '{common}', not in src/.git"
+                "git keeps src/{name} in '{common}', not in its .git"
             ));
         }
         Ok(git)
@@ -211,16 +213,6 @@ impl Git {
     /// Where work can lie that neither `status` nor the refs show: reasons to stay.
     fn unproved(&self) -> Result<Vec<String>, String> {
         let mut reasons = Vec::new();
-        let cannot = |e| format!("cannot read the workspace folder: {e}");
-        for entry in fs::read_dir(&self.ceiling).map_err(cannot)? {
-            let name = entry.map_err(cannot)?.file_name();
-            if !["src", "tmp", "target", "work.json"]
-                .iter()
-                .any(|own| name == *own)
-            {
-                reasons.push(format!("holds {} beside src/", name.to_string_lossy()));
-            }
-        }
         let trees = self.run(&["worktree", "list", "--porcelain"])?;
         if trees.lines().filter(|l| l.starts_with("worktree ")).count() > 1 {
             reasons.push("has linked worktrees".to_string());
@@ -247,21 +239,22 @@ impl Git {
         Ok(reasons)
     }
 
-    pub fn judge(&self) -> Result<State, String> {
+    /// Add what this clone still holds to `state`, under the clone's name.
+    fn judge(&self, clone: &str, state: &mut State) -> Result<(), String> {
         let status = [
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
             "--ignore-submodules=none",
         ];
-        let mut state = State {
-            dirty: self.run(&status)?.lines().map(str::to_string).collect(),
-            stash: self.run(&["stash", "list"])?.lines().count(),
-            tip: self.id("HEAD^{commit}")?,
-            open: Vec::new(),
-            commits: BTreeSet::new(),
-            unproved: self.unproved()?,
-        };
+        let dirty = self.run(&status)?;
+        let dirty = dirty.lines().map(|line| format!("{clone}: {line}"));
+        state.dirty.extend(dirty);
+        let mut stash = self.run(&["stash", "list"])?.lines().count();
+        let head = self.id("HEAD^{commit}")?;
+        for reason in self.unproved()? {
+            state.unproved.push(format!("{clone}: {reason}"));
+        }
         let main = self.id(&format!("{MAIN}^{{commit}}"))?;
         let tree = self.id(&format!("{MAIN}^{{tree}}"))?;
         let format =
@@ -279,7 +272,7 @@ impl Git {
             }
             // `stash list` reads the log of this ref, which may be gone.
             if name == "refs/stash" {
-                state.stash = state.stash.max(1);
+                stash = stash.max(1);
                 continue;
             }
             let id = match (kind, peeled_kind) {
@@ -288,7 +281,9 @@ impl Git {
                 // Origin may carry a tag on a file or a tree; that holds no commit.
                 _ if name.starts_with("refs/tags/") => continue,
                 _ => {
-                    state.unproved.push(format!("{name} names no commit"));
+                    state
+                        .unproved
+                        .push(format!("{clone}: {name} names no commit"));
                     continue;
                 }
             };
@@ -298,23 +293,65 @@ impl Git {
             tips.push((name, id));
         }
         // HEAD's commit is always judged, whatever HEAD names.
-        if tips.iter().all(|(_, id)| *id != state.tip) {
-            tips.push(("HEAD", &state.tip));
+        if tips.iter().all(|(_, id)| *id != head) {
+            tips.push(("HEAD", &head));
         }
         for (name, id) in tips {
             let found = self.not_on_main(&main, &tree, id);
-            let found = found.map_err(|e| format!("{name}: {e}"))?;
+            let found = found.map_err(|e| format!("{clone}: {name}: {e}"))?;
             if !found.is_empty() {
-                state.open.push((name.to_string(), found.len()));
+                state.open.push((format!("{clone}: {name}"), found.len()));
                 state.commits.extend(found);
             }
         }
-        Ok(state)
+        state.stash += stash;
+        state.tips.push(head);
+        Ok(())
     }
 }
 
+/// The names in a folder.
+fn names(folder: &Path) -> Result<Vec<String>, String> {
+    let cannot = |e| format!("cannot read {}: {e}", folder.display());
+    let entries = fs::read_dir(folder).map_err(cannot)?;
+    entries
+        .map(|entry| {
+            Ok(entry
+                .map_err(cannot)?
+                .file_name()
+                .to_string_lossy()
+                .into_owned())
+        })
+        .collect()
+}
+
+/// Judge a whole workspace with the `origin/main` its clones have: one clone that is not
+/// proved keeps all of it, and so does anything that belongs to no clone.
+pub(crate) fn judge(folder: &Path, work: &WorkJson, deadline: Instant) -> Result<State, String> {
+    let mut state = State::default();
+    for name in names(folder)? {
+        if !["src", "tmp", "target", "keep", "work.json"].contains(&name.as_str()) {
+            state.unproved.push(format!("holds {name} beside src/"));
+        }
+    }
+    if has_entries(&folder.join("keep"))? {
+        let how = "keep/ is not empty (move it out, or --give-up)";
+        state.unproved.push(how.to_string());
+    }
+    for name in names(&folder.join("src"))? {
+        if work.clones.iter().all(|clone| clone.dir != name) {
+            let why = format!("holds src/{name}, no clone of work.json");
+            state.unproved.push(why);
+        }
+    }
+    for clone in &work.clones {
+        Git::open(folder, &clone.dir, deadline)?.judge(&clone.dir, &mut state)?;
+    }
+    Ok(state)
+}
+
 /// A folder with something in it; one that is not there is empty.
-fn has_entries(dir: &Path) -> Result<bool, String> {
+pub(crate) fn has_entries(dir: &Path) -> Result<bool, String> {
     match fs::read_dir(dir) {
         Ok(mut entries) => Ok(entries.next().is_some()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -322,6 +359,7 @@ fn has_entries(dir: &Path) -> Result<bool, String> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct State {
     pub dirty: Vec<String>,
     pub stash: usize,
@@ -329,7 +367,8 @@ pub(crate) struct State {
     pub open: Vec<(String, usize)>,
     /// Those commits, each counted once.
     commits: BTreeSet<String>,
-    pub tip: String,
+    /// HEAD of each clone, in the order of `work.json`.
+    pub tips: Vec<String>,
     pub unproved: Vec<String>,
 }
 

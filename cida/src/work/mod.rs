@@ -1,30 +1,40 @@
 //! `cida work`: a workspace is opened and closed by the same hand, so no clone is
 //! forgotten.
 //!
-//! A workspace is `<root>/<name>/` holding `src/` (the clone), `tmp/`, `target/` and a
-//! complete `work.json`. There is no state beside the folders: a folder's name says
+//! A workspace is `<root>/<name>/` holding `src/<repository>/` (the clones), `tmp/`,
+//! `target/`, `keep/` and a complete `work.json`. There is no state beside the folders: a folder's name says
 //! whether it is being opened or closed, and `closed.log` says what was closed.
 
 mod close;
 mod folder;
 mod judge;
+mod open;
+mod output;
+mod sweep;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use folder::{WorkJson, CLOSING, DELETING, OPENING};
-use judge::{absolutize_text, Git, LONG};
+use folder::WorkJson;
+use judge::{absolutize_text, judge, LONG};
 
 const USAGE: &str = "\
-usage: cida work [--root <dir>] <open|close|list|remind> ...
-  open <git-url> [--name <n>] [--owner <o>] [--task <text>] [--root <dir>]
-      clone main into a new workspace and print the path of its src/
-  close [<name>|<path>] [--give-up <reason>] [--root <dir>]
+usage: cida work [--root <dir>] <command> ...
+  open <git-url>... [--name <n>] [--owner <o>] [--task <text>]
+      clone main of each into a new workspace and print the path of each clone
+  add <git-url> [--in <name>]
+      add a clone to an open workspace
+  close [<name>|<path>] [--give-up <reason>]
       delete a workspace; without --give-up only when nothing is left open in it
-  list [--owner <o>] [--json] [--root <dir>]
+  drop-build [<name>|<path>]
+      delete the build output of a workspace, which stays open
+  sweep [--unused <duration>] [--dry-run] [--json]
+      finish interrupted closes, close what is all on main, list the rest; with
+      --unused (as in 30m, 12h, 7d) also drop build output not written that long
+  list [--owner <o>] [--json]
       one line per open workspace
-  remind --owner <o> [--root <dir>]
+  remind --owner <o>
       one line for a hook at the end of a turn, or nothing; always exit 0";
 
 const TRY_AGAIN: i32 = 75;
@@ -61,8 +71,11 @@ pub fn work_main(args: &[String]) -> i32 {
         return 2;
     };
     match command.as_str() {
-        "open" => cmd_open(&root, tail),
+        "open" => open::cmd_open(&root, tail),
+        "add" => open::cmd_add(&root, tail),
         "close" => close::cmd_close(&root, tail),
+        "drop-build" => output::cmd_drop_build(&root, tail),
+        "sweep" => sweep::cmd_sweep(&root, tail),
         "list" => cmd_list(&root, tail),
         "remind" => cmd_remind(&root, tail),
         "help" => {
@@ -144,153 +157,36 @@ fn usage_err(command: &str, why: &str) -> i32 {
     2
 }
 
-/// A name `valid_name` accepts, or empty when the url's base names nothing usable.
-fn repo_base_name(url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    let last = url.rsplit(['/', ':']).next().unwrap_or_default();
-    let keep = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    let edge = |c: char| !c.is_ascii_alphanumeric();
-    let cleaned: String = last
-        .trim_matches(edge)
-        .chars()
-        .map(|c| if keep(c) { c } else { '-' })
-        .take(48)
-        .collect();
-    let name = cleaned.trim_end_matches(edge);
-    let usable = folder::valid_name(name) || name == "closed.log";
-    if usable {
-        name.to_string()
-    } else {
-        String::new()
+/// The workspace name a path lies in, by text alone.
+fn name_from_path(root: &Path, arg: &str) -> Option<String> {
+    let mut root = absolutize_text(root);
+    // The current folder comes without symlinks, so the root is compared without too.
+    if arg == "." {
+        root = root.canonicalize().unwrap_or(root);
     }
+    let path = absolutize_text(Path::new(arg));
+    let first = path.strip_prefix(&root).ok()?.iter().next()?.to_str()?;
+    folder::valid_name(first).then(|| first.to_string())
 }
 
-/// Take a free name and make `.opening-<name>`, all under the lock of the root.
-fn claim(root: &Path, url: &str, explicit: Option<&str>) -> Result<(String, PathBuf), String> {
-    let cannot = |e| format!("cannot write in {}: {e}", root.display());
-    fs::create_dir_all(root).map_err(cannot)?;
-    let _lock = folder::lock_root(root).map_err(cannot)?;
-    let taken = |name: &str| {
-        ["", OPENING, CLOSING, DELETING]
-            .map(|prefix| root.join(format!("{prefix}{name}")))
-            .into_iter()
-            .find(|path| folder::lexists(path))
-    };
-    let name = match explicit {
-        Some(name) => {
-            if let Some(path) = taken(name) {
-                return Err(format!(
-                    "workspace '{name}' is already there: {}",
-                    path.display()
-                ));
+/// The workspace a command line names: a name, a path, or else the current folder. The
+/// error is the exit code.
+fn resolve(root: &Path, command: &str, arg: Option<&str>) -> Result<String, i32> {
+    match arg {
+        Some(name) if !name.contains('/') && name != "." => {
+            if !folder::valid_name(name) {
+                return Err(usage_err(command, "invalid workspace name"));
             }
-            name.to_string()
+            Ok(name.to_string())
         }
-        None => {
-            let base = repo_base_name(url);
-            let mut names = (1u32..).map(|n| format!("{base}-{n}"));
-            names.find(|name| taken(name).is_none()).unwrap_or_default()
-        }
-    };
-    let opening = root.join(format!("{OPENING}{name}"));
-    fs::create_dir(&opening).map_err(cannot)?;
-    Ok((name, opening))
-}
-
-/// The repository as `work.json` keeps it: a path relative to the caller is made
-/// absolute, for git runs inside the workspace.
-fn source_of(url: &str) -> String {
-    let relative = url.starts_with("./")
-        || url.starts_with("../")
-        || (!url.contains(['/', ':']) && Path::new(url).is_dir());
-    if relative {
-        absolutize_text(Path::new(url)).display().to_string()
-    } else {
-        url.to_string()
+        _ => name_from_path(root, arg.unwrap_or(".")).ok_or_else(|| {
+            eprintln!(
+                "cida work {command}: no workspace under {} holds that path",
+                root.display()
+            );
+            1
+        }),
     }
-}
-
-/// Clone main into `dir/src` and make the rest of the workspace. Returns the base.
-fn build(dir: &Path, source: &str) -> Result<String, String> {
-    for sub in ["tmp", "target"] {
-        fs::create_dir(dir.join(sub)).map_err(|e| format!("cannot make {sub}/: {e}"))?;
-    }
-    let clone = [
-        "clone",
-        "-q",
-        "--branch",
-        "main",
-        "--no-checkout",
-        "--",
-        source,
-        "src",
-    ];
-    Git::new(dir, dir, Instant::now() + LONG)
-        .run(&clone)
-        .map_err(|why| format!("cannot clone {source} (main): {why}"))?;
-    let git = Git::new(&dir.join("src"), dir, Instant::now() + LONG);
-    git.run(&["checkout", "-q", "main"])?;
-    git.id("HEAD^{commit}")
-}
-
-fn cmd_open(root: &Path, args: &[String]) -> i32 {
-    let parsed = match parse_args(args, &["--name", "--owner", "--task"], &[]) {
-        Ok(parsed) => parsed,
-        Err(why) => return usage_err("open", &why),
-    };
-    let [url] = parsed.positional.as_slice() else {
-        return usage_err("open", "a <git-url> is required");
-    };
-    if url.starts_with('-') || url.trim().is_empty() {
-        return usage_err("open", &format!("'{url}' is not a git url"));
-    }
-    let explicit = parsed.value("--name");
-    if explicit.is_some_and(|name| !folder::valid_name(name)) {
-        return usage_err(
-            "open",
-            "invalid name (a letter or digit first, no '/' or '..')",
-        );
-    }
-    if explicit.is_none() && repo_base_name(url).is_empty() {
-        return usage_err("open", &format!("'{url}' has no repository name"));
-    }
-    close::finish_leftovers(root);
-    let owner = parsed.value("--owner").map(str::trim);
-    let owner = owner.filter(|owner| !owner.is_empty());
-    let (name, opening) = match claim(root, url, explicit) {
-        Ok(claimed) => claimed,
-        Err(why) => {
-            eprintln!("cida work open: {why}");
-            return 1;
-        }
-    };
-    let dir = root.join(&name);
-    let source = source_of(url);
-    let opened = build(&opening, &source).and_then(|base_commit| {
-        let now = crate::ledger::current_epoch();
-        let work = WorkJson {
-            name: name.clone(),
-            repository: source,
-            owner: owner.map_or_else(default_owner, str::to_string),
-            task: parsed.value("--task").unwrap_or_default().to_string(),
-            opened_at: crate::admit::peaks::format_iso8601_utc(now),
-            opened_at_epoch: now,
-            base_commit,
-        };
-        let text = serde_json::to_string_pretty(&work).map_err(|e| e.to_string())?;
-        fs::write(opening.join("work.json"), text + "\n")
-            .map_err(|e| format!("cannot write work.json: {e}"))?;
-        folder::rename_to_free(root, &opening, &dir)
-    });
-    if let Err(why) = opened {
-        // This call made the folder, and it never had the workspace's name.
-        let _ = fs::remove_dir_all(&opening);
-        eprintln!("cida work open: {why}; nothing was left behind");
-        return 1;
-    }
-    println!("{}", dir.join("src").display());
-    0
 }
 
 /// The workspaces of the root by their `work.json` alone, oldest first.
@@ -307,8 +203,8 @@ fn workspaces(root: &Path, owner: Option<&str>) -> Vec<(String, WorkJson)> {
     found
 }
 
-fn state_word(folder: &Path, deadline: Instant) -> Result<String, String> {
-    Ok(Git::open(folder, deadline)?.judge()?.word())
+fn state_word(folder: &Path, work: &WorkJson, deadline: Instant) -> Result<String, String> {
+    Ok(judge(folder, work, deadline)?.word())
 }
 
 fn age(opened: i64) -> String {
@@ -333,22 +229,20 @@ fn cmd_list(root: &Path, args: &[String]) -> i32 {
     let mut items = Vec::new();
     for (name, work) in found {
         let dir = root.join(&name);
-        let state = state_word(&dir, deadline).unwrap_or_else(|why| format!("unreadable: {why}"));
+        let state =
+            state_word(&dir, &work, deadline).unwrap_or_else(|why| format!("unreadable: {why}"));
         let state = state.replace(char::is_control, " ");
         let age = age(work.opened_at_epoch);
+        let clones: Vec<&str> = work.clones.iter().map(|c| c.repository.as_str()).collect();
         if parsed.value("--json").is_none() {
-            println!(
-                "{name}\t{}\t{}\t{age}\t{state}",
-                work.repository, work.owner
-            );
+            let clones = clones.join(",");
+            println!("{name}\t{clones}\t{}\t{age}\t{state}", work.owner);
             continue;
         }
         items.push(serde_json::json!({
-            "name": name, "repository": work.repository, "repo": work.repository,
-            "owner": work.owner, "task": work.task, "opened_at": work.opened_at,
-            "opened_at_epoch": work.opened_at_epoch, "age": age, "state": state,
-            "status": state, "base_commit": work.base_commit,
-            "path": dir.display().to_string(),
+            "name": name, "repositories": clones, "owner": work.owner, "task": work.task,
+            "opened_at": work.opened_at, "opened_at_epoch": work.opened_at_epoch,
+            "age": age, "state": state, "path": dir.display().to_string(),
         }));
     }
     if parsed.value("--json").is_some() {
@@ -368,8 +262,8 @@ fn cmd_remind(root: &Path, args: &[String]) -> i32 {
     let known: Vec<(String, String)> = workspaces(root, Some(&owner))
         .into_iter()
         .take(5)
-        .filter_map(|(name, _)| {
-            let word = state_word(&root.join(&name), deadline).ok()?;
+        .filter_map(|(name, work)| {
+            let word = state_word(&root.join(&name), &work, deadline).ok()?;
             Some((name, word))
         })
         .collect();

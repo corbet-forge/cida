@@ -803,49 +803,71 @@ to the forge a commit is just pushed.
 
 ## work: a workspace is opened and closed
 
-A workspace is `<root>/<name>/` with `src/` (a clone of main), `tmp/`, `target/` and a
-complete `work.json` (name, repository, owner, task, opened at, base commit); the root is
-`--root`, else `$CIDA_WORKSPACES`, else the state home. A name starts with a letter or
-digit and is not `closed.log`. `open` clones main into `<root>/.opening-<name>`, writes
-`work.json` (a relative repository path made absolute), renames the folder to `<name>` and
-prints the `src/` path; it refuses a name for which `<name>`, `.opening-<name>`,
-`.closing-<name>` or `.deleting-<name>` is there, and a failed open removes what it made.
-`close` (default: the workspace holding the current folder; `.` and a path below the
-workspace work) fetches main from the repository in `work.json` (the clone's remote
-settings play no part) and deletes only what it has proved to be there, judging again
-after renaming the folder to `.closing-<name>`; if that fails, the folder is renamed back.
-`tmp/`, `target/` and ignored files go with the workspace.
+A workspace is `<root>/<name>/` with one clone of main in `src/<repository>/` for each url,
+`tmp/`, `target/`, `keep/` and a complete `work.json` (name, owner, task, opened at, and for
+each clone its folder, repository and base commit); the root is `--root`, else
+`$CIDA_WORKSPACES`, else the state home. A name starts with a letter or digit and is not
+`closed.log`. `open` builds the workspace in `<root>/.opening-<name>`, renames it to
+`<name>` and prints the path of each clone, one per line; a relative repository path is
+kept absolute. It refuses a name for which `<name>`, `.opening-<name>`, `.closing-<name>`
+or `.deleting-<name>` is there, and a failed open removes what it made. `add` clones one
+more repository into an open workspace (`--in`, else the one holding the current folder).
 
-No git command runs in a workspace before the folder and `src/` are real directories,
-`src/.git` is a real directory, git's top level is exactly `src/` and its common directory
-is `src/.git`, with the workspace as the ceiling for git; this holds for `close`,
-`--give-up` and `list`. The clone must be clean (ignored files do not count) and
-stash-free, and HEAD and every ref outside `refs/remotes/` must name a commit that is on
-`origin/main` (a tag on a file or a tree is passed over): as an ancestor, or by `git merge-tree` reproducing main's tree exactly
-(squash, rebase, merge; not for a tip that changes nothing since its merge base), or with
-every commit not on main marked `-` by `git cherry`, which never marks a merge. It stays
-open when the workspace folder holds anything besides `src/`, `tmp/`, `target/` and
-`work.json`, with linked worktrees (also a prunable one), with submodules (`.git/modules`
-or the folder of a tracked gitlink not empty) and with files hidden from `git status`
-(assume-unchanged, skip-worktree). Anything else stays open (exit 1, the open work named);
-every git question fails closed - a failed, timed-out or unreadable call means "not
-closed" and names the question. A fetch that cannot reach main exits 75. `--give-up
-<reason>` (non-empty) closes without those conditions. Deletion never crosses a mount
-(checked before anything is deleted) and never follows a symlink.
+`close` (default: the workspace holding the current folder; `.` and a path below the
+workspace work) treats the workspace as one. It fetches main for each clone from the
+repository in `work.json` (the clone's remote settings play no part) and deletes only what
+it has proved, judging again after renaming the folder to `.closing-<name>`; if that fails,
+the folder is renamed back. `tmp/`, `target/` and ignored files go with the workspace.
+`keep/` is for records that must survive: only close deletes it, and only when it is empty
+or given up.
+
+No git command runs in a clone before the workspace folder, `src/`, the clone and its
+`.git` are real directories, git's top level is exactly the clone and its common directory
+is its `.git`; this holds for `close`, `--give-up`, `drop-build` and `list`. Each clone
+must be clean (ignored files do not count) and stash-free, and HEAD and every ref outside
+`refs/remotes/` must name a commit that is on the fetched main: as an ancestor, or by
+`git merge-tree` reproducing main's tree exactly (squash, rebase, merge; not for a tip that
+changes nothing since its merge base), or with every commit not on main marked `-` by
+`git cherry`, which never marks a merge. It also stays open with linked worktrees (also a
+prunable one), with submodules (`.git/modules` or the folder of a tracked gitlink not
+empty) and with files hidden from `git status` (assume-unchanged, skip-worktree). The
+workspace stays open when its folder holds anything besides `src/`, `tmp/`, `target/`,
+`keep/` and `work.json`, when `src/` holds anything that is no clone of `work.json`, and
+when `keep/` is not empty. Anything open means exit 1, with each clone that still holds
+something named; every git question fails closed - a failed, timed-out or unreadable call
+means "not closed" and names the question. A main that cannot be fetched exits 75.
+`--give-up <reason>` (non-empty) closes without those conditions. Deletion never crosses a
+mount (checked before anything is deleted) and never follows a symlink.
 
 There is no state beside the folders. `<root>/.lock` (never removed) is held only while a
-name in the root is made or renamed, and the call that closes a workspace holds a kernel
-lock on its folder, so no other call touches it. Close is: lock the folder, fetch main,
+name in the root is made or renamed, and a call that changes a workspace (`close`, `add`,
+`drop-build`, `sweep`) holds a kernel lock on its folder. Close is: lock the folder, fetch,
 judge, rename to `.closing-<name>`, judge again, rename to `.deleting-<name>`, delete,
-write one line to `<root>/closed.log` (time, name, repository, owner, tip, verdict).
-`--give-up` renames straight to `.deleting-<name>`, with no judgement. Every open and
-close looks once at leftovers, skipping a locked one: a `.deleting-*` folder is deleted
-unjudged; a `.closing-*` folder is judged again after a fetch - landed is deleted, and
-anything else, also a failed fetch, renames it back to `<name>`. An `.opening-<name>` left
-by a killed `open` is never removed by cida; `open` names its path.
+write a line for each clone to `<root>/closed.log` (time, name, repository, owner, tip,
+verdict). `--give-up` renames straight to `.deleting-<name>`, with no judgement. `open`,
+`add`, `close` and `sweep` look once at leftovers, skipping a locked one: a `.deleting-*`
+folder is deleted unjudged; a `.closing-*` folder is judged again after a fetch - landed is
+deleted, and anything else, also a failed fetch, renames it back to `<name>`. An
+`.opening-<name>` left by a killed `open` is never removed by cida; `open` names its path.
 
-`list` prints one line per workspace (name, repository, owner, age, state), judged on the
-clone's own `origin/main`; the state is `landed`, `uncommitted changes`, `<n> commits not
+`drop-build` deletes build output and leaves the workspace open: what is in the
+workspace's `target/`, and every folder in a clone that git ignores and that holds
+`.rustc_info.json` or `CACHEDIR.TAG`. A folder that one of the caller's own processes uses
+is skipped with a line: its cwd or executable lies inside, or its `CARGO_TARGET_DIR` or
+command line names it.
+
+`sweep` is the safety net for a nightly run, never the normal way. It finishes interrupted
+closes, closes (by the same `close`) every workspace that passes it and has no process
+with its cwd or executable inside, and lists the rest with owner and reason. With
+`--unused <duration>` (for example `7d`; there is no default) it also drops, in the
+workspaces that stay, build output not written for that long, by the rules of
+`drop-build`; a workspace whose main cannot be fetched is left alone. It prints one line
+per thing caught ("forgotten: ...") and per workspace left, then `caught <n>, freed
+<bytes>, open with work <m>`; `--json` gives the same. `--dry-run` deletes nothing (it
+still fetches). Exit 75 when a main could not be fetched.
+
+`list` prints one line per workspace (name, repositories, owner, age, state), judged on the
+clones' own `origin/main`; the state is `landed`, `uncommitted changes`, `<n> commits not
 on main`, `stash`, one of the reasons above, or `unreadable:` with the reason. `remind`
 picks the owner's workspaces from `work.json` alone, takes the five oldest, and only then
 asks git, all within two seconds; a state not known by then is left out, it prints at most

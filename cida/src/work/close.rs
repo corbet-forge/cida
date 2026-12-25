@@ -10,28 +10,25 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::folder::{self, WorkJson, CLOSING, DELETING};
-use super::judge::{absolutize_text, Git, State, LONG};
-use super::{parse_args, usage_err, TRY_AGAIN};
+use super::judge::{self, Git, State, LONG};
+use super::output::measure;
+use super::{parse_args, resolve, usage_err, TRY_AGAIN};
 
-/// Why a close ends without deleting: the exit code and what to say.
-struct Refused(i32, String);
+/// Why a close ends without deleting.
+pub(crate) enum Refused {
+    /// Main cannot be fetched.
+    Fetch(String),
+    /// There is work in it.
+    Open(Box<State>),
+    /// Work turned up while it was closed.
+    Changed(Box<State>),
+    Other(String),
+}
 
 impl From<String> for Refused {
     fn from(why: String) -> Refused {
-        Refused(1, why)
+        Refused::Other(why)
     }
-}
-
-/// The workspace name a path lies in, by text alone.
-fn name_from_path(root: &Path, arg: &str) -> Option<String> {
-    let mut root = absolutize_text(root);
-    // The current folder comes without symlinks, so the root is compared without too.
-    if arg == "." {
-        root = root.canonicalize().unwrap_or(root);
-    }
-    let path = absolutize_text(Path::new(arg));
-    let first = path.strip_prefix(&root).ok()?.iter().next()?.to_str()?;
-    folder::valid_name(first).then(|| first.to_string())
 }
 
 fn report_open(name: &str, state: &State) {
@@ -60,16 +57,6 @@ fn restore(root: &Path, moved: &Path, dir: &Path) {
     }
 }
 
-/// Is everything still on main? Says what is not.
-fn judged_again(folder: &Path, name: &str) -> Result<(), String> {
-    let state = Git::open(folder, Instant::now() + LONG)?.judge()?;
-    if !state.is_clear() {
-        report_open(name, &state);
-        return Err(format!("'{name}' changed while it was closed; it stays"));
-    }
-    Ok(())
-}
-
 /// Give the folder the name that says it may be deleted unjudged, then delete it.
 fn remove(root: &Path, from: &Path, name: &str) -> Result<(), String> {
     let deleting = root.join(format!("{DELETING}{name}"));
@@ -77,55 +64,97 @@ fn remove(root: &Path, from: &Path, name: &str) -> Result<(), String> {
     folder::delete(root, &deleting)
 }
 
-fn close(root: &Path, name: &str, give_up: Option<&str>) -> Result<String, Refused> {
+/// Fetch main and judge. `Ok` when the whole workspace is proved.
+pub(crate) fn check(folder: &Path, work: &WorkJson) -> Result<State, Refused> {
+    for clone in &work.clones {
+        Git::open(folder, &clone.dir, Instant::now() + LONG)?
+            .fetch(&clone.repository)
+            .map_err(|why| Refused::Fetch(format!("{}: {why}", clone.dir)))?;
+    }
+    let state = judge::judge(folder, work, Instant::now() + LONG)?;
+    if !state.is_clear() {
+        return Err(Refused::Open(Box::new(state)));
+    }
+    Ok(state)
+}
+
+/// HEAD of each clone for the log of a give-up; no git runs in a clone that is unsafe.
+fn heads(folder: &Path, work: &WorkJson) -> Result<Vec<String>, String> {
+    let head = |clone: &folder::Source| {
+        let git = Git::open(folder, &clone.dir, Instant::now() + LONG)?;
+        let head = git.id("HEAD^{commit}");
+        Ok(head.unwrap_or_else(|_| clone.base_commit.clone()))
+    };
+    work.clones.iter().map(head).collect()
+}
+
+/// Close one workspace: proved on main and empty of anything else, or given up.
+pub(crate) fn close(root: &Path, name: &str, give_up: Option<&str>) -> Result<String, Refused> {
     let dir = root.join(name);
     if !folder::is_real_dir(&dir) {
         return Err(format!("no workspace '{name}' (a symlink is none)").into());
     }
-    let _held = folder::hold(&dir).ok_or_else(|| format!("'{name}' is being closed already"))?;
+    let _held = folder::hold(&dir).ok_or_else(|| format!("'{name}' is in use by another call"))?;
     let work: WorkJson = folder::read_work_json(&dir)
         .ok_or_else(|| format!("'{name}' holds no complete work.json; refusing to delete it"))?;
-    let git = Git::open(&dir, Instant::now() + LONG)?;
-    let (tip, verdict, from) = match give_up {
-        Some(reason) => {
-            let tip = git.id("HEAD^{commit}").unwrap_or(work.base_commit.clone());
-            (tip, format!("given up: {reason}"), dir)
-        }
+    let (tips, verdict, from) = match give_up {
+        Some(reason) => (heads(&dir, &work)?, format!("given up: {reason}"), dir),
         None => {
-            git.fetch(&work.repository)
-                .map_err(|why| Refused(TRY_AGAIN, format!("main cannot be fetched: {why}")))?;
-            let state = Git::open(&dir, Instant::now() + LONG)?.judge()?;
-            if !state.is_clear() {
-                report_open(name, &state);
-                return Err(format!("'{name}' stays").into());
-            }
+            let tips = check(&dir, &work)?.tips;
             let closing = root.join(format!("{CLOSING}{name}"));
             folder::rename_to_free(root, &dir, &closing)?;
-            if let Err(why) = judged_again(&closing, name) {
+            // Judged again, now that nobody finds the folder under its name.
+            let again = judge::judge(&closing, &work, Instant::now() + LONG);
+            if !matches!(&again, Ok(state) if state.is_clear()) {
                 restore(root, &closing, &dir);
-                return Err(why.into());
+                return Err(Refused::Changed(Box::new(again?)));
             }
-            (state.tip, "landed".to_string(), closing)
+            (tips, "landed".to_string(), closing)
         }
     };
     remove(root, &from, name)?;
-    folder::log_closed(root, name, Some(&work), &tip, &verdict);
+    folder::log_closed(root, name, Some(&work), &tips, &verdict);
     Ok(verdict)
 }
 
-/// Fetch main and judge a folder an interrupted close left; its tip when all is there.
-fn proved(folder: &Path, work: &WorkJson) -> Option<String> {
-    let open = || Git::open(folder, Instant::now() + LONG).ok();
-    open()?.fetch(&work.repository).ok()?;
-    let state = open()?.judge().ok()?;
-    state.is_clear().then_some(state.tip)
+/// A workspace whose interrupted close is now finished.
+pub(crate) struct Finished {
+    pub name: String,
+    pub owner: String,
+    pub bytes: u64,
 }
 
 /// Look once at what interrupted closes left, skipping what another call holds: a
 /// `.deleting-` folder is deleted; a `.closing-` one is deleted when it is proved on a
-/// freshly fetched main, else renamed back. Returns the names that are now closed.
-pub(crate) fn finish_leftovers(root: &Path) -> Vec<String> {
+/// freshly fetched main, else renamed back.
+pub(crate) fn finish_leftovers(root: &Path) -> Vec<Finished> {
     let mut closed = Vec::new();
+    for (moved, name, deleting) in leftovers(root) {
+        let Some(_held) = folder::hold(&moved) else {
+            continue;
+        };
+        let work = folder::read_work_json(&moved);
+        let bytes = measure(&moved).0;
+        let (tips, verdict, gone) = if deleting {
+            (Vec::new(), "deleted later", folder::delete(root, &moved))
+        } else if let Some(state) = work.as_ref().and_then(|work| check(&moved, work).ok()) {
+            (state.tips, "landed", remove(root, &moved, &name))
+        } else {
+            restore(root, &moved, &root.join(&name));
+            continue;
+        };
+        if gone.is_ok() {
+            folder::log_closed(root, &name, work.as_ref(), &tips, verdict);
+            let owner = work.map_or_else(|| "-".to_string(), |work| work.owner);
+            closed.push(Finished { name, owner, bytes });
+        }
+    }
+    closed
+}
+
+/// The folders an interrupted close left: path, name, and whether it was being deleted.
+pub(crate) fn leftovers(root: &Path) -> Vec<(std::path::PathBuf, String, bool)> {
+    let mut found = Vec::new();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
         let (deleting, name) = match (file.strip_prefix(DELETING), file.strip_prefix(CLOSING)) {
@@ -133,29 +162,11 @@ pub(crate) fn finish_leftovers(root: &Path) -> Vec<String> {
             (_, Some(name)) => (false, name),
             _ => continue,
         };
-        let moved = root.join(&file);
-        if !folder::valid_name(name) || !folder::is_real_dir(&moved) {
-            continue;
-        }
-        let Some(_held) = folder::hold(&moved) else {
-            continue;
-        };
-        let work = folder::read_work_json(&moved);
-        let (tip, verdict, gone) = if deleting {
-            let gone = folder::delete(root, &moved);
-            ("-".to_string(), "deleted later", gone)
-        } else if let Some(tip) = work.as_ref().and_then(|work| proved(&moved, work)) {
-            (tip, "landed", remove(root, &moved, name))
-        } else {
-            restore(root, &moved, &root.join(name));
-            continue;
-        };
-        if gone.is_ok() {
-            folder::log_closed(root, name, work.as_ref(), &tip, verdict);
-            closed.push(name.to_string());
+        if folder::valid_name(name) && folder::is_real_dir(&entry.path()) {
+            found.push((entry.path(), name.to_string(), deleting));
         }
     }
-    closed
+    found
 }
 
 pub(crate) fn cmd_close(root: &Path, args: &[String]) -> i32 {
@@ -169,38 +180,33 @@ pub(crate) fn cmd_close(root: &Path, args: &[String]) -> i32 {
         return usage_err("close", "--give-up requires a reason that is not empty");
     }
     let arg = parsed.positional.first().map(String::as_str);
-    let is_path = arg.is_none_or(|arg| arg.contains('/') || arg == ".");
-    let name = if is_path {
-        name_from_path(root, arg.unwrap_or("."))
-    } else {
-        arg.filter(|arg| folder::valid_name(arg))
-            .map(str::to_string)
-    };
-    let Some(name) = name else {
-        if !is_path {
-            return usage_err("close", "invalid workspace name");
-        }
-        eprintln!(
-            "cida work close: no workspace under {} holds that path",
-            root.display()
-        );
-        return 1;
+    let name = match resolve(root, "close", arg) {
+        Ok(name) => name,
+        Err(code) => return code,
     };
     let finished = finish_leftovers(root);
-    if finished.contains(&name) && !folder::lexists(&root.join(&name)) {
+    if finished.iter().any(|done| done.name == name) && !folder::lexists(&root.join(&name)) {
         eprintln!(
             "cida work close: '{name}' is already closed (an interrupted close was finished)"
         );
         return 1;
     }
-    match close(root, &name, give_up) {
+    let (code, why) = match close(root, &name, give_up) {
         Ok(verdict) => {
             println!("closed {name}: {verdict}");
-            0
+            return 0;
         }
-        Err(Refused(code, why)) => {
-            eprintln!("cida work close: {why}");
-            code
+        Err(Refused::Fetch(why)) => (TRY_AGAIN, format!("main cannot be fetched: {why}")),
+        Err(Refused::Open(state)) => {
+            report_open(&name, &state);
+            (1, format!("'{name}' stays"))
         }
-    }
+        Err(Refused::Changed(state)) => {
+            report_open(&name, &state);
+            (1, format!("'{name}' changed while it was closed; it stays"))
+        }
+        Err(Refused::Other(why)) => (1, why),
+    };
+    eprintln!("cida work close: {why}");
+    code
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 
 const CIDA: &str = env!("CARGO_BIN_EXE_cida");
 const ME: &str = "me@testhost.invalid";
@@ -229,6 +229,162 @@ fn whatever_is_not_on_main_stays_open() {
     code(rig.work(&["close", "w"]), 0);
 }
 
+/// A second repository, with the same history as origin.
+fn second(rig: &Rig) -> String {
+    rig.git(&rig.root, "clone -q --bare origin.git second.git");
+    rig.root.join("second.git").display().to_string()
+}
+
+#[test]
+fn one_clone_with_work_keeps_the_whole_workspace() {
+    let rig = Rig::new("clones");
+    let origin = rig.origin.to_str().unwrap();
+    let other = second(&rig);
+    let printed = code(rig.work(&["open", origin, &other, "--name", "w"]), 0);
+    let src = rig.ws.join("w/src");
+    let expected = format!("{0}/origin\n{0}/second\n", src.display());
+    assert_eq!(printed, expected);
+    // The same base name again gets its own folder.
+    let added = code(rig.work(&["add", &other, "--in", "w"]), 0);
+    assert_eq!(added.trim(), src.join("second-2").display().to_string());
+    rig.commit(&src.join("second"), "x.txt", "only here\n");
+    // Its remote pointing at a place that has the commit proves nothing.
+    rig.git(&rig.root, "init -q --bare staging.git");
+    let staging = rig.root.join("staging.git");
+    let remote = format!("remote set-url origin {}", staging.display());
+    rig.git(&src.join("second"), &remote);
+    rig.git(&src.join("second"), "push -q origin HEAD:main");
+    let said = code(rig.work(&["close", "w"]), 1);
+    assert!(
+        said.contains("second: refs/heads/main has 1 commits"),
+        "{said}"
+    );
+    assert!(!said.contains("origin: "), "{said}");
+    // Each clone is asked about on the repository it came from.
+    rig.git(&src.join("second"), &format!("push -q {other} HEAD:main"));
+    fs::create_dir(src.join("stray")).unwrap();
+    let said = code(rig.work(&["close", "w"]), 1);
+    assert!(said.contains("holds src/stray, no clone"), "{said}");
+    fs::remove_dir(src.join("stray")).unwrap();
+    code(rig.work_in(&src.join("second"), &["close"], None), 0);
+    assert_eq!(rig.log().lines().count(), 3);
+}
+
+#[test]
+fn keep_must_be_empty() {
+    let rig = Rig::new("keep");
+    rig.open("w");
+    fs::write(rig.ws.join("w/keep/run.log"), "a record\n").unwrap();
+    stays_for(&rig, "keep/ is not empty");
+}
+
+/// A folder of build output, ignored by the clone.
+fn build_output(src: &Path, name: &str) -> PathBuf {
+    fs::write(src.join(".git/info/exclude"), "out*/\n").unwrap();
+    let out = src.join(name);
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("CACHEDIR.TAG"), "tag\n").unwrap();
+    out
+}
+
+struct Sleeper(Child);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn sleeper(cwd: &Path, target: Option<&Path>) -> Sleeper {
+    let mut command = Command::new("sleep");
+    command.arg("60").current_dir(cwd);
+    if let Some(dir) = target {
+        command.env("CARGO_TARGET_DIR", dir);
+    }
+    Sleeper(command.spawn().unwrap())
+}
+
+#[test]
+fn drop_build_spares_what_a_process_uses() {
+    let rig = Rig::new("drop");
+    let src = rig.open("w");
+    let idle = build_output(&src, "out-idle");
+    let cwd = build_output(&src, "out-cwd");
+    let named = build_output(&src, "out-named");
+    // Ignored, but says nothing about being build output.
+    fs::create_dir(src.join("out-plain")).unwrap();
+    fs::write(src.join("out-plain/f"), "f\n").unwrap();
+    fs::write(rig.ws.join("w/target/bin"), "bin\n").unwrap();
+    let _inside = sleeper(&cwd, None);
+    let _names = sleeper(&rig.root, Some(&named));
+    let said = code(rig.work(&["drop-build", "w"]), 0);
+    assert_eq!(said.matches("skipped").count(), 2, "{said}");
+    assert!(!idle.exists() && cwd.exists() && named.exists(), "{said}");
+    assert!(src.join("out-plain/f").exists());
+    let target = rig.ws.join("w/target");
+    assert!(target.is_dir() && !target.join("bin").exists());
+}
+
+#[test]
+fn sweep_closes_what_is_on_main_and_lists_the_rest() {
+    let rig = Rig::new("sweep");
+    for name in ["busy", "done", "gone", "half", "kept", "work"] {
+        rig.open(name);
+    }
+    let src = |name: &str| rig.ws.join(name).join("src/origin");
+    rig.commit(&src("work"), "x.txt", "only here\n");
+    let out = build_output(&src("work"), "out");
+    fs::write(rig.ws.join("kept/keep/run.log"), "a record\n").unwrap();
+    let _inside = sleeper(&src("busy"), None);
+    fs::rename(rig.ws.join("half"), rig.ws.join(".closing-half")).unwrap();
+    // Its repository is not there.
+    let file = rig.ws.join("gone/work.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("origin.git", "missing.git")).unwrap();
+
+    let dry = code(rig.work(&["sweep", "--unused", "0s", "--dry-run"]), 75);
+    let done = "done (me@testhost.invalid): forgotten: all on main, would be closed";
+    assert!(dry.contains(done), "{dry}");
+    assert!(dry.contains("would be dropped"), "{dry}");
+    assert!(dry.contains("caught 3, "), "{dry}");
+    assert!(rig.ws.join("done").is_dir() && rig.ws.join(".closing-half").is_dir());
+    assert!(out.is_dir() && rig.log().is_empty());
+
+    // Without --unused, and with a long one, build output stays.
+    for args in [
+        &["sweep", "--dry-run"][..],
+        &["sweep", "--dry-run", "--unused", "1d"],
+    ] {
+        let said = code(rig.work(args), 75);
+        assert!(!said.contains("build output"), "{said}");
+    }
+    code(rig.work(&["sweep", "--unused", "soon"]), 2);
+
+    let json = rig.work(&["sweep", "--unused", "0s", "--json"]);
+    assert_eq!(json.status.code(), Some(75));
+    let all: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(all["caught"].as_array().unwrap().len(), 3, "{all}");
+    assert_eq!(all["open_with_work"], 2, "{all}");
+    assert!(all["freed"].as_u64().unwrap() > 0, "{all}");
+    let open = all["open"].as_array().unwrap();
+    let reasons: Vec<String> = open
+        .iter()
+        .map(|line| format!("{} {}", line["name"], line["reason"]))
+        .collect();
+    let reasons = reasons.join("\n");
+    for expected in [
+        "\"busy\" \"process ",
+        "\"gone\" \"main cannot be fetched",
+        "\"kept\" \"keep/",
+        "\"work\" \"1 commits not on main",
+    ] {
+        assert!(reasons.contains(expected), "{expected}: {reasons}");
+    }
+    assert_eq!(rig.names(), ["busy", "gone", "kept", "work"]);
+    assert!(!out.exists() && src("work").join("x.txt").exists());
+}
+
 /// A workspace that stays open for `reason` and can still be given up.
 fn stays_for(rig: &Rig, reason: &str) {
     let said = code(rig.work(&["close", "w"]), 1);
@@ -243,16 +399,16 @@ fn stays_for(rig: &Rig, reason: &str) {
 fn a_linked_worktree_stays_open() {
     let rig = Rig::new("worktree");
     let src = rig.open("w");
-    rig.git(&src, "worktree add -q --detach ../tmp/other");
+    rig.git(&src, "worktree add -q --detach ../../tmp/other");
     rig.commit(
-        &src.join("../tmp/other"),
+        &src.join("../../tmp/other"),
         "o.txt",
         "only on a detached HEAD\n",
     );
     stays_for(&rig, "has linked worktrees");
     let src = rig.open("w");
-    rig.git(&src, "worktree add -q --detach ../tmp/other");
-    fs::remove_dir_all(src.join("../tmp/other")).unwrap();
+    rig.git(&src, "worktree add -q --detach ../../tmp/other");
+    fs::remove_dir_all(src.join("../../tmp/other")).unwrap();
     stays_for(&rig, "has linked worktrees");
 }
 
@@ -304,7 +460,7 @@ fn a_clone_kept_elsewhere_is_refused() {
     fs::write(src.join(".git/commondir"), elsewhere).unwrap();
     let before = snapshot(&victim);
     let said = code(rig.work(&["close", "w"]), 1);
-    assert!(said.contains("not in src/.git"), "{said}");
+    assert!(said.contains("not in its .git"), "{said}");
     assert_eq!(snapshot(&victim), before);
 }
 
@@ -408,10 +564,13 @@ fn a_missing_src_git_never_reaches_the_repository_around_it() {
     let before = snapshot(&outer);
     for args in [&["close", "w"][..], &["close", "w", "--give-up", "x"]] {
         let said = code(rig.work(args), 1);
-        assert!(said.contains("src/.git is not a real directory"), "{said}");
+        assert!(
+            said.contains("src/origin/.git is not a real directory"),
+            "{said}"
+        );
     }
     let listed = code(rig.work(&["list"]), 0);
-    assert!(listed.contains("unreadable: src/.git"), "{listed}");
+    assert!(listed.contains("unreadable: src/origin/.git"), "{listed}");
     assert_eq!(snapshot(&outer), before);
 }
 
@@ -428,7 +587,10 @@ fn symlinks_in_the_place_of_folders_are_refused() {
     let before = snapshot(&victim);
     for args in [&["close", "w"][..], &["close", "w", "--give-up", "x"]] {
         let said = code(rig.work(args), 1);
-        assert!(said.contains("src/.git is not a real directory"), "{said}");
+        assert!(
+            said.contains("src/origin/.git is not a real directory"),
+            "{said}"
+        );
     }
     code(rig.work(&["list"]), 0);
     assert_eq!(snapshot(&victim), before);
@@ -442,7 +604,7 @@ fn symlinks_in_the_place_of_folders_are_refused() {
     symlink(&target, rig.ws.join("link")).unwrap();
     code(rig.work(&["close", "link", "--give-up", "x"]), 1);
     assert_eq!(snapshot(&victim), before);
-    assert!(target.join("src/a.txt").is_file());
+    assert!(target.join("src/origin/a.txt").is_file());
 }
 
 #[test]
@@ -493,7 +655,8 @@ fn open_and_close_of_one_name_at_the_same_time_lose_nothing() {
     let src = rig.open("w");
     // At the second judgement: another open and close, then a commit.
     let commit = "echo late > $dir/late.txt; $real -C $dir add -A; $real -C $dir commit -qm late";
-    let at_closing = "[ $sub = status ] && case $dir in *.closing-w/src) true;; *) false;; esac";
+    let at_closing =
+        "[ $sub = status ] && case $dir in *.closing-w/src/origin) true;; *) false;; esac";
     let bin = meanwhile(&rig, at_closing, commit);
     let said = code(rig.work_in(&rig.root, &["close", "w"], Some(&bin)), 1);
     assert!(said.contains("changed while it was closed"), "{said}");
@@ -528,7 +691,7 @@ fn a_name_being_opened_or_closed_is_taken() {
         assert!(said.contains("is already there"), "{said}");
     }
     let made = code(rig.work(&["open", origin]), 0);
-    assert!(made.trim().ends_with("origin-4/src"), "{made}");
+    assert!(made.trim().ends_with("origin-4/src/origin"), "{made}");
     drop(held);
 }
 
@@ -595,7 +758,7 @@ fn an_interrupted_delete_is_finished_unjudged() {
         mode(&left.join("tmp/locked"), 0o755).unwrap();
         // As a kill in the middle of the delete leaves it.
         let _ = fs::remove_file(left.join("work.json"));
-        let _ = fs::remove_dir_all(left.join("src/.git"));
+        let _ = fs::remove_dir_all(left.join("src/origin/.git"));
     }
     rig.work(&["close", "nothing"]);
     assert!(rig.names().is_empty());
@@ -638,7 +801,7 @@ fn names_urls_and_a_failed_open() {
     code(rig.work(&["open", "missing.git"]), 1);
     assert!(rig.names().is_empty(), "a failed open leaves nothing");
     let made = code(rig.work(&["open", "./origin.git"]), 0);
-    assert!(made.trim().ends_with("origin-1/src"), "{made}");
+    assert!(made.trim().ends_with("origin-1/src/origin"), "{made}");
     // Kept absolute, so it is found from anywhere.
     code(rig.work_in(&rig.ws, &["close", "origin-1"], None), 0);
 }
