@@ -55,10 +55,15 @@ pub(crate) fn write_work_json(folder: &Path, work: &WorkJson) -> Result<(), Stri
     let text = serde_json::to_string_pretty(work).map_err(|e| format!("work.json: {e}"))?;
     let new = folder.join(".work.json.new");
     // Only a file this call makes: nothing is written through what lies there.
-    nofollow(OpenOptions::new().write(true).create_new(true), &new)
-        .and_then(|mut file| io::Write::write_all(&mut file, (text + "\n").as_bytes()))
-        .map_err(cannot)?;
-    fs::rename(&new, folder.join("work.json")).map_err(cannot)
+    let mut file =
+        nofollow(OpenOptions::new().write(true).create_new(true), &new).map_err(cannot)?;
+    let written = io::Write::write_all(&mut file, (text + "\n").as_bytes())
+        .and_then(|()| fs::rename(&new, folder.join("work.json")));
+    written.map_err(|e| {
+        // This call made the file.
+        let _ = fs::remove_file(&new);
+        cannot(e)
+    })
 }
 
 /// A letter or digit first, so that no name is one of the control names of the root.

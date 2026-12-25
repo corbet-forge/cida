@@ -65,10 +65,10 @@ fn bracket(
     } else {
         // Looked at again: the fetch and the judgement take their time.
         close::close_held(root, name, None, &|| {
-            if is_old(&dir, work, cutoff)? {
+            if is_old(&dir, work, cutoff).map_err(Refused::Busy)? {
                 return Ok(());
             }
-            Err("written while it was checked".to_string())
+            Err(Refused::Other("written while it was checked".to_string()))
         })?;
     }
     Ok(old.then_some(bytes))
@@ -130,6 +130,11 @@ fn sweep(root: &Path, cutoff: Option<i64>, dry_run: bool) -> Report {
             Err(Refused::Open(state) | Refused::Changed(state)) => {
                 report.open_with_work += 1;
                 state.word()
+            }
+            // Somebody entered while it was checked: left alone, build output too.
+            Err(Refused::Busy(why)) => {
+                report.open.push(line(&name, &work.owner, why));
+                continue;
             }
             Err(Refused::Other(why)) => why,
         };

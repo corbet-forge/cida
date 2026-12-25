@@ -527,6 +527,48 @@ fn a_sweep_leaves_alone_what_is_in_use() {
 }
 
 #[test]
+fn a_sweep_leaves_alone_who_enters_while_it_checks() {
+    let rig = Rig::new("enters");
+    let src = rig.open("w");
+    let out = build_output(&src, "out");
+    two_days_old(&rig.ws.join("w"));
+    // While the sweep judges, a process moves into tmp/.
+    let pid = rig.root.join("pid");
+    let bin = rig.stub(&format!(
+        "if [ $sub = for-each-ref ] && [ ! -e {pid} ]; then\n\
+         cd {tmp} && {{ sleep 30 >/dev/null 2>&1 </dev/null & echo $! > {pid}; }}; cd /\nfi",
+        pid = pid.display(),
+        tmp = rig.ws.join("w/tmp").display()
+    ));
+    let sweep = ["sweep", "--unused", "1d"];
+    let said = rig.work_in(&rig.root, &sweep, Some(&bin));
+    let inside = fs::read_to_string(&pid).unwrap();
+    let _ = Command::new("kill").arg(inside.trim()).status();
+    let said = code(said, 0);
+    assert!(said.contains("runs inside"), "{said}");
+    assert!(out.is_dir(), "{said}");
+}
+
+#[test]
+fn a_failed_write_of_work_json_leaves_no_new_file() {
+    let rig = Rig::new("failwrite");
+    rig.open("w");
+    // Nothing can be renamed over a folder that holds something.
+    let file = rig.ws.join("w/work.json");
+    let bin = rig.stub(&format!(
+        "[ $sub = checkout ] && rm {0} && mkdir -p {0}/x",
+        file.display()
+    ));
+    let origin = rig.origin.to_str().unwrap();
+    let said = code(
+        rig.work_in(&rig.root, &["add", origin, "--in", "w"], Some(&bin)),
+        1,
+    );
+    assert!(said.contains("cannot write work.json"), "{said}");
+    assert!(!rig.ws.join("w/.work.json.new").exists());
+}
+
+#[test]
 fn work_json_is_not_written_through_a_symlink() {
     let rig = Rig::new("newjson");
     rig.open("w");
@@ -645,10 +687,18 @@ fn every_ref_counts() {
     rig.git(&src, &format!("update-ref refs/tags/key {blob}"));
     rig.git(&src, &format!("update-ref refs/keep/note {blob}"));
     stays_for(&rig, "refs/keep/note names no commit");
-    // A tag on a file can come from origin and holds no commit: it keeps nothing open.
+    // A tag on a file that origin has too holds no work; one that only the clone has
+    // counts like any ref.
+    let blob = rig.git(&rig.seed, "rev-parse HEAD:a.txt");
+    rig.git(&rig.seed, &format!("update-ref refs/tags/theirs {blob}"));
+    rig.git(&rig.seed, "push -q origin refs/tags/theirs");
+    rig.open("w");
+    code(rig.work(&["close", "w"]), 0);
     let src = rig.open("w");
     rig.git(&src, &format!("update-ref refs/tags/key {blob}"));
-    code(rig.work(&["close", "w"]), 0);
+    let said = code(rig.work(&["close", "w"]), 1);
+    assert!(said.contains("refs/tags/key names no commit"), "{said}");
+    assert!(!said.contains("theirs"), "{said}");
 }
 
 #[test]

@@ -297,8 +297,6 @@ impl Git {
             let id = match (kind, peeled_kind) {
                 ("commit", _) => id,
                 ("tag", "commit") => peeled,
-                // Origin may carry a tag on a file or a tree; that holds no commit.
-                _ if name.starts_with("refs/tags/") => continue,
                 _ => {
                     state
                         .unproved

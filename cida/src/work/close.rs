@@ -22,6 +22,8 @@ pub(crate) enum Refused {
     Open(Box<State>),
     /// Work turned up while it was closed.
     Changed(Box<State>),
+    /// A process of ours runs inside.
+    Busy(String),
     Other(String),
 }
 
@@ -107,7 +109,7 @@ pub(crate) fn close_held(
     root: &Path,
     name: &str,
     give_up: Option<&str>,
-    last_look: &dyn Fn() -> Result<(), String>,
+    last_look: &dyn Fn() -> Result<(), Refused>,
 ) -> Result<String, Refused> {
     let dir = root.join(name);
     let work: WorkJson = folder::read_work_json(&dir)
@@ -221,7 +223,7 @@ pub(crate) fn cmd_close(root: &Path, args: &[String]) -> i32 {
             report_open(&name, &state);
             (1, format!("'{name}' changed while it was closed; it stays"))
         }
-        Err(Refused::Other(why)) => (1, why),
+        Err(Refused::Busy(why) | Refused::Other(why)) => (1, why),
     };
     eprintln!("cida work close: {why}");
     code
