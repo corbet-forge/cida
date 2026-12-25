@@ -1,11 +1,12 @@
 //! `sweep`: the safety net for a nightly run. It deletes nothing on its own judgement:
-//! a workspace goes by the same `close` as any other.
+//! a workspace goes by the same `close` as any other, and only when it is old: opened and
+//! last written longer ago than `--unused`.
 
 use std::path::Path;
 
 use super::close::{self, Refused};
 use super::folder::{self, WorkJson};
-use super::output::{drop_outputs, measure, user_of, Output};
+use super::output::{drop_outputs, last_written, measure, user_of, Output};
 use super::{parse_args, usage_err, workspaces, TRY_AGAIN};
 
 /// `90s`, `30m`, `12h`, `7d` in seconds.
@@ -39,19 +40,29 @@ struct Report {
     unfetched: bool,
 }
 
-/// Close the workspace and say how many bytes that freed, or why it stays.
-fn bracket(root: &Path, name: &str, work: &WorkJson, dry_run: bool) -> Result<u64, Refused> {
+/// Close an old workspace and say how many bytes that freed; `None` for one that could
+/// be closed but is not old. Or why it stays.
+fn bracket(
+    root: &Path,
+    name: &str,
+    work: &WorkJson,
+    cutoff: Option<i64>,
+    dry_run: bool,
+) -> Result<Option<u64>, Refused> {
     let dir = root.join(name);
     if let Some(pid) = user_of(&dir, false)? {
         return Err(format!("process {pid} runs inside").into());
     }
+    // Decided before the fetch below writes into the clones.
+    let old =
+        cutoff.is_some_and(|cutoff| work.opened_at_epoch <= cutoff && last_written(&dir) <= cutoff);
     let bytes = measure(&dir).0;
-    if dry_run {
+    if dry_run || !old {
         close::check(&dir, work)?;
     } else {
         close::close(root, name, None)?;
     }
-    Ok(bytes)
+    Ok(old.then_some(bytes))
 }
 
 fn sweep(root: &Path, cutoff: Option<i64>, dry_run: bool) -> Report {
@@ -78,8 +89,9 @@ fn sweep(root: &Path, cutoff: Option<i64>, dry_run: bool) -> Report {
     for (name, work) in workspaces(root, None) {
         let dir = root.join(&name);
         let mut fetched = true;
-        let reason = match bracket(root, &name, &work, dry_run) {
-            Ok(bytes) => {
+        let reason = match bracket(root, &name, &work, cutoff, dry_run) {
+            Ok(None) => "all on main, not closed".to_string(),
+            Ok(Some(bytes)) => {
                 report.freed += bytes;
                 let what = format!("forgotten: all on main, {would}closed");
                 report.caught.push(line(&name, &work.owner, what));

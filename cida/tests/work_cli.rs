@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
+use std::time::{Duration, SystemTime};
 
 const CIDA: &str = env!("CARGO_BIN_EXE_cida");
 const ME: &str = "me@testhost.invalid";
@@ -383,6 +384,72 @@ fn sweep_closes_what_is_on_main_and_lists_the_rest() {
     }
     assert_eq!(rig.names(), ["busy", "gone", "kept", "work"]);
     assert!(!out.exists() && src("work").join("x.txt").exists());
+}
+
+/// Set every file below `dir`, and the workspace's opening, two days back.
+fn two_days_old(workspace: &Path) {
+    fn age(path: &Path, then: SystemTime) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                age(&entry.unwrap().path(), then);
+            }
+        }
+        fs::File::open(path).unwrap().set_modified(then).unwrap();
+    }
+    let then = SystemTime::now() - Duration::from_secs(2 * 86400);
+    let file = workspace.join("work.json");
+    let mut work: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let epoch = then.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    work["opened_at_epoch"] = serde_json::json!(epoch.as_secs());
+    fs::write(file, work.to_string()).unwrap();
+    age(workspace, then);
+}
+
+#[test]
+fn sweep_closes_only_what_is_old() {
+    let rig = Rig::new("age");
+    rig.open("fresh");
+    rig.open("old");
+    two_days_old(&rig.ws.join("old"));
+    // Opened just now, though its files are old.
+    rig.open("young");
+    two_days_old(&rig.ws.join("young"));
+    let file = rig.ws.join("young/work.json");
+    let mut work: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    work["opened_at_epoch"] = serde_json::json!(4_000_000_000_u64);
+    let before = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, work.to_string()).unwrap();
+    let handle = fs::File::open(&file).unwrap();
+    handle.set_modified(before).unwrap();
+    // Opened long ago, a note written today.
+    rig.open("used");
+    two_days_old(&rig.ws.join("used"));
+    fs::write(rig.ws.join("used/tmp/note"), "today\n").unwrap();
+    let said = code(rig.work(&["sweep"]), 0);
+    assert_eq!(said.matches("all on main, not closed").count(), 4, "{said}");
+    assert_eq!(rig.names(), ["fresh", "old", "used", "young"]);
+    code(rig.work(&["sweep", "--unused", "1d"]), 0);
+    assert_eq!(rig.names(), ["fresh", "used", "young"]);
+}
+
+#[test]
+fn a_sweep_does_not_make_a_workspace_younger() {
+    let rig = Rig::new("twice");
+    let src = rig.open("w");
+    rig.commit(&src, "x.txt", "not yet on main\n");
+    build_output(&src, "out");
+    two_days_old(&rig.ws.join("w"));
+    let said = code(rig.work(&["sweep", "--unused", "1d"]), 0);
+    assert!(
+        said.contains("1 commits not on main") && said.contains("dropped"),
+        "{said}"
+    );
+    // Main takes the commit; neither the sweep nor the push is use of the workspace.
+    rig.git(&src, "push -q origin HEAD:main");
+    code(rig.work(&["sweep", "--unused", "1d"]), 0);
+    assert!(rig.names().is_empty());
 }
 
 /// A workspace that stays open for `reason` and can still be given up.

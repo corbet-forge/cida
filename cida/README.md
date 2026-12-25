@@ -857,14 +857,18 @@ is skipped with a line: its cwd or executable lies inside, or its `CARGO_TARGET_
 command line names it.
 
 `sweep` is the safety net for a nightly run, never the normal way. It finishes interrupted
-closes, closes (by the same `close`) every workspace that passes it and has no process
-with its cwd or executable inside, and lists the rest with owner and reason. With
-`--unused <duration>` (for example `7d`; there is no default) it also drops, in the
-workspaces that stay, build output not written for that long, by the rules of
-`drop-build`; a workspace whose main cannot be fetched is left alone. It prints one line
-per thing caught ("forgotten: ...") and per workspace left, then `caught <n>, freed
-<bytes>, open with work <m>`; `--json` gives the same. `--dry-run` deletes nothing (it
-still fetches). Exit 75 when a main could not be fetched.
+closes and lists the rest with owner and reason. It closes nothing on its own without
+`--unused <duration>` (for example `7d`; there is no default): with it, a workspace that
+passes `close`, has no process with its cwd or executable inside, was opened longer ago
+than that and has no file written since is closed by the same `close`. The age is taken
+before the sweep's own fetch, and of a `.git` only the log of HEAD counts, so checking a
+workspace does not make it younger. Any other that passes is listed as `all on main, not
+closed`. With `--unused` it also drops, in the workspaces that stay, build output not
+written for that long, by the rules of `drop-build`; a workspace whose main cannot be
+fetched is left alone. It prints one line per thing caught ("forgotten: ...") and per
+workspace left, then `caught <n>, freed <bytes>, open with work <m>`; `--json` gives the
+same. `--dry-run` deletes nothing (it still fetches). Exit 75 when a main could not be
+fetched.
 
 `list` prints one line per workspace (name, repositories, owner, age, state), judged on the
 clones' own `origin/main`; the state is `landed`, `uncommitted changes`, `<n> commits not

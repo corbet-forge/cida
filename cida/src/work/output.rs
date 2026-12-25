@@ -26,6 +26,28 @@ pub(crate) fn measure(path: &Path) -> (u64, i64) {
     total
 }
 
+/// When a file below `path` was last written, for the age of a workspace. Folders do not
+/// count, and of a `.git` only the log of HEAD does: the sweep's own fetch and judgement
+/// write the rest, and drop-build changes folders. What cannot be read counts as new.
+pub(crate) fn last_written(path: &Path) -> i64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.mtime();
+    }
+    if path.ends_with(".git") {
+        return fs::symlink_metadata(path.join("logs/HEAD")).map_or(0, |log| log.mtime());
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return i64::MAX;
+    };
+    entries
+        .map(|entry| entry.map_or(i64::MAX, |entry| last_written(&entry.path())))
+        .max()
+        .unwrap_or(0)
+}
+
 /// One of our own processes that uses `folder`: its cwd or executable lies inside; with
 /// `named`, also one whose `CARGO_TARGET_DIR` or command line names it. An error when
 /// the processes cannot be seen.

@@ -30,8 +30,9 @@ usage: cida work [--root <dir>] <command> ...
   drop-build [<name>|<path>]
       delete the build output of a workspace, which stays open
   sweep [--unused <duration>] [--dry-run] [--json]
-      finish interrupted closes, close what is all on main, list the rest; with
-      --unused (as in 30m, 12h, 7d) also drop build output not written that long
+      finish interrupted closes and list the rest; with --unused (as in 30m, 12h,
+      7d) close what is all on main and was opened and last written longer ago,
+      and drop build output not written that long
   list [--owner <o>] [--json]
       one line per open workspace
   remind --owner <o>
