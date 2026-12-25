@@ -64,18 +64,21 @@ fn remove(root: &Path, from: &Path, name: &str) -> Result<(), String> {
     folder::delete(root, &deleting)
 }
 
-/// Fetch main and judge. `Ok` when the whole workspace is proved.
-pub(crate) fn check(folder: &Path, work: &WorkJson) -> Result<State, Refused> {
+/// Fetch main and judge. `Ok` when the whole workspace is proved, with the tags asked
+/// for.
+pub(crate) fn check(folder: &Path, work: &WorkJson) -> Result<(State, Vec<String>), Refused> {
+    let mut tags = Vec::new();
     for clone in &work.clones {
-        Git::open(folder, &clone.dir, Instant::now() + LONG)?
+        let fetched = Git::open(folder, &clone.dir, Instant::now() + LONG)?
             .fetch(&clone.repository)
             .map_err(|why| Refused::Fetch(format!("{}: {why}", clone.dir)))?;
+        tags.push(fetched);
     }
-    let state = judge::judge(folder, work, Instant::now() + LONG)?;
+    let state = judge::judge(folder, work, Some(&tags), Instant::now() + LONG)?;
     if !state.is_clear() {
         return Err(Refused::Open(Box::new(state)));
     }
-    Ok(state)
+    Ok((state, tags))
 }
 
 /// HEAD of each clone for the log of a give-up; no git runs in a clone that is unsafe.
@@ -95,21 +98,34 @@ pub(crate) fn close(root: &Path, name: &str, give_up: Option<&str>) -> Result<St
         return Err(format!("no workspace '{name}' (a symlink is none)").into());
     }
     let _held = folder::hold(&dir).ok_or_else(|| format!("'{name}' is in use by another call"))?;
+    close_held(root, name, give_up, &|| Ok(()))
+}
+
+/// `close` for a caller that holds the workspace. `last_look` can still keep it,
+/// directly before the rename.
+pub(crate) fn close_held(
+    root: &Path,
+    name: &str,
+    give_up: Option<&str>,
+    last_look: &dyn Fn() -> Result<(), String>,
+) -> Result<String, Refused> {
+    let dir = root.join(name);
     let work: WorkJson = folder::read_work_json(&dir)
         .ok_or_else(|| format!("'{name}' holds no complete work.json; refusing to delete it"))?;
     let (tips, verdict, from) = match give_up {
         Some(reason) => (heads(&dir, &work)?, format!("given up: {reason}"), dir),
         None => {
-            let tips = check(&dir, &work)?.tips;
+            let (state, tags) = check(&dir, &work)?;
+            last_look()?;
             let closing = root.join(format!("{CLOSING}{name}"));
             folder::rename_to_free(root, &dir, &closing)?;
             // Judged again, now that nobody finds the folder under its name.
-            let again = judge::judge(&closing, &work, Instant::now() + LONG);
+            let again = judge::judge(&closing, &work, Some(&tags), Instant::now() + LONG);
             if !matches!(&again, Ok(state) if state.is_clear()) {
                 restore(root, &closing, &dir);
                 return Err(Refused::Changed(Box::new(again?)));
             }
-            (tips, "landed".to_string(), closing)
+            (state.tips, "landed".to_string(), closing)
         }
     };
     remove(root, &from, name)?;
@@ -137,7 +153,7 @@ pub(crate) fn finish_leftovers(root: &Path) -> Vec<Finished> {
         let bytes = measure(&moved).0;
         let (tips, verdict, gone) = if deleting {
             (Vec::new(), "deleted later", folder::delete(root, &moved))
-        } else if let Some(state) = work.as_ref().and_then(|work| check(&moved, work).ok()) {
+        } else if let Some((state, _)) = work.as_ref().and_then(|work| check(&moved, work).ok()) {
             (state.tips, "landed", remove(root, &moved, &name))
         } else {
             restore(root, &moved, &root.join(&name));

@@ -205,7 +205,7 @@ fn workspaces(root: &Path, owner: Option<&str>) -> Vec<(String, WorkJson)> {
 }
 
 fn state_word(folder: &Path, work: &WorkJson, deadline: Instant) -> Result<String, String> {
-    Ok(judge(folder, work, deadline)?.word())
+    Ok(judge(folder, work, None, deadline)?.word())
 }
 
 fn age(opened: i64) -> String {

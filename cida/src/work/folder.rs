@@ -54,7 +54,10 @@ pub(crate) fn write_work_json(folder: &Path, work: &WorkJson) -> Result<(), Stri
     let cannot = |e| format!("cannot write work.json: {e}");
     let text = serde_json::to_string_pretty(work).map_err(|e| format!("work.json: {e}"))?;
     let new = folder.join(".work.json.new");
-    fs::write(&new, text + "\n").map_err(cannot)?;
+    // Only a file this call makes: nothing is written through what lies there.
+    nofollow(OpenOptions::new().write(true).create_new(true), &new)
+        .and_then(|mut file| io::Write::write_all(&mut file, (text + "\n").as_bytes()))
+        .map_err(cannot)?;
     fs::rename(&new, folder.join("work.json")).map_err(cannot)
 }
 

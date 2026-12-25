@@ -452,6 +452,92 @@ fn a_sweep_does_not_make_a_workspace_younger() {
     assert!(rig.names().is_empty());
 }
 
+#[test]
+fn the_tags_of_origin_are_not_work() {
+    let rig = Rig::new("tags");
+    // An old release on a side branch, one tag of each kind.
+    rig.git(&rig.seed, "checkout -qb old");
+    rig.commit(&rig.seed, "r.txt", "release\n");
+    rig.git(&rig.seed, "tag v1");
+    rig.git(&rig.seed, "tag -a v2 -m v2");
+    rig.git(&rig.seed, "push -q origin v1 v2");
+    rig.open("w");
+    let listed = code(rig.work(&["list"]), 0);
+    assert!(listed.trim_end().ends_with("\tlanded"), "{listed}");
+    code(rig.work(&["close", "w"]), 0);
+    // The same name elsewhere, and a name origin does not have.
+    let src = rig.open("w");
+    rig.commit(&src, "mine.txt", "mine\n");
+    rig.git(&src, "tag -f v1");
+    rig.git(&src, "reset -q --hard origin/main");
+    let said = code(rig.work(&["close", "w"]), 1);
+    assert!(said.contains("refs/tags/v1 has 1 commits"), "{said}");
+    rig.git(&src, "tag -f v3 v1");
+    let said = code(rig.work(&["close", "w"]), 1);
+    assert!(said.contains("refs/tags/v3 has"), "{said}");
+    assert!(said.contains("refs/tags/v1 has"), "{said}");
+    // No answer about the tags: later.
+    let bin = rig.stub("[ $sub = ls-remote ] && { echo nonsense; exit 0; }");
+    let said = code(rig.work_in(&rig.root, &["close", "w"], Some(&bin)), 75);
+    assert!(said.contains("ls-remote: unreadable"), "{said}");
+}
+
+#[test]
+fn a_sweep_looks_again_before_it_renames() {
+    let rig = Rig::new("again");
+    rig.open("w");
+    two_days_old(&rig.ws.join("w"));
+    // While the sweep judges: a note that no judgement would see.
+    let note = rig.ws.join("w/tmp/note");
+    let bin = rig.stub(&format!(
+        "[ $sub = for-each-ref ] && echo here > {}",
+        note.display()
+    ));
+    let sweep = ["sweep", "--unused", "1d"];
+    let said = code(rig.work_in(&rig.root, &sweep, Some(&bin)), 0);
+    assert!(said.contains("written while it was checked"), "{said}");
+    assert!(note.is_file());
+}
+
+#[test]
+fn a_sweep_leaves_alone_what_is_in_use() {
+    let rig = Rig::new("inuse");
+    rig.open("held");
+    let src = rig.open("busy");
+    let out = build_output(&src, "out");
+    for name in ["held", "busy"] {
+        two_days_old(&rig.ws.join(name));
+    }
+    let _inside = sleeper(&src, None);
+    let lock = fs::File::open(rig.ws.join("held")).unwrap();
+    lock.lock().unwrap();
+    // Neither is fetched: a `git` that fails for it would be seen.
+    let bin = rig.stub("[ $sub = fetch ] && exit 1");
+    for args in [
+        &["sweep", "--unused", "1d"][..],
+        &["sweep", "--unused", "1d", "--dry-run"],
+        &["sweep", "--dry-run"],
+    ] {
+        let said = code(rig.work_in(&rig.root, args, Some(&bin)), 0);
+        assert!(said.contains("in use by another call"), "{said}");
+        assert!(said.contains("runs inside"), "{said}");
+    }
+    assert!(out.is_dir());
+    assert_eq!(rig.names(), ["busy", "held"]);
+}
+
+#[test]
+fn work_json_is_not_written_through_a_symlink() {
+    let rig = Rig::new("newjson");
+    rig.open("w");
+    let target = rig.root.join("precious");
+    fs::write(&target, "keep\n").unwrap();
+    symlink(&target, rig.ws.join("w/.work.json.new")).unwrap();
+    let origin = rig.origin.to_str().unwrap();
+    code(rig.work(&["add", origin, "--in", "w"]), 1);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+}
+
 /// A workspace that stays open for `reason` and can still be given up.
 fn stays_for(rig: &Rig, reason: &str) {
     let said = code(rig.work(&["close", "w"]), 1);
@@ -865,10 +951,22 @@ fn names_urls_and_a_failed_open() {
         code(rig.work(&["open", origin, "--name", name]), 2);
     }
     code(rig.work(&["open", ".."]), 2);
-    code(rig.work(&["open", "missing.git"]), 1);
+    // A relative path that is no folder here is refused before anything is made.
+    for url in ["missing.git", "repos/missing.git"] {
+        let said = code(rig.work(&["open", url]), 2);
+        assert!(said.contains("neither a url nor a folder"), "{said}");
+    }
+    assert!(!rig.ws.exists());
+    let origin_path = rig.root.join("missing.git").display().to_string();
+    code(rig.work(&["open", &origin_path]), 1);
     assert!(rig.names().is_empty(), "a failed open leaves nothing");
     let made = code(rig.work(&["open", "./origin.git"]), 0);
     assert!(made.trim().ends_with("origin-1/src/origin"), "{made}");
+    // Without `./` too.
+    fs::create_dir(rig.root.join("repos")).unwrap();
+    rig.git(&rig.root, "clone -q --bare origin.git repos/foo.git");
+    code(rig.work(&["open", "repos/foo.git", "--name", "nested"]), 0);
+    code(rig.work_in(&rig.ws, &["close", "nested"], None), 0);
     // Kept absolute, so it is found from anywhere.
     code(rig.work_in(&rig.ws, &["close", "origin-1"], None), 0);
 }

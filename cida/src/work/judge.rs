@@ -177,11 +177,20 @@ impl Git {
         Ok(out)
     }
 
-    /// Fetch main from where the workspace was opened, whatever the clone says.
-    pub fn fetch(&self, repository: &str) -> Result<(), String> {
+    /// Fetch main from where the workspace was opened, whatever the clone says, and
+    /// ask there for the tags: one `<id>\t<ref>` line each.
+    pub fn fetch(&self, repository: &str) -> Result<String, String> {
         let main = format!("+refs/heads/main:{MAIN}");
         self.run(&["fetch", "-q", "--no-tags", "--", repository, &main])?;
-        Ok(())
+        let tags = self.run(&["ls-remote", "--refs", "--tags", "--", repository])?;
+        let readable = |line: &str| {
+            let fields = line.split_once('\t');
+            fields.is_some_and(|(id, name)| is_full_id(id) && name.starts_with("refs/tags/"))
+        };
+        if !tags.lines().all(readable) {
+            return Err("git ls-remote: unreadable output".to_string());
+        }
+        Ok(tags)
     }
 
     /// The commits of `tip` that are not proved to be on main; none when all of it is.
@@ -239,8 +248,11 @@ impl Git {
         Ok(reasons)
     }
 
-    /// Add what this clone still holds to `state`, under the clone's name.
-    fn judge(&self, clone: &str, state: &mut State) -> Result<(), String> {
+    /// Add what this clone still holds to `state`, under the clone's name. `tags` are
+    /// those of its repository: a tag that is there with the same object is not work.
+    /// Without them, no tag is looked at.
+    fn judge(&self, clone: &str, tags: Option<&str>, state: &mut State) -> Result<(), String> {
+        let theirs: Option<BTreeSet<&str>> = tags.map(|tags| tags.lines().collect());
         let status = [
             "status",
             "--porcelain=v1",
@@ -273,6 +285,13 @@ impl Git {
             // `stash list` reads the log of this ref, which may be gone.
             if name == "refs/stash" {
                 stash = stash.max(1);
+                continue;
+            }
+            let not_work = match &theirs {
+                Some(theirs) => theirs.contains(format!("{id}\t{name}").as_str()),
+                None => name.starts_with("refs/tags/"),
+            };
+            if not_work {
                 continue;
             }
             let id = match (kind, peeled_kind) {
@@ -326,8 +345,15 @@ fn names(folder: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Judge a whole workspace with the `origin/main` its clones have: one clone that is not
-/// proved keeps all of it, and so does anything that belongs to no clone.
-pub(crate) fn judge(folder: &Path, work: &WorkJson, deadline: Instant) -> Result<State, String> {
+/// proved keeps all of it, and so does anything that belongs to no clone. `tags` holds
+/// each repository's answer to `fetch`, in the order of `work.json`. `list` and `remind`
+/// do not ask and pass `None`: they leave the tags to `close`.
+pub(crate) fn judge(
+    folder: &Path,
+    work: &WorkJson,
+    tags: Option<&[String]>,
+    deadline: Instant,
+) -> Result<State, String> {
     let mut state = State::default();
     for name in names(folder)? {
         if !["src", "tmp", "target", "keep", "work.json"].contains(&name.as_str()) {
@@ -344,8 +370,9 @@ pub(crate) fn judge(folder: &Path, work: &WorkJson, deadline: Instant) -> Result
             state.unproved.push(why);
         }
     }
-    for clone in &work.clones {
-        Git::open(folder, &clone.dir, deadline)?.judge(&clone.dir, &mut state)?;
+    for (at, clone) in work.clones.iter().enumerate() {
+        let tags = tags.map(|tags| tags.get(at).map_or("", String::as_str));
+        Git::open(folder, &clone.dir, deadline)?.judge(&clone.dir, tags, &mut state)?;
     }
     Ok(state)
 }

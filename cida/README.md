@@ -809,7 +809,7 @@ each clone its folder, repository and base commit); the root is `--root`, else
 `$CIDA_WORKSPACES`, else the state home. A name starts with a letter or digit and is not
 `closed.log`. `open` builds the workspace in `<root>/.opening-<name>`, renames it to
 `<name>` and prints the path of each clone, one per line; a relative repository path is
-kept absolute. It refuses a name for which `<name>`, `.opening-<name>`, `.closing-<name>`
+kept absolute, and one that is no folder is refused. It refuses a name for which `<name>`, `.opening-<name>`, `.closing-<name>`
 or `.deleting-<name>` is there, and a failed open removes what it made. `add` clones one
 more repository into an open workspace (`--in`, else the one holding the current folder).
 
@@ -828,7 +828,10 @@ must be clean (ignored files do not count) and stash-free, and HEAD and every re
 `refs/remotes/` must name a commit that is on the fetched main: as an ancestor, or by
 `git merge-tree` reproducing main's tree exactly (squash, rebase, merge; not for a tip that
 changes nothing since its merge base), or with every commit not on main marked `-` by
-`git cherry`, which never marks a merge. It also stays open with linked worktrees (also a
+`git cherry`, which never marks a merge. Content decides: an unlanded commit together with
+its own revert, or an empty commit, beside landed work is taken as given up by its author.
+A tag that the repository has under the same name with the same object is not work; `list`
+and `remind` do not ask there and look at no tag, so only `close` refuses a local one. It also stays open with linked worktrees (also a
 prunable one), with submodules (`.git/modules` or the folder of a tracked gitlink not
 empty) and with files hidden from `git status` (assume-unchanged, skip-worktree). The
 workspace stays open when its folder holds anything besides `src/`, `tmp/`, `target/`,
@@ -860,8 +863,10 @@ command line names it.
 closes and lists the rest with owner and reason. It closes nothing on its own without
 `--unused <duration>` (for example `7d`; there is no default): with it, a workspace that
 passes `close`, has no process with its cwd or executable inside, was opened longer ago
-than that and has no file written since is closed by the same `close`. The age is taken
-before the sweep's own fetch, and of a `.git` only the log of HEAD counts, so checking a
+than that and has no file written since is closed by the same `close`. The sweep holds a
+workspace before it looks at it (one in use by another call is only listed) and looks at
+processes and writes again directly before the rename; a workspace with a process inside is
+left alone, its build output too. The age is taken before the sweep's own fetch, and of a `.git` only the log of HEAD counts, so checking a
 workspace does not make it younger. Any other that passes is listed as `all on main, not
 closed`. With `--unused` it also drops, in the workspaces that stay, build output not
 written for that long, by the rules of `drop-build`; a workspace whose main cannot be

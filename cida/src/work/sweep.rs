@@ -40,27 +40,36 @@ struct Report {
     unfetched: bool,
 }
 
-/// Close an old workspace and say how many bytes that freed; `None` for one that could
-/// be closed but is not old. Or why it stays.
+/// Nothing of ours runs inside, and it was opened and last written before `cutoff`.
+fn is_old(dir: &Path, work: &WorkJson, cutoff: Option<i64>) -> Result<bool, String> {
+    if let Some(pid) = user_of(dir, false)? {
+        return Err(format!("process {pid} runs inside"));
+    }
+    Ok(cutoff.is_some_and(|cutoff| work.opened_at_epoch <= cutoff && last_written(dir) <= cutoff))
+}
+
+/// Close an old workspace that the caller holds, and say how many bytes that freed;
+/// `None` for one that could be closed but is not old. Or why it stays.
 fn bracket(
     root: &Path,
     name: &str,
     work: &WorkJson,
     cutoff: Option<i64>,
+    old: bool,
     dry_run: bool,
 ) -> Result<Option<u64>, Refused> {
     let dir = root.join(name);
-    if let Some(pid) = user_of(&dir, false)? {
-        return Err(format!("process {pid} runs inside").into());
-    }
-    // Decided before the fetch below writes into the clones.
-    let old =
-        cutoff.is_some_and(|cutoff| work.opened_at_epoch <= cutoff && last_written(&dir) <= cutoff);
     let bytes = measure(&dir).0;
     if dry_run || !old {
         close::check(&dir, work)?;
     } else {
-        close::close(root, name, None)?;
+        // Looked at again: the fetch and the judgement take their time.
+        close::close_held(root, name, None, &|| {
+            if is_old(&dir, work, cutoff)? {
+                return Ok(());
+            }
+            Err("written while it was checked".to_string())
+        })?;
     }
     Ok(old.then_some(bytes))
 }
@@ -86,10 +95,27 @@ fn sweep(root: &Path, cutoff: Option<i64>, dry_run: bool) -> Report {
                 .push(line(&done.name, &done.owner, finished.clone()));
         }
     }
-    for (name, work) in workspaces(root, None) {
+    for (name, listed) in workspaces(root, None) {
         let dir = root.join(&name);
         let mut fetched = true;
-        let reason = match bracket(root, &name, &work, cutoff, dry_run) {
+        // Held before anything is looked at; what is taken is in use and only listed.
+        let held = folder::hold(&dir);
+        let work = held.as_ref().and_then(|_| folder::read_work_json(&dir));
+        let Some(work) = work else {
+            let why = "in use by another call".to_string();
+            report.open.push(line(&name, &listed.owner, why));
+            continue;
+        };
+        // Decided before the fetch writes into the clones. With a process inside, the
+        // workspace is left alone altogether.
+        let old = match is_old(&dir, &work, cutoff) {
+            Ok(old) => old,
+            Err(why) => {
+                report.open.push(line(&name, &work.owner, why));
+                continue;
+            }
+        };
+        let reason = match bracket(root, &name, &work, cutoff, old, dry_run) {
             Ok(None) => "all on main, not closed".to_string(),
             Ok(Some(bytes)) => {
                 report.freed += bytes;
@@ -110,9 +136,6 @@ fn sweep(root: &Path, cutoff: Option<i64>, dry_run: bool) -> Report {
         report.open.push(line(&name, &work.owner, reason));
         // Build output is no work; a workspace whose main is unknown is left alone.
         let Some(cutoff) = cutoff.filter(|_| fetched) else {
-            continue;
-        };
-        let Some(_held) = folder::hold(&dir) else {
             continue;
         };
         for Output { path, dropped } in

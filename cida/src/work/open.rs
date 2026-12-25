@@ -30,13 +30,16 @@ fn repo_base_name(url: &str) -> String {
     }
 }
 
+/// A path, as git reads it: no `:` before the first `/`. Relative ones are relative to
+/// the caller.
+fn is_relative_path(url: &str) -> bool {
+    !url.starts_with('/') && !url.split('/').next().unwrap_or_default().contains(':')
+}
+
 /// The repository as `work.json` keeps it: a path relative to the caller is made
 /// absolute, for git runs inside the workspace.
 fn source_of(url: &str) -> String {
-    let relative = url.starts_with("./")
-        || url.starts_with("../")
-        || (!url.contains(['/', ':']) && Path::new(url).is_dir());
-    if relative {
+    if is_relative_path(url) {
         absolutize_text(Path::new(url)).display().to_string()
     } else {
         url.to_string()
@@ -46,6 +49,10 @@ fn source_of(url: &str) -> String {
 fn check_url(command: &str, url: &str) -> Result<(), i32> {
     if url.starts_with('-') || repo_base_name(url).is_empty() {
         let why = format!("'{url}' is not a git url with a repository name");
+        return Err(usage_err(command, &why));
+    }
+    if is_relative_path(url) && !Path::new(url).is_dir() {
+        let why = format!("'{url}' is neither a url nor a folder here");
         return Err(usage_err(command, &why));
     }
     Ok(())
