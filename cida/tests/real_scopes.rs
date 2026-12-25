@@ -771,12 +771,12 @@ fn real_scope_status_and_repo_peak_learning() {
             "example/real-demo",
             "--work-id",
             "demo-1",
-            "--refault-window-ms",
-            "0",
             "--json",
             "--state-dir",
         ])
         .arg(&state)
+        // The learned peak is asked about, not whether this machine swaps right now.
+        .args(loose_gates())
         .output()
         .expect("run cida admit after peak learning");
     assert_eq!(
