@@ -878,8 +878,8 @@ fetched.
 `list` prints one line per workspace (name, repositories, owner, age, state), judged on the
 clones' own `origin/main`; the state is `landed`, `uncommitted changes`, `<n> commits not
 on main`, `stash`, one of the reasons above, or `unreadable:` with the reason. `remind`
-picks the owner's workspaces from `work.json` alone, takes the five oldest, and only then
-asks git, all within two seconds; a state not known by then is left out, it prints at most
+counts the owner's workspaces from `work.json` alone and asks git only about the five
+oldest, all within two seconds; a state not known by then is left out. It prints at most
 one line of at most 300 characters, and always exits 0.
 
 ## run (dispatcher loop)

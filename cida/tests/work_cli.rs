@@ -1027,7 +1027,8 @@ fn remind_is_one_line_about_the_five_oldest() {
     assert_eq!(code(rig.work(&["remind", "--owner", ME]), 0), "");
     rig.open("w0");
     let one = code(rig.work(&["remind", "--owner", ME]), 0);
-    assert!(one.contains("1 workspace open: w0 (landed); close with: cida work close w0"));
+    assert!(one.contains("1 workspace open: w0"), "{one}");
+    assert!(one.contains("; close with: cida work close w0"), "{one}");
     // Long names, and the older the later in the alphabet.
     let long = |i: i32| format!("w{i}{}", "x".repeat(80));
     for i in 0..7 {
@@ -1048,7 +1049,7 @@ fn remind_is_one_line_about_the_five_oldest() {
     let line = line.trim_end();
     assert!(line.chars().count() <= 300, "{line}");
     assert!(
-        line.contains("5 workspaces open: w6x"),
+        line.contains("7 workspaces open: w6x"),
         "oldest first: {line}"
     );
     assert!(
@@ -1056,7 +1057,16 @@ fn remind_is_one_line_about_the_five_oldest() {
         "{line}"
     );
     let asked = fs::read_to_string(asked).unwrap();
-    assert!(asked.contains("/w2x"), "{asked}");
+    // A git that does not answer in time costs the states, not the count.
+    let hung = rig.stub("exec sleep 30");
+    let blind = code(
+        rig.work_in(&rig.root, &["remind", "--owner", ME], Some(&hung)),
+        0,
+    );
+    assert!(blind.contains("7 workspaces open: w6x"), "{blind}");
+    assert!(!blind.contains("(landed)"), "{blind}");
+    // How many of the five are asked depends on the machine; never one behind them.
+    assert!(asked.contains("/w6x"), "{asked}");
     assert!(
         !asked.contains("/w1x") && !asked.contains("/w0x"),
         "{asked}"

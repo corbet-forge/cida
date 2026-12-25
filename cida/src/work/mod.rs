@@ -252,34 +252,33 @@ fn cmd_list(root: &Path, args: &[String]) -> i32 {
     0
 }
 
-/// The owner's five oldest from `work.json` alone, then git: two seconds in all, one
-/// line of at most 300 characters. A state not known by then is left out.
+/// All of the owner's are counted, from `work.json` alone; git is asked about the five
+/// oldest, two seconds in all, and a state not known by then is left out. One line of at
+/// most 300 characters.
 fn cmd_remind(root: &Path, args: &[String]) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(2);
     let owner = parse_args(args, &["--owner"], &[]).ok();
     let owner = owner.and_then(|parsed| parsed.value("--owner").map(|o| o.trim().to_string()));
     let owner = owner.filter(|owner| !owner.is_empty());
     let owner = owner.unwrap_or_else(default_owner);
-    let known: Vec<(String, String)> = workspaces(root, Some(&owner))
-        .into_iter()
-        .take(5)
-        .filter_map(|(name, work)| {
-            let word = state_word(&root.join(&name), &work, deadline).ok()?;
-            Some((name, word))
-        })
-        .collect();
-    let (noun, close) = match known.as_slice() {
+    let open = workspaces(root, Some(&owner));
+    let (noun, close) = match open.as_slice() {
         [] => return 0,
         [(name, _)] => ("workspace", name.as_str()),
         _ => ("workspaces", "<name>"),
     };
     let suffix = format!("; close with: cida work close {close}");
-    let mut line = format!("cida work: {} {noun} open: ", known.len());
-    for (at, (name, word)) in known.iter().enumerate() {
-        let part = format!("{}{name} ({word})", if at == 0 { "" } else { ", " });
-        // Room is kept for " (+4 more)".
-        if line.chars().count() + part.chars().count() + suffix.chars().count() > 290 {
-            line += &format!(" (+{} more)", known.len() - at);
+    let mut line = format!("cida work: {} {noun} open: ", open.len());
+    for (at, (name, work)) in open.iter().enumerate() {
+        let mut part = format!("{}{name}", if at == 0 { "" } else { ", " });
+        if at < 5 {
+            if let Ok(word) = state_word(&root.join(name), work, deadline) {
+                part += &format!(" ({word})");
+            }
+        }
+        // Room is kept for " (+999 more)".
+        if at == 5 || line.chars().count() + part.chars().count() + suffix.chars().count() > 288 {
+            line += &format!(" (+{} more)", open.len() - at);
             break;
         }
         line += &part;
