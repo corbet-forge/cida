@@ -453,6 +453,31 @@ fn a_sweep_does_not_make_a_workspace_younger() {
 }
 
 #[test]
+fn a_sweep_names_build_output_it_could_not_drop() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new("stays");
+    let src = rig.open("w");
+    rig.commit(&src, "x.txt", "not yet on main\n");
+    let out = build_output(&src, "out");
+    let locked = out.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("f"), "x").unwrap();
+    two_days_old(&rig.ws.join("w"));
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    // Root deletes it all the same: nothing to see then.
+    let root_deletes = fs::write(locked.join("probe"), "").is_ok();
+    let said = code(rig.work(&["sweep", "--unused", "1d"]), 0);
+    if !root_deletes {
+        mode(0o700);
+        assert!(
+            said.contains("1 commits not on main; build output ") && said.contains("cannot delete"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn the_tags_of_origin_are_not_work() {
     let rig = Rig::new("tags");
     // An old release on a side branch, one tag of each kind.

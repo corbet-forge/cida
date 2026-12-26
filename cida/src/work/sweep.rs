@@ -143,13 +143,29 @@ fn sweep(root: &Path, cutoff: Option<i64>, dry_run: bool) -> Report {
         let Some(cutoff) = cutoff.filter(|_| fetched) else {
             continue;
         };
-        for Output { path, dropped } in
-            drop_outputs(root, &dir, &work, Some(cutoff), dry_run).unwrap_or_default()
-        {
-            if let Ok(bytes) = dropped {
-                report.freed += bytes;
-                let what = format!("forgotten: build output {}, {would}dropped", path.display());
-                report.caught.push(line(&name, &work.owner, what));
+        // What stays is said on the workspace's line: a failed delete is not "nothing to drop".
+        let mut stays = Vec::new();
+        match drop_outputs(root, &dir, &work, Some(cutoff), dry_run) {
+            Ok(done) => {
+                for Output { path, dropped } in done {
+                    match dropped {
+                        Ok(bytes) => {
+                            report.freed += bytes;
+                            let path = path.display();
+                            let what = format!("forgotten: build output {path}, {would}dropped");
+                            report.caught.push(line(&name, &work.owner, what));
+                        }
+                        Err(why) => {
+                            stays.push(format!("build output {} stays: {why}", path.display()));
+                        }
+                    }
+                }
+            }
+            Err(why) => stays.push(format!("build output cannot be looked at: {why}")),
+        }
+        if let Some(open) = report.open.last_mut() {
+            for said in stays {
+                open.reason = format!("{}; {said}", open.reason);
             }
         }
     }
