@@ -1013,6 +1013,37 @@ fn the_log_and_the_lock_are_not_followed_through_symlinks() {
 }
 
 #[test]
+fn an_address_with_a_user_or_password_is_refused_and_never_repeated() {
+    let rig = Rig::new("credentials");
+    let workspace = rig.open("plain").parent().unwrap().to_owned();
+    for url in [
+        "https://someone:s3cretvalue@example.invalid/o/r.git",
+        "https://s3cretvalue@example.invalid/o/r.git",
+        "HTTP://s3cretvalue@example.invalid/o/r.git",
+        "ssh://git:s3cretvalue@example.invalid/o/r.git",
+        // also where the address would be refused for another reason
+        "https://s3cretvalue@",
+    ] {
+        for args in [
+            ["open", url, "--name", "other"].as_slice(),
+            ["add", url, "--in", "plain"].as_slice(),
+        ] {
+            let out = rig.work(args);
+            assert_eq!(out.status.code(), Some(2), "{url}");
+            let said = text(&out.stdout) + &text(&out.stderr);
+            assert!(said.contains("credential helper"), "{url}: {said}");
+            assert!(!said.contains("s3cretvalue"), "{said}");
+        }
+    }
+    assert_eq!(rig.names(), ["plain"]);
+    let clones = fs::read_dir(workspace).unwrap().count();
+    assert_eq!(clones, 1, "nothing was added");
+    // An account name over ssh is no secret: git is asked, and fails for its own reason.
+    let ssh = rig.work(&["open", "ssh://git@127.0.0.1:1/o/r.git", "--name", "ssh"]);
+    assert_eq!(ssh.status.code(), Some(1), "{}", text(&ssh.stderr));
+}
+
+#[test]
 fn names_urls_and_a_failed_open() {
     let rig = Rig::new("names");
     let origin = rig.origin.to_str().unwrap();

@@ -2,6 +2,10 @@
 
 Releases of the `cida` package (`cida` and `fleet-wait`).
 
+## Unreleased
+
+- `cida work open` and `add` refuse an address that carries a user or a password (for http and https any user part, for another scheme a password), without repeating it: use git's credential helper.
+
 ## 0.5.0
 
 ### New: `cida work`, workspaces that are closed again

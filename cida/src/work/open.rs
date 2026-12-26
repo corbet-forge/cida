@@ -47,6 +47,12 @@ fn source_of(url: &str) -> String {
 }
 
 fn check_url(command: &str, url: &str) -> Result<(), i32> {
+    // Before the refusals that print the address.
+    if carries_credentials(url) {
+        let why = "the address carries a user or a password: leave it out and let git's credential helper \
+                   supply it (the address is not repeated here)";
+        return Err(usage_err(command, why));
+    }
     if url.starts_with('-') || repo_base_name(url).is_empty() {
         let why = format!("'{url}' is not a git url with a repository name");
         return Err(usage_err(command, &why));
@@ -56,6 +62,22 @@ fn check_url(command: &str, url: &str) -> Result<(), i32> {
         return Err(usage_err(command, &why));
     }
     Ok(())
+}
+
+/// Whether the address holds what would stay behind in `work.json` and the clone's config: for http(s) any user
+/// part, for another `scheme://` a password. `git@host:path` and `ssh://git@host/path` name an account only.
+fn carries_credentials(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((user, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    let scheme = scheme.rsplit("::").next().unwrap_or_default();
+    scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("http")
+        || user.contains(':')
 }
 
 /// The clone's folder for this url, different from those of `clones`.
