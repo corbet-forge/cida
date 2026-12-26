@@ -438,7 +438,18 @@ fn cida_command() -> Command {
     }
     // An enclosing `cida admit run` (the test run itself) must not make these runs its members.
     cmd.env_remove("CIDA_ADMIT_HELD");
+    // Nothing inherited names the memory gate; each caller sets its own (`own_seats`).
+    cmd.env_remove("CIDA_ADMIT_SHARED_DIR");
+    cmd.env_remove("CIDA_ADMIT_SHARED_DIR_FILE");
     cmd
+}
+
+/// Seats of the test's own: with the machine's directory a run queues behind other sessions, and inside an
+/// admitted run it finds that run's booking among its parents and takes no seat.
+fn own_seats(cmd: &mut Command, state: &Path) {
+    let shared = state.join("shared");
+    std::fs::create_dir_all(&shared).expect("the test's seat directory");
+    cmd.env("CIDA_ADMIT_SHARED_DIR", &shared);
 }
 
 /// Threshold flags that keep unrelated host load from refusing admission,
@@ -470,11 +481,7 @@ fn admit_run_command(
     command: &[String],
 ) -> Command {
     let mut cmd = cida_command();
-    // Seats of the test's own: with the machine's directory a run queues behind other sessions, and inside an
-    // admitted run it finds that run's booking among its parents and takes no seat.
-    let shared = state.join("shared");
-    std::fs::create_dir_all(&shared).expect("the test's seat directory");
-    cmd.env("CIDA_ADMIT_SHARED_DIR", &shared);
+    own_seats(&mut cmd, state);
     cmd.args(["admit", "run", "--class", class, "--peak-mib"])
         .arg(peak_mib.to_string())
         .args(["--tasks-max"])
@@ -515,6 +522,7 @@ fn helper_env(mut cmd: Command, alloc_mib: Option<u64>, hold_secs: Option<u64>) 
 /// Start the real `cida guard` in the background.
 fn spawn_guard(root: &Path, state: &Path, extra: &[&str]) -> GuardProcess {
     let mut cmd = cida_command();
+    own_seats(&mut cmd, state);
     cmd.arg("guard").arg("--state-dir").arg(state).args(extra);
     let guard = GuardProcess::spawn(root.to_path_buf(), state.to_path_buf(), cmd);
     std::thread::sleep(Duration::from_millis(500));
@@ -522,7 +530,9 @@ fn spawn_guard(root: &Path, state: &Path, extra: &[&str]) -> GuardProcess {
 }
 
 fn status_json(state: &Path) -> serde_json::Value {
-    let out = cida_command()
+    let mut cmd = cida_command();
+    own_seats(&mut cmd, state);
+    let out = cmd
         .args(["status", "--json", "--state-dir"])
         .arg(state)
         .output()
@@ -773,7 +783,9 @@ fn real_scope_status_and_repo_peak_learning() {
 
     // Regression pin (owner policy 2026-12-21): the learned peak is what a
     // later `cida admit` for this class+repo resolves — PeakSource::Measured.
-    let out = cida_command()
+    let mut cmd = cida_command();
+    own_seats(&mut cmd, &state);
+    let out = cmd
         .args([
             "admit",
             "--class",
@@ -1181,7 +1193,9 @@ fn real_scope_endless_fork_child_stopped_at_once_under_tasks_max() {
         output_text(&third)
     );
 
-    let clear = cida_command()
+    let mut cmd = cida_command();
+    own_seats(&mut cmd, &state);
+    let clear = cmd
         .args(["guard", "clear", "fork-step-1", "--state-dir"])
         .arg(&state)
         .output()

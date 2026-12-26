@@ -11,6 +11,19 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// 2026-12-21T07:00:00Z, pinned so "today" is deterministic.
 const NOW: &str = "1797836400";
 
+/// `cida` with a memory gate of the test's own below `own`: never the machine's shared directory or state.
+fn cida(own: &Path) -> std::process::Command {
+    let shared = own.join("shared");
+    std::fs::create_dir_all(&shared).expect("mkdir shared");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cida"));
+    command
+        .env("CIDA_ADMIT_SHARED_DIR", shared)
+        .env_remove("CIDA_ADMIT_SHARED_DIR_FILE")
+        .env("CIDA_ADMIT_STATE", own.join("state"))
+        .env_remove("CIDA_ADMIT_HELD");
+    command
+}
+
 struct Fixture {
     root: PathBuf,
     proc: PathBuf,
@@ -98,8 +111,7 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        let bin = env!("CARGO_BIN_EXE_cida");
-        std::process::Command::new(bin)
+        cida(&self.root)
             .args(args)
             .arg("--proc-root")
             .arg(&self.proc)
@@ -343,8 +355,7 @@ fn status_seeded_swap_cache_reports_rates_and_paused_worker() {
         "workingset_refault_anon 1200\npswpin 5000\n",
     )
     .expect("rewrite vmstat");
-    let bin = env!("CARGO_BIN_EXE_cida");
-    let out = std::process::Command::new(bin)
+    let out = cida(&fx.root)
         .args(["status"])
         .arg("--proc-root")
         .arg(&fx.proc)
@@ -383,12 +394,7 @@ fn textfile_carries_the_gauges_and_keeps_the_old_file_when_the_ledger_is_gone() 
     let ledger = root.join("ledger");
     std::fs::create_dir_all(&ledger).expect("mkdir");
     let file = root.join("cida.prom");
-    let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_cida"))
-            .args(args)
-            .output()
-            .expect("run cida")
-    };
+    let run = |args: &[&str]| cida(&root).args(args).output().expect("run cida");
     let status = |now: &str| {
         let out = run(&[
             "status",

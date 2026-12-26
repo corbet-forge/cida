@@ -87,6 +87,19 @@ impl World {
         }
     }
 
+    /// `program` with a memory gate of this world's own: never the machine's shared directory or state.
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        let shared = self.root.join("shared");
+        std::fs::create_dir_all(&shared).expect("mkdir shared");
+        let mut command = std::process::Command::new(program);
+        command
+            .env("CIDA_ADMIT_SHARED_DIR", shared)
+            .env_remove("CIDA_ADMIT_SHARED_DIR_FILE")
+            .env("CIDA_ADMIT_STATE", &self.state)
+            .env_remove("CIDA_ADMIT_HELD");
+        command
+    }
+
     fn shim_link(&self) -> PathBuf {
         let shim_dir = self.root.join("shimbin");
         std::fs::create_dir_all(&shim_dir).expect("mkdir shim");
@@ -132,7 +145,8 @@ fn cida_nix_dry_run_classifies_and_books_nothing() {
         (&["evaluated"], "none", "0"),
     ];
     for (args, class, mib) in cases {
-        let out = std::process::Command::new(bin)
+        let out = w
+            .command(bin)
             .args(["nix", "--dry-run", "--real-nix"])
             .arg(&w.fixture)
             .args(["--proc-root"])
@@ -170,7 +184,8 @@ fn cida_nix_dry_run_classifies_and_books_nothing() {
     // No real nix anywhere on PATH: exit 2 in `cida nix --dry-run`.
     let empty = w.root.join("emptybin");
     std::fs::create_dir_all(&empty).expect("mkdir empty");
-    let out = std::process::Command::new(bin)
+    let out = w
+        .command(bin)
         .args(["nix", "--dry-run", "--"])
         .args(["--version"])
         .env("PATH", &empty)
@@ -195,7 +210,8 @@ fn cida_nix_allow_books_and_execs_with_env() {
     let w = World::new("allow", BIG);
     let bin = env!("CARGO_BIN_EXE_cida");
     let _ = w.shim_link();
-    let out = std::process::Command::new(bin)
+    let out = w
+        .command(bin)
         .args(["nix", "--refault-window-ms", "0", "--proc-root"])
         .arg(&w.proc)
         .arg("--cgroup-root")
@@ -228,7 +244,8 @@ fn cida_nix_refusal_warns_and_runs_unbooked() {
     let w = World::new("refuse", SMALL);
     let bin = env!("CARGO_BIN_EXE_cida");
     let _ = w.shim_link();
-    let out = std::process::Command::new(bin)
+    let out = w
+        .command(bin)
         .args(["nix", "--refault-window-ms", "0", "--proc-root"])
         .arg(&w.proc)
         .arg("--cgroup-root")
@@ -263,7 +280,8 @@ fn cida_nix_wait_timeout_refuses_then_runs_unbooked() {
     let bin = env!("CARGO_BIN_EXE_cida");
     let _ = w.shim_link();
     let started = std::time::Instant::now();
-    let out = std::process::Command::new(bin)
+    let out = w
+        .command(bin)
         .args([
             "nix",
             "--wait",
@@ -311,7 +329,8 @@ fn cida_nix_reentry_skips_booking_and_forwards_byte_identical() {
     // Even with an unreadable memory snapshot the booked child must sail through:
     // breaking meminfo proves the admit gate is never consulted.
     std::fs::remove_file(w.proc.join("meminfo")).expect("rm");
-    let out = std::process::Command::new(bin)
+    let out = w
+        .command(bin)
         .args(["nix", "--", "flake", "check", "--extra", "a b"])
         .env("PATH", w.path_env())
         .env("CID_NIX_BOOKED", "1")
@@ -345,7 +364,8 @@ fn shim_mode_propagates_exit_code_and_missing_real_nix_is_127() {
     let w = World::new("shim", BIG);
     let shim = w.shim_link();
     // --version books nothing and reaches the fixture; its exit 7 is the shim's.
-    let out = std::process::Command::new(&shim)
+    let out = w
+        .command(&shim)
         .args(["--version"])
         .env("PATH", w.path_env())
         .env("FIXTURE_LOG", &w.log)
@@ -365,7 +385,8 @@ fn shim_mode_propagates_exit_code_and_missing_real_nix_is_127() {
 
     // A shim whose PATH holds no real nix (only its own directory, excluded):
     // exit 127 with one clear line. Hidden roots keep the test off the host /proc.
-    let out = std::process::Command::new(&shim)
+    let out = w
+        .command(&shim)
         .args(["--proc-root"])
         .arg(&w.proc)
         .arg("--cgroup-root")
@@ -397,7 +418,8 @@ fn a_nix_classes_peak_is_neither_recorded_nor_booked_from_a_record() {
     let w = World::new("recorded", BIG);
     let bin = env!("CARGO_BIN_EXE_cida");
     let booked = |args: &[&str]| {
-        let out = std::process::Command::new(bin)
+        let out = w
+            .command(bin)
             .args(["nix", "--dry-run", "--real-nix"])
             .arg(&w.fixture)
             .arg("--proc-root")
@@ -414,7 +436,8 @@ fn a_nix_classes_peak_is_neither_recorded_nor_booked_from_a_record() {
     };
     // What a scope around the client measures leaves out the daemon's builds: it is not taken.
     for class in ["nix", "nix-flake-check"] {
-        let out = std::process::Command::new(bin)
+        let out = w
+            .command(bin)
             .args(["admit", "record", "--class", class])
             .args(["--peak-mib", "1000", "--state-dir"])
             .arg(&w.state)
@@ -442,7 +465,7 @@ fn cida_nix_settings_env_and_flags_resize_the_booking() {
     let w = World::new("sizes", BIG);
     let bin = env!("CARGO_BIN_EXE_cida");
     let dry = |extra: Vec<String>| {
-        let mut cmd = std::process::Command::new(bin);
+        let mut cmd = w.command(bin);
         cmd.args(["nix", "--dry-run", "--real-nix"])
             .arg(&w.fixture)
             .args(["--proc-root"])
@@ -468,7 +491,8 @@ fn cida_nix_settings_env_and_flags_resize_the_booking() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-    let out = std::process::Command::new(bin)
+    let out = w
+        .command(bin)
         .args(["nix", "--dry-run", "--real-nix"])
         .arg(&w.fixture)
         .args(["--proc-root"])
