@@ -34,6 +34,8 @@ nix = { version = "0.32", default-features = false, features = ["resource"] }
 base64 = "0.23"
 rustix = { version = "1", features = ["fs", "event", "process"] }
 signal-hook = "0.4"
+# the host name, asked of the kernel
+cevt = { git = "https://git.corbet.ch/corbet-infra/chqe.git", rev = "cb534725b1967dc24abfeb85eb84f3c8ee319c1b", version = "0.1.0" }
 
 [lints.rust]
 unsafe_code = "forbid"

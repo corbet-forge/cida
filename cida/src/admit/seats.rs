@@ -286,9 +286,7 @@ fn parse(id: &str, text: &str) -> Option<Seat> {
 }
 
 fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|h| h.trim().to_string())
-        .unwrap_or_default()
+    cevt::host_name(None).unwrap_or_default()
 }
 
 /// The pids of this process's parents, up to init.

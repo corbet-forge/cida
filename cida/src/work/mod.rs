@@ -110,8 +110,8 @@ fn default_owner() -> String {
         return owner;
     }
     let login = env_value("USER").or_else(|| env_value("LOGNAME"));
-    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    format!("{}@{}", login.as_deref().unwrap_or("unknown"), host.trim())
+    let host = cevt::host_name(None).unwrap_or_default();
+    format!("{}@{host}", login.as_deref().unwrap_or("unknown"))
 }
 
 struct Parsed {
