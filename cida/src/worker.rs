@@ -9,7 +9,9 @@ use serde::Serialize;
 
 use crate::keep::{self, NotKept, Offer};
 use crate::ledger::cli::lease_end;
-use crate::ledger::model::{ItemDetails, ItemKind, ItemState, Outcome, WorkItem, Zone};
+use crate::ledger::model::{
+    ItemDetails, ItemKind, ItemState, LedgerError, Outcome, WorkItem, Zone,
+};
 use crate::ledger::store::LedgerState;
 use crate::ledger::{check_person, current_epoch, default_ledger_dir, Ledger};
 
@@ -68,6 +70,15 @@ enum Miss {
     Piece(Not),
     /// The forge's main of its repository could not be had.
     Forge(NotKept),
+    /// The ledger itself cannot be read or written: no other piece will fare better.
+    Ledger(Not),
+}
+
+fn from_ledger(why: LedgerError) -> Miss {
+    match why {
+        LedgerError::Io(_) | LedgerError::Corrupt(_) => Miss::Ledger(refused(why)),
+        why => Miss::Piece(refused(why)),
+    }
 }
 
 impl From<Not> for Miss {
@@ -79,7 +90,7 @@ impl From<Not> for Miss {
 impl From<Miss> for Not {
     fn from(miss: Miss) -> Not {
         match miss {
-            Miss::Piece(not) => not,
+            Miss::Piece(not) | Miss::Ledger(not) => not,
             Miss::Forge(why) => not_kept(why),
         }
     }
@@ -260,7 +271,7 @@ impl Taker<'_> {
             None => self
                 .ledger
                 .commission_attempt(&slice.id, current_epoch())
-                .map_err(refused)?,
+                .map_err(from_ledger)?,
         };
         let now = current_epoch();
         let renewed = attempt.state == ItemState::Running && attempt.lease.is_some();
@@ -278,7 +289,7 @@ impl Taker<'_> {
                 .ledger
                 .acquire_lease(&attempt.id, self.holder, 0, self.ttl, now),
         }
-        .map_err(refused)?;
+        .map_err(from_ledger)?;
         let ItemDetails::Attempt(made) = &leased.details else {
             return Err(refused(format!("{} is not an attempt", leased.id)).into());
         };
@@ -340,8 +351,12 @@ impl Taker<'_> {
                     }
                     unread.insert(&slice.repo, why);
                 }
+                Err(Miss::Ledger(why)) => return Err(why),
+                Err(Miss::Forge(why)) => {
+                    eprintln!("cida take: {why}; this piece was passed over");
+                }
                 // Somebody was faster, or it cannot be started yet: the next one.
-                Err(_) => {}
+                Err(Miss::Piece(_)) => {}
             }
         }
         if unread.is_empty() {

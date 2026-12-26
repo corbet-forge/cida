@@ -516,6 +516,33 @@ fn who_made_it_is_said_at_hand_in() {
     assert_eq!(code, 0, "{err}");
 }
 
+/// A ledger that cannot be written is not "nothing waits".
+#[test]
+fn a_take_says_that_the_ledger_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new("readonly");
+    rig.slice();
+    let dir = rig.root.join("ledger");
+    let locked: Vec<_> = std::fs::read_dir(&dir)
+        .expect("ledger dir")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| !path.extension().is_some_and(|end| end == "lock"))
+        .collect();
+    let mode = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    locked.iter().for_each(|path| mode(path, 0o400));
+    mode(&dir, 0o500);
+    // Root writes all the same: nothing to see then.
+    let root_writes = std::fs::write(dir.join("probe"), "").is_ok();
+    let (code, _, err) = rig.cida(&["take", "--holder", "agent", "--zone", "private"]);
+    mode(&dir, 0o700);
+    locked.iter().for_each(|path| mode(path, 0o600));
+    if !root_writes {
+        assert_eq!(code, 1, "{err}");
+    }
+}
+
 #[test]
 fn a_piece_is_given_only_for_a_zone_the_taker_names() {
     let rig = Rig::new("zones");
