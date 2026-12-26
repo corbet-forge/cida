@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# forge-ci-status <owner/repo> [commit]   (commit: a full or abbreviated id in lowercase hex)
+# forge-ci-status --actions <owner/repo>  prints "on" or "off": the repository's Actions switch on the forge (applied
+#                                          from the forge declaration), exit 0; 1 when it cannot be read
+#
+# Read-only: prints the CI RUNS of a repository on the forge (one line per workflow run: commit, workflow,
+# status, last change), newest first, and answers with its exit code for one commit. The verdict below decides
+# which runs count; with no declaration at the commit every run counts, as before.
+#   0 = the newest run of every verdict workflow of that commit succeeded (an older failed run of a workflow
+#       that was run again and passed does not count: the newest run of each workflow decides)
+#   3 = a verdict run of that commit is still waiting, blocked or running
+#   1 = the newest verdict run of a workflow of that commit failed or was skipped
+#   5 = the newest verdict run of a workflow of that commit was cancelled and none failed: no result (not red;
+#       landing treats it like no run: a dispatched run or the guard decides)
+#   4 = the forge has no verdict run at all for that commit (a verdict workflow that does not run on that push,
+#       or not started yet): NOT CHECKED; never "green", and it no longer means "older than the newest runs"
+#   6 = no verdict run and the repository's Actions are off: NOT CHECKED, and no run will start by itself
+# Without a commit it only lists the newest runs and exits 0.
+# forge-ci-status --jobs <owner/repo> <full sha> prints one JSON array, one entry per run of that commit:
+# {"id", "workflow" (the workflow file), "status", "started", "jobs": [{"name", "status", "attempt"}]}. Exit 0, 1 when
+# anything cannot be read. Every run of the commit, whatever its trigger; no verdict is judged here.
+# forge-ci-status --verdict-set <owner/repo> <commit> prints the verdict set declared at that commit (below), one
+# "job<TAB>workflow file" line each. Exit 0; 4 when the commit declares none; 1 when it cannot be read, or when
+# [verdict] jobs names a job that .ci/jobs.json does not have (the set would silently be one job short).
+#
+# The verdict set (changed 2026-12-20): a commit's exit code is decided only by the workflows that ARE the
+# repository's verdict, read from the repository's own declaration at that commit, and never by a run's trigger
+# type. The declaration is `.ci/jobs.json` (the ccid inventory): a job counts when ccid declares it running on
+# a push (no `events`, or `events` contains "push"); its workflow is the job's `workflow` field, the file
+# `.forgejo/workflows/<workflow>.yml`, and runs are matched to it by the run's `workflow_id` (the file name,
+# e.g. "ci.yml"). When `.ci/ccid.toml` at that commit declares a `[verdict] jobs` list, those jobs are the
+# verdict instead: that is ccid's own definition of the jobs that gate landing (its `gating_jobs`: "[verdict]
+# jobs, else verify", and its release preflight uses the same list), so a push job outside that list cannot
+# block landing. Without `[verdict]`, every push job is the verdict — the faithful fallback for a repository
+# that has not named its gating jobs, and one that still excludes manual-only workflows. `release.yml` is
+# never part of the verdict (ccid plans its jobs manual-only and reserves that workflow). A dispatched re-run
+# of a verdict workflow still counts (its newest run decides); a run outside the verdict set is still listed,
+# marked "not part of the verdict", and never decides. No `.ci/jobs.json` at the commit (HTTP 404) keeps the
+# old behaviour — every run counts — so a repository without a ccid declaration reads as before; any other
+# failed read of the declaration exits 1 (fail closed: never silently fall back to a wider or narrower set).
+#
+# A commit's runs are read with the server's own filter (actions/runs?head_sha=<full sha>), so a commit whose
+# runs are older than the repository's newest 50 is still found (changed 2026-12-20: the tool used to search only
+# the newest 50 runs and read an older red head as "no run"). A commit given as a prefix is first resolved to its
+# full sha by the forge (git/commits/<prefix>); a prefix the forge does not know exits 4.
+# It reads RUNS, not tasks (changed 2026-12-20): a task exists only once a runner has taken a job, so a
+# queued run was invisible and a commit with one finished job and one queued workflow read as green.
+# The forge read token is used inside this process only: never printed, never in a command line (curl reads the
+# header from its standard input), and sent only to the declared forge: the base address is `api_url` of the same
+# sops file that holds the token; a FORGE_API that differs from it is refused before the token is decrypted.
+# Settings: FORGE_TOKEN_SOPS (required: a sops file with the keys api_url and api_token), FORGE_API (optional, must equal api_url).
+# Test hook: FORGE_CI_STATUS_TEST=1 never decrypts anything, uses a fixed dummy token and requires FORGE_API on
+# http://127.0.0.1 (test.sh).
+set -euo pipefail
+actions_mode=
+[ "${1:-}" = --actions ] && { actions_mode=1; shift; }
+jobs_mode=
+[ "${1:-}" = --jobs ] && { jobs_mode=1; shift; }
+set_mode=
+[ "${1:-}" = --verdict-set ] && { set_mode=1; shift; }
+repo=${1:?usage: forge-ci-status <owner/repo> [commit] | forge-ci-status --actions <owner/repo>}
+sha=${2:-}
+case $repo in */*) ;; *) echo "forge-ci-status: the repository is owner/repo" >&2; exit 2 ;; esac
+if [ "${FORGE_CI_STATUS_TEST:-}" = 1 ]; then
+  api=${FORGE_API:-}
+  case $api in http://127.0.0.1:*) tok=dummy-test-token ;; *) echo "forge-ci-status: the test hook needs FORGE_API on http://127.0.0.1" >&2; exit 2 ;; esac
+  proto=http
+else
+  secrets=${FORGE_TOKEN_SOPS:?forge-ci-status: set FORGE_TOKEN_SOPS (sops file with api_url and api_token)}
+  declared=$(sops -d --extract '["api_url"]' "$secrets") || { echo "forge-ci-status: cannot read the declared forge address" >&2; exit 2; }
+  case $declared in https://*) ;; *) echo "forge-ci-status: the declared forge address is not https" >&2; exit 2 ;; esac
+  api=${FORGE_API:-$declared}
+  [ "$api" = "$declared" ] || { echo "forge-ci-status: refusing FORGE_API $api: the token goes only to the declared forge $declared" >&2; exit 2; }
+  tok=$(sops -d --extract '["api_token"]' "$secrets")
+  proto=https
+fi
+# No redirects are followed (no -L), so the header cannot travel to another host.
+get() { printf 'header = "Authorization: token %s"\n' "$tok" | curl -q -fsS -m 30 --proto "=$proto" -K - "$api/repos/$repo/$1"; }
+# A declaration read whose HTTP status is wanted (404 carries one meaning, any other failure another):
+# writes the body to the file named by $2, leaves the status in $decl_status, and fails when curl itself
+# fails. It must not run in a command substitution, or $decl_status would be lost in the subshell.
+decl_status=
+get_status() { local code_file; code_file=$(mktemp) || return 1
+  printf 'header = "Authorization: token %s"\n' "$tok" | curl -q -sS -m 30 --proto "=$proto" -K - -o "$2" -w '%{http_code}' "$api/repos/$repo/$1" > "$code_file" || { rm -f "$code_file"; return 1; }
+  decl_status=$(cat "$code_file"); rm -f "$code_file"; }
+if [ -n "$actions_mode" ]; then
+  [ -z "$sha" ] || { echo "usage: forge-ci-status --actions <owner/repo>" >&2; exit 2; }
+  info=$(printf 'header = "Authorization: token %s"\n' "$tok" | curl -q -fsS -m 30 --proto "=$proto" -K - "$api/repos/$repo") || { unset tok; echo "forge-ci-status: cannot read the Actions switch of $repo" >&2; exit 1; }
+  has_actions=$(jq -r '.has_actions' <<< "$info" 2> /dev/null) || { unset tok; echo "forge-ci-status: cannot read the Actions switch of $repo" >&2; exit 1; }
+  unset tok
+  case $has_actions in true) echo on ;; false) echo off ;; *) echo "forge-ci-status: cannot read the Actions switch of $repo" >&2; exit 1 ;; esac
+  exit 0
+fi
+if [ -n "$jobs_mode" ]; then
+  unreadable() { unset tok; echo "forge-ci-status: cannot read the jobs of $repo at ${sha:0:12}" >&2; exit 1; }
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "usage: forge-ci-status --jobs <owner/repo> <full sha>" >&2; exit 2; }
+  out='[]' page=1
+  while :; do
+    runs=$(get "actions/runs?head_sha=$sha&page=$page&limit=50") || unreadable
+    rows=$(jq -r --arg s "$sha" '(.workflow_runs // .runs // .)[] | select(.commit_sha == $s) | [.id, .workflow_id, .status, (.started // "")] | @tsv' <<< "$runs" 2> /dev/null) || unreadable
+    got=$(jq -r '(.workflow_runs // .runs // .) | length' <<< "$runs" 2> /dev/null) || unreadable
+    while IFS=$'\t' read -r id wf st started; do
+      [ -n "$id" ] || continue
+      jobs=$(get "actions/runs/$id/jobs") || unreadable
+      out=$({ printf '%s\n' "$out"; printf '%s\n' "$jobs"; } | jq -sc --argjson id "$id" --arg w "$wf" --arg st "$st" --arg t "$started" \
+        '.[0] + [{id: $id, workflow: $w, status: $st, started: $t, jobs: [(.[1] | (.jobs? // .))[] | {name, status, attempt}]}]' 2> /dev/null) || unreadable
+    done <<< "$rows"
+    [ "$got" -lt 50 ] && break
+    page=$((page + 1))
+    [ "$page" -le 20 ] || unreadable
+  done
+  unset tok
+  printf '%s\n' "$out"
+  exit 0
+fi
+fmt='(.workflow_runs // .runs // .)[]? | [(.commit_sha // "?")[0:7], (.workflow_id // .title // "?"), .status, ((.updated // "")[0:19])] | @tsv'
+dir_listing=$(mktemp) || { unset tok; echo "forge-ci-status: cannot read the runs of $repo" >&2; exit 1; }
+if [ -z "$sha" ]; then
+  runs=$(get "actions/runs?page=1&limit=50") || { unset tok; echo "forge-ci-status: cannot read the runs of $repo" >&2; exit 1; }
+  unset tok
+  jq -r "$fmt" <<< "$runs" > "$dir_listing" 2> /dev/null || { rm -f "$dir_listing"; echo "forge-ci-status: cannot read the runs of $repo" >&2; exit 1; }
+  head -12 "$dir_listing" | tr '\t' ' '
+  rm -f "$dir_listing"
+  exit 0
+fi
+case $sha in
+  *[!0-9a-f]*) echo "forge-ci-status: $sha is not a commit id (hex)" >&2; exit 2 ;;
+esac
+full=$sha
+if [ "${#sha}" -ne 40 ]; then
+  if ! full=$(get "git/commits/$sha?stat=false&verification=false&files=false" 2> /dev/null | jq -r '.sha // empty') || [ -z "$full" ]; then
+    unset tok
+    echo "forge-ci-status: the forge knows no commit $sha in $repo" >&2
+    exit 4
+  fi
+fi
+fail1() { unset tok; rm -f "${decl_file:-}" "${toml_file:-}" "${all_file:-}"; echo "$1" >&2; exit 1; }
+# The verdict set, from the repository's declaration at this commit (see the header): "every" when there is
+# no declaration (every run counts, as before), otherwise one workflow file name per line (possibly empty:
+# a declared but empty verdict decides nothing, which reads as no verdict run below, never as every run).
+# A failed read other than a 404 fails closed (exit 1) before any run is read.
+page=1
+verdict_workflows=every
+verdict_note=
+decl_file=$(mktemp) || { unset tok; echo "forge-ci-status: cannot read the verdict declaration (.ci/jobs.json) of $repo at ${full:0:12}" >&2; exit 1; }
+toml_file=$(mktemp) || { unset tok; rm -f "$decl_file"; echo "forge-ci-status: cannot read the verdict declaration (.ci/ccid.toml) of $repo at ${full:0:12}" >&2; exit 1; }
+all_file=$(mktemp) || { unset tok; rm -f "$decl_file" "$toml_file"; echo "forge-ci-status: cannot read the runs of $repo at ${full:0:12}" >&2; exit 1; }
+printf '[]' > "$all_file"
+if get_status "raw/.ci/jobs.json?ref=$full" "$decl_file"; then
+  if [ "$decl_status" = 200 ]; then
+    decl_has_verdict=
+    if get_status "raw/.ci/ccid.toml?ref=$full" "$toml_file" && [ "$decl_status" = 200 ]; then
+      # Read [verdict] jobs as TOML (python3 with tomllib, present on every host without installing).
+      # A value that is not a flat list of quoted strings, or any TOML parse error, fails closed.
+      # The reader itself first, so a host without it is not reported as the repository's fault.
+      python3 -I -c 'import tomllib' > /dev/null 2>&1 || fail1 "forge-ci-status: python3 with tomllib is needed to read [verdict] jobs of .ci/ccid.toml ($repo at ${full:0:12})"
+      vjobs_file=$(mktemp) || fail1 "forge-ci-status: cannot read [verdict] jobs of .ci/ccid.toml of $repo at ${full:0:12}"
+      if ! python3 -I -c '
+import sys, tomllib
+path = sys.argv[1]
+try:
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+except Exception:
+    sys.exit(1)
+verdict = data.get("verdict")
+if not isinstance(verdict, dict):
+    sys.exit(0)
+jobs = verdict.get("jobs")
+if jobs is None:
+    sys.exit(0)
+if not isinstance(jobs, list) or not all(isinstance(j, str) for j in jobs):
+    sys.exit(1)
+for j in jobs:
+    sys.stdout.write(j + "\n")
+' "$toml_file" > "$vjobs_file" 2> /dev/null; then
+        rm -f "$vjobs_file"
+        fail1 "forge-ci-status: cannot read [verdict] jobs of .ci/ccid.toml of $repo at ${full:0:12}"
+      fi
+      vjobs=$(cat "$vjobs_file")
+      rm -f "$vjobs_file"
+      # An absent [verdict] jobs (or an empty list) is not a declaration: fall back below.
+      if [ -n "$vjobs" ]; then decl_has_verdict=1; fi
+    elif [ "$decl_status" != 404 ]; then
+      fail1 "forge-ci-status: cannot read the verdict declaration (.ci/ccid.toml) of $repo at ${full:0:12} (HTTP $decl_status)"
+    fi
+    rm -f "$toml_file"; toml_file=$(mktemp) || fail1 "forge-ci-status: cannot read the verdict declaration (.ci/ccid.toml) of $repo at ${full:0:12}"
+    if [ -n "${decl_has_verdict:-}" ]; then
+      verdict_pairs=$(jq -r --arg jobs "$vjobs" '[($jobs | split("\n")) as $want | (.jobs // {}) | to_entries[] | select(.key as $k | $want | index($k)) | "\(.key)\t\(.value.workflow + ".yml")"] | .[]' "$decl_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the verdict declaration (.ci/jobs.json) of $repo at ${full:0:12}"
+      verdict_note="verdict: [verdict] jobs ($vjobs) of .ci/ccid.toml"
+      if [ -n "$set_mode" ]; then
+        missing=$(jq -r --arg jobs "$vjobs" '(($jobs | split("\n")) - ((.jobs // {}) | keys)) | .[0] // empty' "$decl_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the verdict declaration (.ci/jobs.json) of $repo at ${full:0:12}"
+        [ -z "$missing" ] || fail1 "forge-ci-status: [verdict] jobs names $missing, which .ci/jobs.json of $repo at ${full:0:12} does not have"
+      fi
+    else
+      verdict_pairs=$(jq -r '[.jobs // {} | to_entries[] | select((.value.events // [] | index("push")) or ((.value.events // []) | length == 0)) | "\(.key)\t\(.value.workflow + ".yml")"] | .[]' "$decl_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the verdict declaration (.ci/jobs.json) of $repo at ${full:0:12}"
+      verdict_note="verdict: every push job of .ci/jobs.json"
+    fi
+    # release.yml is never part of the verdict.
+    verdict_pairs=$(awk -F '\t' 'NF == 2 && $2 != "release.yml"' <<< "$verdict_pairs")
+    verdict_workflows=$(cut -f2 <<< "$verdict_pairs" | sort -u)
+  elif [ "$decl_status" = 404 ]; then
+    verdict_workflows=every
+  else
+    fail1 "forge-ci-status: cannot read the verdict declaration (.ci/jobs.json) of $repo at ${full:0:12} (HTTP $decl_status)"
+  fi
+else
+  fail1 "forge-ci-status: cannot read the verdict declaration (.ci/jobs.json) of $repo at ${full:0:12}"
+fi
+rm -f "$decl_file"
+if [ -n "$set_mode" ]; then
+  unset tok
+  rm -f "$toml_file" "$all_file"
+  [ "$verdict_workflows" != every ] && [ -n "$verdict_pairs" ] || { echo "forge-ci-status: ${full:0:12} of $repo declares no verdict set" >&2; exit 4; }
+  printf '%s\n' "$verdict_pairs"
+  exit 0
+fi
+next_all=$(mktemp) || fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"
+while :; do
+  runs_file=$(mktemp) || { rm -f "$next_all"; fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"; }
+  get_status "actions/runs?head_sha=$full&page=$page&limit=50" "$runs_file" || { rm -f "$next_all" "$runs_file"; fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"; }
+  runs=$(cat "$runs_file"); rm -f "$runs_file"
+  # The forge has no runs address at all (404) for a repository whose Actions switch is off: that is "no run",
+  # answered below as 6. A 404 with the switch on, or an unreadable switch, stays a failed read.
+  if [ "$decl_status" = 404 ] && [ "$page" -eq 1 ] && [ "$("$0" --actions "$repo" 2> /dev/null)" = off ]; then break; fi
+  [ "$decl_status" = 200 ] || { rm -f "$next_all"; fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12} (HTTP $decl_status)"; }
+  got=$(jq -r '(.workflow_runs // .runs // .) | length' <<< "$runs" 2> /dev/null) || { rm -f "$next_all"; fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"; }
+  # No JSON that can grow with the run count may be an argv element (Linux caps one argument at
+  # 128 KiB): the accumulated runs and this page travel on stdin / in files, never via --argjson.
+  jq -c --arg s "$full" --slurpfile acc "$all_file" '$acc[0] + [(.workflow_runs // .runs // .)[]? | select((.commit_sha // "") == $s)]' <<< "$runs" > "$next_all" 2> /dev/null || { rm -f "$next_all"; fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"; }
+  mv "$next_all" "$all_file"
+  next_all=$(mktemp) || fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"
+  case $got in ''|*[!0-9]*) rm -f "$next_all"; fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}" ;; esac
+  [ "$got" -lt 50 ] && break
+  page=$((page + 1))
+  [ "$page" -le 20 ] || break
+done
+rm -f "$next_all"
+unset tok
+# The newest run of each workflow (highest run id) decides; the older ones are listed as superseded.
+rows=$(jq -r 'group_by(.workflow_id // .title // "?") | map(max_by(.id // .run_number // 0)) | sort_by(-(.id // .run_number // 0)) | .[]
+  | [(.commit_sha // "?")[0:7], (.workflow_id // .title // "?"), .status, ((.updated // "")[0:19])] | @tsv' "$all_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"
+verdict_rows=$rows
+if [ "$verdict_workflows" != every ]; then
+  verdict_rows=$(jq -r --arg wf "$verdict_workflows" '
+    ($wf | split("\n") | map(select(length > 0))) as $set
+    | [.[] | select((.workflow_id // .title // "?") as $w | $set | index($w))]
+    | group_by(.workflow_id // .title // "?")
+    | map(max_by(.id // .run_number // 0))
+    | sort_by(-(.id // .run_number // 0))[]
+    | [(.commit_sha // "?")[0:7], (.workflow_id // .title // "?"), .status, ((.updated // "")[0:19])] | @tsv' "$all_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"
+fi
+superseded=$(jq -r '[group_by(.workflow_id // .title // "?")[] | length - 1] | add // 0' "$all_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"
+rm -f "$all_file" "$toml_file"
+# No run is an answer of its own, neither red (1) nor green (0): 6 where the Actions switch is off, else 4.
+unchecked() {
+  if [ "$("$0" --actions "$repo" 2> /dev/null)" = off ]; then
+    echo "forge-ci-status: Actions are off for $repo and there is $1 for ${full:0:12}: NOT CHECKED" >&2
+    exit 6
+  fi
+  echo "forge-ci-status: $1 for ${full:0:12} in $repo" >&2
+  exit 4
+}
+[ -n "$rows" ] || unchecked "no run"
+n=0
+while IFS=$'\t' read -r c wf st1 up; do
+  n=$((n + 1)); [ "$n" -le 12 ] || break
+  if [ "$verdict_workflows" != every ] && ! grep -Fxq -- "$wf" <<< "$verdict_workflows"; then
+    printf '%s %s %s %s not part of the verdict\n' "$c" "$wf" "$st1" "$up"
+  else
+    printf '%s %s %s %s\n' "$c" "$wf" "$st1" "$up"
+  fi
+done <<< "$rows"
+if [ "$verdict_workflows" != every ]; then echo "forge-ci-status: $verdict_note" >&2; fi
+[ "$superseded" -eq 0 ] || echo "forge-ci-status: $superseded older run(s) of the same workflows superseded by a newer run" >&2
+st=$(cut -f3 <<< "$verdict_rows")
+[ -n "$st" ] || unchecked "no verdict run"
+if grep -q -E '^(failure|skipped)$' <<< "$st"; then exit 1; fi
+if grep -q -v -E '^(success|cancelled)$' <<< "$st"; then exit 3; fi
+if grep -q -x cancelled <<< "$st"; then exit 5; fi
+exit 0

@@ -10,6 +10,11 @@ jobs = ["verify"]
 
 # Formatting, Clippy with warnings denied and the unit tests of every member of the workspace. The tests run `git` against throwaway
 # repositories and put stubs of `ssh` and `curl` on the path of the programs they start: nothing leaves the machine.
+# The shell tools beside the cida crate (offline, against a fake forge; needs python3, curl and jq).
+[checks.scripts]
+kind = "commands"
+commands = [["bash", "contrib/forge-ci/test.sh"], ["bash", "contrib/forge-ci/test-census.sh"]]
+
 [checks.test]
 kind = "cargo"
 workspace = true
@@ -17,7 +22,7 @@ workspace = true
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test"]
+checks = ["test", "scripts"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 

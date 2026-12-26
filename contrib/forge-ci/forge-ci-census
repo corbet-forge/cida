@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016,SC2181,SC2319,SC2329
+# forge-ci-census [--md FILE] [--tsv FILE] [--only OWNER/NAME ...]
+#
+# Read-only census of every non-empty forge repository whose default branch holds .ci/ccid.toml
+# (the organisations in FORGE_CI_CENSUS_SKIP_ORGS excluded), or of --only the named repositories subject to the
+# same eligibility (non-empty, not in a skipped organisation, .ci/ccid.toml on the default branch).
+# For each repository it reads the default branch, the head sha, whether Actions is on, and the
+# exit of the sibling forge-ci-status for the head (the sibling is the one source of truth for
+# that exit). For a red head (exit 1) it adds the failing workflow(s) and their failing job
+# names, and "red since": the date of the oldest run in the current unbroken non-success streak
+# of the failing workflow on the default branch (counting push and workflow_dispatch runs),
+# the number of runs in that streak, and the last green run (date and abbreviated sha) or
+# "none in its newest N runs on <branch>", where N is that workflow's push/dispatch runs
+# on the branch. A census makes "red since" a number someone reads: red mains
+# stood six weeks unseen before it. Run it on demand and after each landing batch; it is not a
+# timer and never loops.
+#
+# Only an HTTP 404 from the .ci/ccid.toml probe skips a repository. Any other probe failure
+# (a timeout, a 5xx, a 401, ...) is an "unread" row, counted as "unread N" in the summary:
+# its exit column is "unread" and its last column carries the reason. A sibling exit 2
+# (usage or a sops failure) is likewise an "error" row, counted as "error N".
+#
+# Output: TSV (stdout by default, or --tsv FILE) with columns repo, branch, head(12), exit,
+# actions(on/off), failing workflow, failing jobs, red since, red runs, last green; sorted by
+# repository. For unread and error rows the last column carries the reason instead of a last
+# green run. --md FILE additionally writes a markdown report atomically (temporary file in the
+# destination directory, then rename): a Generated header line, a count table, the red list
+# sorted by red since (oldest first) with every column, then the no-run and cancelled lists
+# (repo, head). The last line of stderr is one summary line for a status generator:
+#   forge-ci-census: N repositories: G green, R red (oldest red since YYYY-MM-DD), P running,
+#   U no run, C cancelled, A Actions off, UN unread, E error
+# Categories are disjoint and sum to N: unread and error take precedence, then Actions off
+# (has_actions false) takes precedence over the exit code; otherwise exit 0 green, 1 red,
+# 3 running, 5 cancelled, anything else no run.
+# With no red repository the oldest red since is printed as "-". Exit 0 when the census ran
+# (whatever it found), 1 when the forge could not be listed, 2 on usage errors.
+# Four repositories are read in parallel (xargs -P 4); there is no other throttle.
+# Run listings are read at most 20 pages at 50 runs per page (1000 runs).
+#
+# The forge read token lives in a 0600 file in this tool's temporary directory, read by the
+# request function and fed to curl -K - from stdin: never printed, never in a command line,
+# never exported. Children are run with `env -u tok` (the parallel workers and the sibling
+# forge-ci-status, which reads its own token and must not inherit ours). The token is sent
+# only to the declared forge: the base
+# address is `api_url` of the same sops file that holds the token; a FORGE_API that differs from
+# it is refused before the token is decrypted. No redirects are followed (no -L), so the header
+# cannot travel to another host.
+# Test hook: FORGE_CI_CENSUS_TEST=1 never decrypts anything, uses a fixed dummy token and
+# requires FORGE_API on http://127.0.0.1 (test-census.sh). It is passed through to the sibling
+# forge-ci-status as FORGE_CI_STATUS_TEST=1 with the same FORGE_API.
+# Settings: FORGE_TOKEN_SOPS (required, as for forge-ci-status), FORGE_CI_CENSUS_SKIP_ORGS (organisations left out, space separated).
+# FORGE_CI_CENSUS_TIMEOUT overrides the per-request curl timeout in seconds (default 60).
+set -uo pipefail
+md_file=
+tsv_file=
+only_repos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --md)
+      [ $# -ge 2 ] || { echo "forge-ci-census: --md needs a file" >&2; exit 2; }
+      md_file=$2; shift 2 ;;
+    --tsv)
+      [ $# -ge 2 ] || { echo "forge-ci-census: --tsv needs a file" >&2; exit 2; }
+      tsv_file=$2; shift 2 ;;
+    --only)
+      shift
+      n0=${#only_repos[@]}
+      while [ $# -gt 0 ]; do
+        case $1 in --*) break ;; esac
+        case $1 in */*) ;; *) echo "forge-ci-census: --only needs owner/repo names" >&2; exit 2 ;; esac
+        only_repos+=("$1"); shift
+      done
+      [ "${#only_repos[@]}" -gt "$n0" ] || { echo "forge-ci-census: --only needs at least one owner/repo" >&2; exit 2; } ;;
+    *) echo "usage: forge-ci-census [--md FILE] [--tsv FILE] [--only OWNER/NAME ...]" >&2; exit 2 ;;
+  esac
+done
+for f in "$md_file" "$tsv_file"; do
+  [ -z "$f" ] && continue
+  d=$(dirname -- "$f")
+  [ -d "$d" ] || { echo "forge-ci-census: $d is not a directory" >&2; exit 2; }
+done
+here=$(cd "$(dirname "$0")" && pwd)
+sibling=${FORGE_CI_STATUS_TOOL:-$here/forge-ci-status}
+[ -x "$sibling" ] || { echo "forge-ci-census: sibling forge-ci-status not found beside this tool ($sibling)" >&2; exit 2; }
+timeout_secs=${FORGE_CI_CENSUS_TIMEOUT:-60}
+case $timeout_secs in ''|*[!0-9.]*) echo "forge-ci-census: FORGE_CI_CENSUS_TIMEOUT must be a number of seconds" >&2; exit 2 ;; esac
+tmp=$(mktemp -d) || exit 1
+tokfile=$tmp/token
+cleanup() { rm -rf "${tmp:?}"; }
+trap cleanup EXIT
+if [ "${FORGE_CI_CENSUS_TEST:-}" = 1 ]; then
+  api=${FORGE_API:-}
+  case $api in http://127.0.0.1:*) ;; *) echo "forge-ci-census: the test hook needs FORGE_API on http://127.0.0.1" >&2; exit 2 ;; esac
+  proto=http
+  tok=dummy-test-token
+else
+  secrets=${FORGE_TOKEN_SOPS:?forge-ci-census: set FORGE_TOKEN_SOPS (sops file with api_url and api_token)}
+  declared=$(sops -d --extract '["api_url"]' "$secrets") || { echo "forge-ci-census: cannot read the declared forge address" >&2; exit 2; }
+  case $declared in https://*) ;; *) echo "forge-ci-census: the declared forge address is not https" >&2; exit 2 ;; esac
+  api=${FORGE_API:-$declared}
+  [ "$api" = "$declared" ] || { echo "forge-ci-census: refusing FORGE_API $api: the token goes only to the declared forge $declared" >&2; exit 2; }
+  tok=$(sops -d --extract '["api_token"]' "$secrets")
+  proto=https
+fi
+( umask 077; printf '%s' "$tok" > "$tokfile" ) || exit 1
+unset tok
+# The request function reads its own token from the 0600 file (never exported): curl gets it
+# via -K - from stdin, as before, but no child (curl, jq, sort, the sibling) sees it in env.
+get() {
+  local tok
+  tok=$(cat "$tokfile") || return 1
+  printf 'header = "Authorization: token %s"\n' "$tok" | curl -q -fsS -m "$timeout_secs" --proto "=$proto" -K - "$api/$1"
+}
+# Probe one .ci/ccid.toml without -f: writes the HTTP status to $1's code and the body to the
+# file given as $2; returns curl's exit code (28 on timeout, 22 would be -f's HTTP failure).
+probe() {
+  local tok code rc=0
+  tok=$(cat "$tokfile") || return 1
+  code=$(printf 'header = "Authorization: token %s"\n' "$tok" | curl -q -sS -m "$timeout_secs" --proto "=$proto" -K - -o "$2" -w '%{http_code}' "$api/$1" 2> "$2.err") || rc=$?
+  [ "$rc" -eq 0 ] || printf '%s' "000" > "$2.code"
+  [ "$rc" -eq 0 ] && printf '%s' "$code" > "$2.code"
+  return "$rc"
+}
+candidates=$tmp/candidates.tsv
+results=$tmp/results.tsv
+: > "$candidates"
+skipped() { case " ${FORGE_CI_CENSUS_SKIP_ORGS:-} " in *" ${1%%/*} "*) return 0 ;; esac; return 1; }
+# --- list the repositories -------------------------------------------------
+if [ "${#only_repos[@]}" -gt 0 ]; then
+  for repo in "${only_repos[@]}"; do
+    info=$(get "repos/$repo") || { echo "forge-ci-census: cannot list repository $repo" >&2; exit 1; }
+    row=$(jq -r '[(.default_branch // ""), (if .has_actions == true then "on" else "off" end), (if .empty == true then "true" else "false" end)] | @tsv' <<< "$info") || { echo "forge-ci-census: cannot list repository $repo" >&2; exit 1; }
+    IFS=$'\t' read -r branch actions is_empty <<< "$row"
+    [ "$is_empty" = true ] && continue
+    [ -n "$branch" ] || continue
+    skipped "$repo" && continue
+    printf '%s\t%s\t%s\n' "$repo" "$branch" "$actions" >> "$candidates"
+  done
+else
+  page=1
+  while :; do
+    resp=$(get "repos/search?limit=50&page=$page") || { echo "forge-ci-census: cannot list repositories (repos/search page $page)" >&2; exit 1; }
+    n=$(jq '.data | length' <<< "$resp") || { echo "forge-ci-census: cannot list repositories (repos/search page $page)" >&2; exit 1; }
+    jq -r --arg skip "${FORGE_CI_CENSUS_SKIP_ORGS:-}" '.data[]? | select(.empty | not) | select(.full_name | split("/")[0] as $o | ($skip | split(" ") | index($o)) | not) | select(.default_branch != null and .default_branch != "") | [.full_name, .default_branch, (if .has_actions == true then "on" else "off" end)] | @tsv' <<< "$resp" >> "$candidates" || { echo "forge-ci-census: cannot list repositories (repos/search page $page)" >&2; exit 1; }
+    # Stop on an empty page, not a short one: a server whose page cap is below the requested
+    # limit (say 20) would otherwise end the listing after page 1.
+    [ "$n" -lt 1 ] && break
+    page=$((page + 1))
+  done
+fi
+# --- one repository (run in parallel workers) ------------------------------
+one() {
+  local repo=$1 branch=$2 actions=$3 head rc prc pcode preason
+  # Only repositories whose default branch holds .ci/ccid.toml belong to the census.
+  # Skip solely on HTTP 404; any other probe failure (timeout, 5xx, 401, ...) is counted.
+  prc=0
+  probe "repos/$repo/contents/.ci/ccid.toml?ref=$branch" "$tmp/probe.$$" || prc=$?
+  pcode=$(cat "$tmp/probe.$$.code" 2> /dev/null) || pcode=
+  if [ "$prc" -ne 0 ]; then
+    preason=$(tr '\t\r\n' '   ' < "$tmp/probe.$$.err" 2> /dev/null | sed 's/ *$//')
+    rm -f "$tmp/probe.$$" "$tmp/probe.$$.code" "$tmp/probe.$$.err"
+    [ -n "$preason" ] || preason="curl exit $prc"
+    printf '%s\t%s\t-\tunread\t%s\t-\t-\t-\t-\t%s\n' "$repo" "$branch" "$actions" "unread .ci/ccid.toml probe: $preason"
+    return 0
+  fi
+  if [ "$pcode" = 404 ]; then
+    rm -f "$tmp/probe.$$" "$tmp/probe.$$.code" "$tmp/probe.$$.err"
+    return 0
+  fi
+  rm -f "$tmp/probe.$$" "$tmp/probe.$$.code" "$tmp/probe.$$.err"
+  if [ "$pcode" != 200 ]; then
+    printf '%s\t%s\t-\tunread\t%s\t-\t-\t-\t-\t%s\n' "$repo" "$branch" "$actions" "unread .ci/ccid.toml probe: HTTP $pcode"
+    return 0
+  fi
+  head=$(get "repos/$repo/branches/$branch" 2> /dev/null | env -u tok jq -r '.commit.id // empty' 2> /dev/null) || head=
+  if [ -z "$head" ]; then
+    printf '%s\t%s\t-\t4\t%s\t-\t-\t-\t-\t-\n' "$repo" "$branch" "$actions"
+    return 0
+  fi
+  rc=0
+  env -u tok FORGE_CI_STATUS_TEST="${FORGE_CI_CENSUS_TEST:-}" FORGE_API="$api" "$sibling" "$repo" "$head" > "$tmp/sibling.$$.out" 2> "$tmp/sibling.$$.err" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    preason=$(tr '\t\r\n' '   ' < "$tmp/sibling.$$.err" 2> /dev/null | sed 's/  */ /g; s/^ //; s/ *$//')
+    [ -n "$preason" ] || preason="forge-ci-status exit 2"
+    printf '%s\t%s\t%s\terror\t%s\t-\t-\t-\t-\t%s\n' "$repo" "$branch" "${head:0:12}" "$actions" "$preason"
+    rm -f "$tmp/sibling.$$.out" "$tmp/sibling.$$.err"
+    return 0
+  fi
+  rm -f "$tmp/sibling.$$.out" "$tmp/sibling.$$.err"
+  if [ "$rc" -ne 1 ]; then
+    printf '%s\t%s\t%s\t%s\t%s\t-\t-\t-\t-\t-\n' "$repo" "$branch" "${head:0:12}" "$rc" "$actions"
+    return 0
+  fi
+  # Red head: the failing workflow(s) are the newest run per workflow at the head whose status
+  # is failure or skipped (the same definition forge-ci-status uses for exit 1).
+  local all='[]' page=1 runs_json page_runs got failing_json
+  while :; do
+    runs_json=$(get "repos/$repo/actions/runs?head_sha=$head&page=$page&limit=50" 2> /dev/null) || break
+    page_runs=$(jq -c '[(if type == "array" then . else (.workflow_runs // .runs // []) end)[]? | {id, run_number, workflow_id: (.workflow_id // .title // "?"), status, commit_sha, created, prettyref, event}]' <<< "$runs_json" 2> /dev/null) || break
+    all=$(jq -cn --argjson acc "$all" --argjson add "$page_runs" '$acc + $add')
+    got=$(jq 'length' <<< "$page_runs")
+    [ "$got" -lt 50 ] && break
+    page=$((page + 1))
+    [ "$page" -le 20 ] || break
+  done
+  failing_json=$(jq -c '[group_by(.workflow_id)[] | max_by(.id // .run_number // 0)] | map(select(.status == "failure" or .status == "skipped")) | sort_by(-(.id // .run_number // 0))' <<< "$all" 2> /dev/null) || failing_json='[]'
+  local wf_ids jobs_names="" failing_jobs="-" rid jj names
+  wf_ids=$(jq -r '.[].workflow_id' <<< "$failing_json" 2> /dev/null) || wf_ids=
+  for rid in $(jq -r '.[] | (.id // .run_number // empty)' <<< "$failing_json" 2> /dev/null); do
+    jj=$(get "repos/$repo/actions/runs/$rid/jobs" 2> /dev/null) || continue
+    names=$(jq -r '[(if type == "array" then . else (.jobs // []) end)[]? | select(((.conclusion // "") == "failure") or ((.status // "") == "failure") or ((.conclusion // "") == "skipped") or ((.status // "") == "skipped")) | (.name // empty) | gsub("[\t\r\n]"; " ")] | .[]' <<< "$jj" 2> /dev/null) || continue
+    [ -n "$names" ] && jobs_names=$(printf '%s\n%s\n' "$jobs_names" "$names")
+  done
+  if [ -n "$jobs_names" ]; then
+    failing_jobs=$(printf '%s' "$jobs_names" | awk 'NF && !seen[$0]++' | paste -sd ';' -)
+    [ -n "$failing_jobs" ] || failing_jobs="-"
+  fi
+  # Red since, per failing workflow: page the plain run listing (newest first, slim rows so the
+  # jq inputs stay small) until every failing workflow has shown a green run on the default
+  # branch, at most 20 pages; the streak is the runs before the newest success among the
+  # push/dispatch runs of that workflow on the default branch.
+  local listed='[]' wf_list="" best_since="" best_lastgreen="" first_lastgreen="" sum_runs=0
+  local wf line rdate rruns rlast allhave slim page_json
+  if [ -n "$wf_ids" ]; then
+    page=1
+    while :; do
+      page_json=$(get "repos/$repo/actions/runs?page=$page&limit=50" 2> /dev/null) || break
+      slim=$(jq -c '[(if type == "array" then . else (.workflow_runs // .runs // []) end)[]? | {id, workflow_id: (.workflow_id // .title // "?"), prettyref, event, status, created, commit_sha}]' <<< "$page_json" 2> /dev/null) || break
+      listed=$(jq -cn --argjson acc "$listed" --argjson add "$slim" '$acc + $add')
+      got=$(jq 'length' <<< "$slim")
+      allhave=$(jq -r --argjson failing "$failing_json" --arg branch "$branch" '[. as $all | $failing[].workflow_id] as $wfs | [. as $all | $wfs[] as $wf | ([$all[] | select(.workflow_id == $wf and .prettyref == $branch and (.event == "push" or .event == "" or .event == "workflow_dispatch") and .status == "success")] | length > 0)] | all' <<< "$listed" 2> /dev/null) || allhave=false
+      [ "$allhave" = true ] && break
+      [ "$got" -lt 50 ] && break
+      page=$((page + 1))
+      [ "$page" -le 20 ] || break
+    done
+    while IFS= read -r wf; do
+      [ -n "$wf" ] || continue
+      wf=${wf//$'\t'/ }
+      if [ -z "$wf_list" ]; then wf_list=$wf; else wf_list="$wf_list;$wf"; fi
+      line=$(jq -r --arg wf "$wf" --arg branch "$branch" '[.[] | select(.workflow_id == $wf and (.prettyref == $branch) and (.event == "push" or .event == "" or .event == "workflow_dispatch"))] | sort_by(-.id) as $m | ($m | map(.status == "success") | index(true)) as $ok | (if $ok == null then $m else $m[0:$ok] end) as $streak | [((($streak | last | .created)[0:10]) // "-"), (($streak | length) | tostring), (if $ok == null then "none in its newest \($m | length) runs on \($branch)" else "\(($m[$ok].created)[0:10]) \(($m[$ok].commit_sha)[0:7])" end)] | @tsv' <<< "$listed" 2> /dev/null) || line=$(printf -- '-\t0\t-')
+      IFS=$'\t' read -r rdate rruns rlast <<< "$line"
+      [ -n "$rdate" ] || rdate="-"
+      case $rruns in ''|*[!0-9]*) rruns=0 ;; esac
+      sum_runs=$((sum_runs + rruns))
+      [ -n "$first_lastgreen" ] || first_lastgreen=${rlast:-"-"}
+      if [ "$rdate" != "-" ] && { [ -z "$best_since" ] || [[ $rdate < $best_since ]]; }; then
+        best_since=$rdate; best_lastgreen=${rlast:-"-"}
+      fi
+    done <<< "$wf_ids"
+  fi
+  [ -n "$wf_list" ] || wf_list="-"
+  [ -n "$best_since" ] || best_since="-"
+  [ -n "$best_lastgreen" ] || best_lastgreen=${first_lastgreen:--}
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$repo" "$branch" "${head:0:12}" "$rc" "$actions" "$wf_list" "$failing_jobs" "$best_since" "$sum_runs" "$best_lastgreen"
+}
+export -f get probe one
+export api proto sibling tokfile timeout_secs tmp
+: > "$results"
+if [ -s "$candidates" ]; then
+  while IFS=$'\t' read -r r b a; do printf '%s\0%s\0%s\0' "$r" "$b" "$a"; done < "$candidates" \
+    | env -u tok xargs -0 -r -n 3 -P 4 env -u tok bash -c 'one "$@"' _ > "$tmp/results.raw" || { echo "forge-ci-census: a repository read failed" >&2; exit 1; }
+  env -u tok sort "$tmp/results.raw" > "$results"
+fi
+# --- counts, outputs, summary ---------------------------------------------
+counts=$(env -u tok awk -F'\t' '{ n++; if ($4 == "unread") un++; else if ($4 == "error") e++; else if ($5 == "off") a++; else if ($4 == 0) g++; else if ($4 == 1) { r++; if ($8 != "-" && (oldest == "" || $8 < oldest)) oldest = $8 } else if ($4 == 3) p++; else if ($4 == 5) c++; else u++ } END { printf "%d %d %d %d %d %d %d %d %s", n, g+0, r+0, p+0, u+0, c+0, un+0, e+0, (oldest == "" ? "-" : oldest) }' "$results")
+read -r total green red running norun cancelled unread errcount oldest <<< "$counts"
+if [ -n "$tsv_file" ]; then
+  cat "$results" > "$tsv_file" || { echo "forge-ci-census: cannot write $tsv_file" >&2; exit 1; }
+else
+  cat "$results"
+fi
+if [ -n "$md_file" ]; then
+  mddir=$(dirname -- "$md_file"); mdbase=$(basename -- "$md_file")
+  tmpmd=$(mktemp "$mddir/.${mdbase}.tmp.XXXXXX") || { echo "forge-ci-census: cannot write $md_file" >&2; exit 1; }
+  {
+    printf 'Generated %s by forge-ci-census (read-only)\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '## Counts\n\n'
+    printf '| Status | Exit | Count |\n|---|---|---|\n'
+    printf '| green | 0 | %s |\n| red | 1 | %s |\n| running | 3 | %s |\n| no run | 4 | %s |\n| cancelled | 5 | %s |\n| Actions off | - | %s |\n| unread | unread | %s |\n| error | error | %s |\n\n' "$green" "$red" "$running" "$norun" "$cancelled" "$(env -u tok awk -F'\t' '$4 != "unread" && $4 != "error" && $5 == "off" { n++ } END { print n+0 }' "$results")" "$unread" "$errcount"
+    printf '## Red (oldest first)\n\n'
+    printf '| Repository | Branch | Head | Exit | Actions | Failing workflow | Failing jobs | Red since | Red runs | Last green |\n'
+    printf '|---|---|---|---|---|---|---|---|---|---|\n'
+    env -u tok awk -F'\t' '$4 != "unread" && $4 != "error" && $5 != "off" && $4 == 1 { k = $8; if (k == "-") k = "9999-99-99"; print k "\t" $0 }' "$results" \
+      | env -u tok sort -t "$(printf '\t')" -k1,1 -k3,3 \
+      | env -u tok cut -f2- \
+      | env -u tok awk -F'\t' 'function esc(s) { gsub(/\|/, "\\|", s); return s } { printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", esc($1), esc($2), esc($3), esc($4), esc($5), esc($6), esc($7), esc($8), esc($9), esc($10) }'
+    printf '\n## No run\n\n'
+    printf '| Repository | Head |\n|---|---|\n'
+    env -u tok awk -F'\t' '$4 != "unread" && $4 != "error" && $5 != "off" && $4 != 0 && $4 != 1 && $4 != 3 && $4 != 5 { printf "| %s | %s |\n", $1, $3 }' "$results"
+    printf '\n## Cancelled\n\n'
+    printf '| Repository | Head |\n|---|---|\n'
+    env -u tok awk -F'\t' '$4 != "unread" && $4 != "error" && $5 != "off" && $4 == 5 { printf "| %s | %s |\n", $1, $3 }' "$results"
+    printf '\n## Unread\n\n'
+    printf '| Repository | Branch | Actions | Reason |\n|---|---|---|---|\n'
+    env -u tok awk -F'\t' '$4 == "unread" { printf "| %s | %s | %s | %s |\n", $1, $2, $5, $10 }' "$results"
+    printf '\n## Error\n\n'
+    printf '| Repository | Branch | Head | Actions | Reason |\n|---|---|---|---|---|\n'
+    env -u tok awk -F'\t' '$4 == "error" { printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $5, $10 }' "$results"
+  } > "$tmpmd" || { rm -f "$tmpmd"; echo "forge-ci-census: cannot write $md_file" >&2; exit 1; }
+  mv "$tmpmd" "$md_file" || { rm -f "$tmpmd"; echo "forge-ci-census: cannot write $md_file" >&2; exit 1; }
+fi
+printf 'forge-ci-census: %s repositories: %s green, %s red (oldest red since %s), %s running, %s no run, %s cancelled, %s Actions off, %s unread, %s error\n' \
+  "$total" "$green" "$red" "$oldest" "$running" "$norun" "$cancelled" "$(env -u tok awk -F'\t' '$4 != "unread" && $4 != "error" && $5 == "off" { n++ } END { print n+0 }' "$results")" "$unread" "$errcount" >&2
+exit 0
