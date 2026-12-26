@@ -2,6 +2,8 @@
 # forge-ci-status <owner/repo> [commit]   (commit: a full or abbreviated id in lowercase hex)
 # forge-ci-status --actions <owner/repo>  prints "on" or "off": the repository's Actions switch on the forge (applied
 #                                          from the forge declaration), exit 0; 1 when it cannot be read
+# forge-ci-status --commit-status <owner/repo> <full sha> <context>  prints the newest commit status of that context
+#                                          as "id<TAB>state<TAB>description"; exit 0, 4 none, 1 when it cannot be read
 #
 # Read-only: prints the CI RUNS of a repository on the forge (one line per workflow run: commit, workflow,
 # status, last change), newest first, and answers with its exit code for one commit. The verdict below decides
@@ -58,6 +60,8 @@ jobs_mode=
 [ "${1:-}" = --jobs ] && { jobs_mode=1; shift; }
 set_mode=
 [ "${1:-}" = --verdict-set ] && { set_mode=1; shift; }
+status_mode=
+[ "${1:-}" = --commit-status ] && { status_mode=1; shift; }
 repo=${1:?usage: forge-ci-status <owner/repo> [commit] | forge-ci-status --actions <owner/repo>}
 sha=${2:-}
 case $repo in */*) ;; *) echo "forge-ci-status: the repository is owner/repo" >&2; exit 2 ;; esac
@@ -111,6 +115,17 @@ if [ -n "$jobs_mode" ]; then
   done
   unset tok
   printf '%s\n' "$out"
+  exit 0
+fi
+if [ -n "$status_mode" ]; then
+  unreadable() { unset tok; echo "forge-ci-status: cannot read the statuses of $repo at ${sha:0:12}" >&2; exit 1; }
+  context=${3:-}
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] && [ -n "$context" ] || { echo "usage: forge-ci-status --commit-status <owner/repo> <full sha> <context>" >&2; exit 2; }
+  list=$(get "statuses/$sha?sort=highestindex&page=1&limit=50") || unreadable
+  unset tok
+  line=$(jq -r --arg c "$context" '[.[] | select(.context == $c)] | max_by(.id) // empty | [(.id | tostring), (.status // .state), ((.description // "") | gsub("[\t\n\r]"; " "))] | join("\t")' <<< "$list" 2> /dev/null) || unreadable
+  [ -n "$line" ] || exit 4
+  printf '%s\n' "$line"
   exit 0
 fi
 fmt='(.workflow_runs // .runs // .)[]? | [(.commit_sha // "?")[0:7], (.workflow_id // .title // "?"), .status, ((.updated // "")[0:19])] | @tsv'

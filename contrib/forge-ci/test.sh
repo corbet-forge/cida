@@ -99,6 +99,13 @@ class H(BaseHTTPRequestHandler):
             else:
                 runs = newer + sum(by_sha.values(), [])
             return self.send(200, {"workflow_runs": runs[(page - 1) * limit: page * limit], "total_count": len(runs)})
+        if u.path == "/api/v1/repos/o/r/statuses/" + "a" * 40:
+            return self.send(200, [
+                {"id": 3, "status": "pending", "context": "other", "description": "x"},
+                {"id": 2, "status": "failure", "context": "queue", "description": "queue stopped\nafter 2 attempts"},
+                {"id": 1, "status": "pending", "context": "queue", "description": "queued"}])
+        if u.path == "/api/v1/repos/o/r/statuses/" + "b" * 40:
+            return self.send(200, [])
         if u.path == "/api/v1/repos/o/r/actions/runs/52/jobs":
             return self.send(200, [{"id": 1, "name": "verify", "status": "success", "attempt": 2, "steps": []}])
         if u.path == "/api/v1/repos/o/r/actions/runs/51/jobs":
@@ -199,6 +206,9 @@ if [ "$rc" -eq 1 ] && grep -qF "python3 with tomllib is needed" <<< "$out" && ! 
 else echo "FAIL without tomllib (exit $rc): $(tail -2 <<< "$out")"; fail=1; fi
 a=$(FORGE_CI_STATUS_TEST=1 FORGE_API="http://127.0.0.1:$port/api/v1" "$tool" --actions o/r 2> /dev/null); b=$(FORGE_CI_STATUS_TEST=1 FORGE_API="http://127.0.0.1:$port/api/v1" "$tool" --actions o/off 2> /dev/null)
 if [ "$a" = on ] && [ "$b" = off ]; then echo "ok   --actions reads the Actions switch"; else echo "FAIL --actions read '$a' and '$b'"; fail=1; fi
+st() { local rc=0 out; out=$(FORGE_CI_STATUS_TEST=1 FORGE_API="http://127.0.0.1:$port/api/v1" "$tool" --commit-status o/r "$1" queue 2> /dev/null) || rc=$?; printf '%s:%s' "$rc" "$out"; }
+a=$(st "$(printf 'a%.0s' {1..40})"); b=$(st "$(printf 'b%.0s' {1..40})"); c=$(st "$(printf 'c%.0s' {1..40})")
+if [ "$a" = "0:2	failure	queue stopped after 2 attempts" ] && [ "$b" = 4: ] && [ "$c" = 1: ]; then echo "ok   --commit-status reads the newest status of a context"; else echo "FAIL --commit-status read '$a', '$b', '$c'"; fail=1; fi
 out=$(FORGE_CI_STATUS_TEST=1 FORGE_API="http://127.0.0.1:$port/api/v1" "$tool" --jobs o/r "$(printf '1%.0s' $(seq 40))" 2>&1)
 if [ "$(jq -c 'map([.id, .workflow, .jobs[0].name, .jobs[0].status, .jobs[0].attempt])' <<< "$out" 2> /dev/null)" = '[[52,"ci.yml","verify","success",2],[51,"manual.yml","manual-job","failure",null]]' ]; then echo "ok   --jobs prints every run of the commit with its jobs"; else echo "FAIL --jobs printed: $out"; fail=1; fi
 t "--jobs fails when a run's jobs cannot be read" 1 --jobs o/r "$(printf '2%.0s' $(seq 40))"
