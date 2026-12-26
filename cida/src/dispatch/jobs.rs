@@ -196,17 +196,48 @@ pub fn remove(ledger_dir: &Path, item_id: &str) {
     let _ = fs::remove_file(journal_dir(ledger_dir).join(format!("{item_id}.json")));
 }
 
+/// Every journalled job. One that cannot be read is said: its job may still run, and nothing
+/// else would tell that this dispatcher does not watch it.
 pub fn load_all(ledger_dir: &Path) -> Vec<JobRecord> {
-    let Ok(entries) = fs::read_dir(journal_dir(ledger_dir)) else {
-        return Vec::new();
-    };
-    let mut records: Vec<JobRecord> = entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
-        .collect();
-    records.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+    let (records, unread) = scan(ledger_dir);
+    for why in unread {
+        eprintln!("cida run: a job may run unwatched: {why}");
+    }
     records
+}
+
+/// The records, and one line for each that could not be read.
+fn scan(ledger_dir: &Path) -> (Vec<JobRecord>, Vec<String>) {
+    let dir = journal_dir(ledger_dir);
+    let (mut records, mut unread) = (Vec::<JobRecord>::new(), Vec::new());
+    let cannot =
+        |path: &Path, why: &dyn std::fmt::Display| format!("cannot read {}: {why}", path.display());
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return (records, unread),
+        Err(e) => return (records, vec![cannot(&dir, &e)]),
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                unread.push(cannot(&dir, &e));
+                continue;
+            }
+        };
+        if !path.extension().is_some_and(|x| x == "json") {
+            continue;
+        }
+        let read = fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()));
+        match read {
+            Ok(record) => records.push(record),
+            Err(e) => unread.push(cannot(&path, &e)),
+        }
+    }
+    records.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+    (records, unread)
 }
 
 #[cfg(test)]
@@ -226,6 +257,22 @@ mod tests {
             pid_file: dir.join("pid"),
             started_epoch: 0,
         }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_named_not_forgotten() {
+        let dir = std::env::temp_dir().join(format!("cida-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(scan(&dir), (Vec::new(), Vec::new()));
+        save(&dir, &record(&dir)).expect("save");
+        fs::write(journal_dir(&dir).join("torn.json"), "{\"item_id\":").expect("torn");
+        let (records, unread) = scan(&dir);
+        assert_eq!(records, vec![record(&dir)]);
+        assert!(
+            unread.len() == 1 && unread[0].contains("torn.json"),
+            "{unread:?}"
+        );
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     /// Only a `systemctl` that answers says a unit is gone.
