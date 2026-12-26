@@ -299,7 +299,7 @@ dependencies = [
 [[package]]
 name = "cfrgc"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#0d254d358e4b6df64c2d2233096d40abcd43564c"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#7d4879910941363b5ebf08a02553eb1664d4a41a"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -554,7 +554,7 @@ dependencies = [
 [[package]]
 name = "cqlt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#0d254d358e4b6df64c2d2233096d40abcd43564c"
+source = "git+https://git.corbet.ch/corbet-forge/cidc?branch=main#7d4879910941363b5ebf08a02553eb1664d4a41a"
 dependencies = [
  "serde",
  "serde_json",
