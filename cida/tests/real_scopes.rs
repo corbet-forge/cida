@@ -436,6 +436,8 @@ fn cida_command() -> Command {
     for name in ADMIT_ENV_TO_CLEAR {
         cmd.env_remove(name);
     }
+    // An enclosing `cida admit run` (the test run itself) must not make these runs its members.
+    cmd.env_remove("CIDA_ADMIT_HELD");
     cmd
 }
 
@@ -468,6 +470,11 @@ fn admit_run_command(
     command: &[String],
 ) -> Command {
     let mut cmd = cida_command();
+    // Seats of the test's own: with the machine's directory a run queues behind other sessions, and inside an
+    // admitted run it finds that run's booking among its parents and takes no seat.
+    let shared = state.join("shared");
+    std::fs::create_dir_all(&shared).expect("the test's seat directory");
+    cmd.env("CIDA_ADMIT_SHARED_DIR", &shared);
     cmd.args(["admit", "run", "--class", class, "--peak-mib"])
         .arg(peak_mib.to_string())
         .args(["--tasks-max"])
