@@ -4580,6 +4580,7 @@ mod tests {
     fn armed_reservation_counts_only_the_unused_remainder() {
         let dir =
             std::env::temp_dir().join(format!("cida-admit-reserved-{}-armed", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let cg_root = dir.join("cgroup");
         let id = "a".repeat(32);
@@ -4640,6 +4641,7 @@ mod tests {
         // 8 threads each doing (load, decide, add) as ONE critical section under the
         // reservations lock, on a budget with room for exactly 3 peaks, admit exactly 3.
         let dir = std::env::temp_dir().join(format!("cida-admit-conc-{}-lock", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let cg_root = dir.join("cgroup");
@@ -4703,6 +4705,7 @@ mod tests {
     fn library_state(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("cida-admit-lib-{name}-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join("state");
         let cg_root = dir.join("cgroup");
@@ -5458,6 +5461,7 @@ mod tests {
             test_env::remove_var(k);
         }
         let dir = std::env::temp_dir().join(format!("cida-admit-cfgprec-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let cfg = dir.join("cfg.json");
@@ -5497,6 +5501,7 @@ mod tests {
             test_env::remove_var(k);
         }
         let dir = std::env::temp_dir().join(format!("cida-admit-cliprec-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let cfg = dir.join("cfg.json");
@@ -5643,6 +5648,7 @@ mod tests {
     fn wait_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("cida-admit-wait-{name}-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let proc = dir.join("proc");
         let state = dir.join("state");
@@ -6198,6 +6204,7 @@ mod tests {
             "cida-admit-stop-over-res-cfg-{}",
             std::process::id()
         ));
+        crate::testsupport::gone_with_the_test(&cfg_dir);
         let _ = std::fs::remove_dir_all(&cfg_dir);
         std::fs::create_dir_all(&cfg_dir).expect("mkdir");
         let cfg_true = cfg_dir.join("true.json");
@@ -6297,6 +6304,7 @@ mod tests {
             "cida-admit-guardlock-dir-{}-{n}",
             std::process::id()
         ));
+        crate::testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let missing = root.join("state");
         assert!(!missing.exists());
@@ -6337,6 +6345,7 @@ mod tests {
             "cida-admit-watch-parity-{name}-{}-{n}",
             std::process::id()
         ));
+        crate::testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("state");
         let proc = root.join("proc");

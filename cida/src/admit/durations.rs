@@ -171,6 +171,7 @@ mod tests {
         fn new(name: &str) -> Dir {
             let dir =
                 std::env::temp_dir().join(format!("cida-durations-{}-{name}", std::process::id()));
+            crate::testsupport::gone_with_the_test(&dir);
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("dir");
             Dir(dir)

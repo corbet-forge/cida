@@ -5,6 +5,9 @@
 //! cgroup roots via the hidden --proc-root/--cgroup-root flags, with a fixture `nix` script
 //! standing in for the real binary at the end of PATH.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -28,6 +31,7 @@ impl World {
         let n = NIX_NEXT.fetch_add(1, AtomicOrdering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("cida-nix-cli-{tag}-{}-{n}", std::process::id()));
+        testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let proc = root.join("proc");
         let cgroup = root.join("cgroup");

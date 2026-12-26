@@ -1,5 +1,8 @@
 //! CLI test: the built binary against fake /proc and cgroup roots via the hidden --proc-root/--cgroup-root flags.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -9,6 +12,7 @@ fn cli_binary_against_fake_roots_allow_and_refuse() {
     static CLI_NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = CLI_NEXT.fetch_add(1, AtomicOrdering::SeqCst);
     let root = std::env::temp_dir().join(format!("cida-admit-cli-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -184,6 +188,7 @@ fn cli_run_creates_own_scope_and_records_peak() {
     let n = CLI_NEXT2.fetch_add(1, AtomicOrdering::SeqCst);
     let root =
         std::env::temp_dir().join(format!("cida-admit-cli-slice2-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -456,6 +461,7 @@ fn cli_config_repo_peaks_and_blocking_wait() {
     static CLI_NEXT3: AtomicUsize = AtomicUsize::new(0);
     let n = CLI_NEXT3.fetch_add(1, AtomicOrdering::SeqCst);
     let root = std::env::temp_dir().join(format!("cida-admit-cli-s01-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -720,6 +726,7 @@ fn cli_run_tasksmax_repo_and_list_metrics() {
     static CLI_NEXT4: AtomicUsize = AtomicUsize::new(0);
     let n = CLI_NEXT4.fetch_add(1, AtomicOrdering::SeqCst);
     let root = std::env::temp_dir().join(format!("cida-admit-cli-s02-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -975,6 +982,7 @@ fn cli_enter_accepts_config_flag() {
         "cida-admit-enter-config-{}-{n}",
         std::process::id()
     ));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("mkdir");
@@ -1016,6 +1024,7 @@ fn cli_guard_requeue_marks_end_to_end() {
     static CLI_NEXT5: AtomicUsize = AtomicUsize::new(0);
     let n = CLI_NEXT5.fetch_add(1, AtomicOrdering::SeqCst);
     let root = std::env::temp_dir().join(format!("cida-admit-cli-s03-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -1323,6 +1332,7 @@ fn cli_admit_run_wait_json_single_verdict() {
     static CLI_NEXT6: AtomicUsize = AtomicUsize::new(0);
     let n = CLI_NEXT6.fetch_add(1, AtomicOrdering::SeqCst);
     let root = std::env::temp_dir().join(format!("cida-admit-cli-fix1-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -1509,6 +1519,7 @@ fn cli_active_swap_refuses_swapin_reason() {
     let n = CLI_NEXT_SWAPIN.fetch_add(1, AtomicOrdering::SeqCst);
     let root =
         std::env::temp_dir().join(format!("cida-admit-cli-swapin-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -1620,6 +1631,7 @@ fn cli_guard_single_instance_lock() {
         "cida-admit-cli-guardlock-{}-{n}",
         std::process::id()
     ));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -1955,6 +1967,7 @@ fn cli_guard_dry_run_lock_refuses_second_but_creates_no_state_dir() {
         "cida-admit-cli-guarddry-{}-{n}",
         std::process::id()
     ));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");
@@ -2057,6 +2070,7 @@ fn cli_admit_watch_once_and_psi_flag_parity() {
         "cida-admit-cli-watchparity-{}-{n}",
         std::process::id()
     ));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let proc = root.join("proc");
     let cgroup = root.join("cgroup");

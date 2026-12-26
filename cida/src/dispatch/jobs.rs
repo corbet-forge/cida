@@ -262,6 +262,7 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_read_is_named_not_forgotten() {
         let dir = std::env::temp_dir().join(format!("cida-scan-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(scan(&dir), (Vec::new(), Vec::new()));
         save(&dir, &record(&dir)).expect("save");
@@ -279,6 +280,7 @@ mod tests {
     #[test]
     fn a_unit_is_gone_only_when_systemctl_says_so() {
         let dir = std::env::temp_dir().join(format!("cida-alive-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         fs::create_dir_all(&dir).expect("dir");
         let ask = |code: u8| {
             let program = dir.join(format!("systemctl-{code}"));
@@ -302,6 +304,7 @@ mod tests {
     #[test]
     fn a_job_that_left_something_is_never_taken_for_one_that_did_not_start() {
         let dir = std::env::temp_dir().join(format!("cida-ran-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let record = record(&dir);
@@ -326,6 +329,7 @@ mod tests {
     #[test]
     fn a_claimed_start_never_runs_and_a_started_job_cannot_be_claimed() {
         let dir = std::env::temp_dir().join(format!("cida-claim-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let record = record(&dir);

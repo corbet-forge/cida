@@ -1200,6 +1200,7 @@ mod tests {
                 "cida-admit-probe-{}-{name}-{n}",
                 std::process::id()
             ));
+            crate::testsupport::gone_with_the_test(&dir);
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("temp dir");
             TempDir(dir)

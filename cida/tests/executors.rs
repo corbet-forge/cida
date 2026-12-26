@@ -1,6 +1,9 @@
 //! The shipped `executors/engine.toml`, driven by the real `cida run` binary, with a local bare
 //! repository as the forge and stand-ins for the worker that builds and the one that judges.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -127,6 +130,7 @@ impl Rig {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("cida-exec-test-{}-{name}-{n}", std::process::id()));
+        testsupport::gone_with_the_test(&root);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("standin")).expect("root");
 

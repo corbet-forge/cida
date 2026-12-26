@@ -91,6 +91,7 @@ mod tests {
     fn ledger() -> Ledger {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("cida-stall-{}-{n}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         Ledger::open(dir)

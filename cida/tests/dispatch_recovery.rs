@@ -1,5 +1,8 @@
 //! What `cida run` must survive: restarts, kills, broken result files, an unreachable or damaged
 //! ledger and jobs that report nonsense. Executors are small shell scripts in a temporary root.
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -68,6 +71,7 @@ impl H {
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
+        testsupport::gone_with_the_test(&root);
         let _ = fs::remove_dir_all(&root);
         for d in [
             "ledger",

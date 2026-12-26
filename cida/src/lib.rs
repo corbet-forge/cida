@@ -22,3 +22,6 @@ pub mod worker;
 
 #[cfg(test)]
 mod test_exe;
+#[cfg(test)]
+#[path = "../../testsupport/folders.rs"]
+pub(crate) mod testsupport;

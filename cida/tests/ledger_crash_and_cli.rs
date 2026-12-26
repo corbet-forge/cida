@@ -1,6 +1,9 @@
 //! Real-process crash tests (SIGKILL between outcome and successor, SIGKILL after atomic
 //! commit, real dead-PID lease reclamation) and end-to-end `cida ledger` CLI tests.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 use cida::ledger::model::{ItemKind, ItemState, Outcome};
 use cida::ledger::Ledger;
 use std::fs;
@@ -23,6 +26,7 @@ fn temp_dir(label: &str) -> PathBuf {
         "cida-ledger-crash-cli-{label}-{}-{n}",
         std::process::id()
     ));
+    testsupport::gone_with_the_test(&p);
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).expect("create temp dir");
     p

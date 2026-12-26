@@ -14,6 +14,9 @@
 //! tests skip gracefully — unless `CIDA_REQUIRE_REAL_SCOPE_TESTS=1` is set,
 //! in which case they fail loudly.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 use cida::admit::events::FakeWaiter;
 use cida::admit::probe::RollingProbe;
 use cida::admit::units::SystemctlUnits;
@@ -407,6 +410,7 @@ fn test_root(tag: &str) -> (PathBuf, PathBuf) {
     let n = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
     let root =
         std::env::temp_dir().join(format!("cida-real-scopes-{tag}-{}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("create state dir");

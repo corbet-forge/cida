@@ -1,6 +1,9 @@
 //! `cida work`: a workspace is opened and closed by the same hand, against a local
 //! repository made by the test as its remote.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -53,6 +56,7 @@ impl Rig {
     fn new(tag: &str) -> Rig {
         let name = format!("cida-work-{}-{tag}", std::process::id());
         let root = std::env::temp_dir().join(name);
+        testsupport::gone_with_the_test(&root);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();

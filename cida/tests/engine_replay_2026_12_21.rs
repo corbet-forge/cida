@@ -4,6 +4,9 @@
 //! using stand-in executors and synthetic `/proc` + cgroup sensors, and asserts that `cida`
 //! either makes full progress or raises the fault within seconds.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -48,6 +51,7 @@ impl ReplayHarness {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("cida-replay-{}-{name}-{n}", std::process::id()));
+        testsupport::gone_with_the_test(&root);
         let _ = fs::remove_dir_all(&root);
         let ledger_dir = root.join("ledger");
         let state_dir = root.join("state");

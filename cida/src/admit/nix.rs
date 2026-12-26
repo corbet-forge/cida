@@ -722,6 +722,7 @@ mod tests {
     #[test]
     fn find_real_nix_skips_shim_dir_and_self() {
         let root = std::env::temp_dir().join(format!("cida-nix-find-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let shim = root.join("shim");
         let real = root.join("real");

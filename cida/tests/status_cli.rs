@@ -1,5 +1,8 @@
 //! CLI test: `cida status` (and `cida guard status`) against fake proc/cgroup/state fixtures.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -19,6 +22,7 @@ impl Fixture {
     fn new() -> Fixture {
         let n = NEXT.fetch_add(1, AtomicOrdering::SeqCst);
         let root = std::env::temp_dir().join(format!("cida-status-cli-{}-{n}", std::process::id()));
+        testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let proc = root.join("proc");
         let cgroup = root.join("cgroup");
@@ -374,6 +378,7 @@ fn status_usage_error_exits_2() {
 #[test]
 fn textfile_carries_the_gauges_and_keeps_the_old_file_when_the_ledger_is_gone() {
     let root = std::env::temp_dir().join(format!("cida-status-textfile-{}", std::process::id()));
+    testsupport::gone_with_the_test(&root);
     let _ = std::fs::remove_dir_all(&root);
     let ledger = root.join("ledger");
     std::fs::create_dir_all(&ledger).expect("mkdir");

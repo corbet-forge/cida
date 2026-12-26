@@ -1848,6 +1848,7 @@ mod tests {
                 "cida-admit-watch-{}-{name}-{n}",
                 std::process::id()
             ));
+            crate::testsupport::gone_with_the_test(&root);
             let _ = std::fs::remove_dir_all(&root);
             let state = root.join("state");
             let cg_root = root.join("cgroup");
@@ -2369,6 +2370,7 @@ mod tests {
             "cida-admit-watch-missing-{}-{n}",
             std::process::id()
         ));
+        crate::testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("state-does-not-exist-yet");
         assert!(!state.exists());
@@ -2446,6 +2448,7 @@ mod tests {
             "cida-admit-watch-drymissing-{}-{n}",
             std::process::id()
         ));
+        crate::testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("nope");
         let watcher = Watcher {

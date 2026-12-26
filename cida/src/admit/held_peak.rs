@@ -258,6 +258,7 @@ mod tests {
         fn new(name: &str) -> Tree {
             let root =
                 std::env::temp_dir().join(format!("cida-meter-{}-{name}", std::process::id()));
+            crate::testsupport::gone_with_the_test(&root);
             let _ = std::fs::remove_dir_all(&root);
             let tree = Tree(root);
             tree.write("proc/self/cgroup", "0::/unit/job\n");

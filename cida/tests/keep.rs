@@ -2,6 +2,9 @@
 //! our own workers on top of it, `cida take` and `cida hand-in`, and what `cida ledger outcome`
 //! takes from a caller; against a local bare repository as the forge.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -19,7 +22,9 @@ use std::sync::Once;
 fn isolate() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("cida-keep-config-{}", std::process::id()));
+        // Shared by every test of this process, so no single test may remove it: it lies
+        // with the build, not under the temp directory.
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cida-keep-config");
         fs::create_dir_all(&dir).expect("dir");
         let key = dir.join("signing_key");
         if !key.exists() {
@@ -82,6 +87,7 @@ impl Rig {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("cida-keep-test-{}-{name}-{n}", std::process::id()));
+        testsupport::gone_with_the_test(&root);
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("forge/org/repo.git")).expect("forge");
         let rig = Rig {

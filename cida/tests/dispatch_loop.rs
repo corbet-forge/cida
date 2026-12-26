@@ -2,6 +2,9 @@
 //! one-screen report, using stand-in shell script executors and file-fed fake `/proc` & cgroup
 //! sensors.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -71,6 +74,7 @@ impl Harness {
             "cida-dispatch-test-{}-{name}-{n}",
             std::process::id()
         ));
+        testsupport::gone_with_the_test(&root);
         let _ = fs::remove_dir_all(&root);
         let ledger_dir = root.join("ledger");
         let state_dir = root.join("state");

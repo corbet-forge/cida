@@ -1963,6 +1963,7 @@ mod lock_tests {
     #[test]
     fn a_shared_copy_of_the_lock_file_does_not_keep_the_lock() {
         let dir = std::env::temp_dir().join(format!("cida-lock-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let lock = acquire_dispatch_lock(&dir).expect("lock");
         // What a child has between its start and its exec.
         let shared = lock.0.try_clone().expect("clone");

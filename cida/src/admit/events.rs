@@ -316,6 +316,7 @@ mod tests {
     #[test]
     fn real_inotify_delivers_event_and_times_out() {
         let dir = std::env::temp_dir().join(format!("cida-admit-inotify-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let file = dir.join("memory.events");

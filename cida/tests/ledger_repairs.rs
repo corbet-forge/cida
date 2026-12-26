@@ -1,6 +1,9 @@
 //! Ledger defects found by an independent read of the engine's core. Each test states the wanted
 //! behaviour and failed before its repair.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 use cida::ledger::model::*;
 use cida::ledger::store::{load_store, log_path, seq_path};
 use cida::ledger::{Abandonment, Ledger};
@@ -19,6 +22,7 @@ static DIRS: AtomicUsize = AtomicUsize::new(0);
 fn dir(label: &str) -> PathBuf {
     let n = DIRS.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("cida-repairs-{}-{label}-{n}", std::process::id()));
+    testsupport::gone_with_the_test(&d);
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).expect("temp dir");
     d
@@ -1765,4 +1769,17 @@ fn a_workers_lease_is_not_waited_for_when_its_slice_is_given_up() {
     assert!(matches!(written, Abandonment::Written(_)), "{written:?}");
     let slice = l.get(&slice.id).unwrap().unwrap();
     assert_eq!(slice.state, ItemState::Terminal, "{slice:?}");
+}
+
+#[test]
+fn a_test_folder_goes_also_when_the_test_fails() {
+    let (made, folder) = std::sync::mpsc::channel();
+    let failed = std::thread::spawn(move || {
+        made.send(dir("guard")).expect("send");
+        panic!("a failed assertion");
+    })
+    .join();
+    let folder = folder.recv().expect("folder");
+    assert!(failed.is_err());
+    assert!(!folder.exists(), "{folder:?}");
 }

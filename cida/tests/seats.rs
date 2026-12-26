@@ -2,6 +2,9 @@
 //! callers at once, a killed holder, a directory that cannot be used or is full, a second account,
 //! the order of the waiters and a run inside a run. No user manager: the reservation is the seat.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 #[path = "../src/test_exe.rs"]
 mod test_exe;
 
@@ -23,6 +26,7 @@ impl World {
     fn new() -> World {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("cida-seats-{}-{n}", std::process::id()));
+        testsupport::gone_with_the_test(&root);
         let _ = std::fs::remove_dir_all(&root);
         let proc = root.join("proc");
         for dir in ["proc/pressure", "proc/self", "cgroup/worker1", "shared"] {

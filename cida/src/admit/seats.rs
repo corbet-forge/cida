@@ -717,6 +717,7 @@ mod passing {
     #[test]
     fn only_a_waiter_that_does_not_fit_is_passed_and_only_so_often() {
         let dir = std::env::temp_dir().join(format!("cida-passing-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let waiter = take(&dir, "big", PRIO_NORMAL, "heavy", 8000, 0).expect("seat");
@@ -775,6 +776,7 @@ mod passing {
     #[test]
     fn a_waiter_passed_often_enough_still_lets_past_what_cannot_delay_it() {
         let dir = std::env::temp_dir().join(format!("cida-pass-later-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let seat = |id: &str, peak| take(&dir, id, PRIO_NORMAL, "heavy", peak, 0).expect("seat");

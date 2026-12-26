@@ -2,6 +2,9 @@
 //! cross-repository prerequisites, lease renewal/expiry/dead-PID reconciliation, and
 //! WAL + compacted snapshot durability.
 
+#[path = "../../testsupport/folders.rs"]
+mod testsupport;
+
 use cida::ledger::model::{
     FailureClass, ItemDetails, ItemKind, ItemState, LedgerError, NewSliceSpec, Outcome,
     RefusalReason, SourceTier, WhyReason,
@@ -28,6 +31,7 @@ fn temp_dir(label: &str) -> PathBuf {
         "cida-ledger-test-{label}-{}-{n}",
         std::process::id()
     ));
+    testsupport::gone_with_the_test(&p);
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).expect("create temp dir");
     p

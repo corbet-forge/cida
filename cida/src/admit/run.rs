@@ -986,6 +986,7 @@ mod tests {
             let n = NEXT.fetch_add(1, Ordering::SeqCst);
             let root = std::env::temp_dir()
                 .join(format!("cida-admit-run-{}-{name}-{n}", std::process::id()));
+            crate::testsupport::gone_with_the_test(&root);
             let _ = std::fs::remove_dir_all(&root);
             let state = root.join("state");
             let cg_root = root.join("cgroup");
@@ -1557,6 +1558,7 @@ mod tests {
     #[test]
     fn memory_high_applied_cases() {
         let t = std::env::temp_dir().join(format!("cida-admit-high-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&t);
         let _ = std::fs::remove_dir_all(&t);
         std::fs::create_dir_all(&t).expect("mkdir");
         // absent
@@ -1582,6 +1584,7 @@ mod tests {
     #[test]
     fn pids_max_applied_cases() {
         let t = std::env::temp_dir().join(format!("cida-admit-pids-{}", std::process::id()));
+        crate::testsupport::gone_with_the_test(&t);
         let _ = std::fs::remove_dir_all(&t);
         std::fs::create_dir_all(&t).expect("mkdir");
         assert!(!pids_max_applied(&t, 2500));
