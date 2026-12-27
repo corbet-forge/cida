@@ -340,7 +340,7 @@ dependencies = [
 [[package]]
 name = "cfrgh"
 version = "0.5.8"
-source = "git+https://git.corbet.ch/corbet-forge/cidh?branch=main#213fd900c67d84920243a9785ef6642e1c479010"
+source = "git+https://git.corbet.ch/corbet-forge/cidh?branch=main#367ca1952daaf24199ce9a5e4d317cee3d5d9b06"
 dependencies = [
  "cfrgf",
  "cfrgl",
@@ -362,7 +362,7 @@ dependencies = [
 [[package]]
 name = "cfrgq"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidq?branch=main#78c290d7184b68c2c4eda4b243f561996d210d95"
+source = "git+https://git.corbet.ch/corbet-forge/cidq?branch=main#64cf1ef33be6663977ab8958b5f53039683ac238"
 dependencies = [
  "cfrgc",
  "cfrgf",
