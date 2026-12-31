@@ -30,6 +30,16 @@ JOBS_NOTJSON = "d1" * 20  # jobs.json that is not JSON: exit 1
 PLAIN_TWO = "3a" * 20  # two push jobs, no [verdict]: both are the set
 VERDICT_GONE = "3b" * 20  # [verdict] names a job jobs.json does not have
 BIGHEAD = "e1" * 20  # 60 runs padded past 200 KiB of JSON on one head, all green: exit 0
+# Commits without a run: which files they change and on what they stand.
+CHANGES = {
+    "0a" * 20: ([".holds"], [GREEN]),
+    "0b" * 20: ([".holds", ".holds.toml"], ["0a" * 20]),
+    "0c" * 20: ([".holds"], [RED]),
+    "0d" * 20: ([".holds", "src/lib.rs"], [GREEN]),
+    "0e" * 20: ([".holds"], [GREEN, RED]),
+    "0f" * 20: ([], [GREEN]),
+    "1a" * 20: (["docs/.holds"], [GREEN]),
+}
 AUTHLOG = sys.argv[1]   # every Authorization header the fake receives, one per line
 newer = [{"commit_sha": f"{i:040x}", "workflow_id": "ci.yml", "status": "success", "updated": "2026-12-20T10:00:00"} for i in range(1, 61)]
 by_sha = {
@@ -136,6 +146,9 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, data)
         if u.path.startswith("/api/v1/repos/o/r/git/commits/"):
             prefix = u.path.rsplit("/", 1)[1]
+            if prefix in CHANGES:
+                files, parents = CHANGES[prefix]
+                return self.send(200, {"sha": prefix, "files": [{"filename": n, "status": "added"} for n in files], "parents": [{"sha": p} for p in parents]})
             for s in (RED, RUNNING, GREEN, NORUN, RERUN, RERUN_RED, CANCELLED, CANCELLED_RED,
                       DISPATCH_OK, DISPATCH_RERUN_RED, VERDICT_JOBS, RELEASE_ONLY, NOTHING, BROKEN_DECL,
                       VERDICT_MULTILINE, VERDICT_MALFORMED, JOBS_ARRAY, JOBS_NOTJSON, BIGHEAD, PLAIN_TWO, VERDICT_GONE):
@@ -173,6 +186,14 @@ t "a prefix the forge does not know is no run" 4 o/r eeeeeee
 t "no run where Actions are off is its own answer (6), not red and not green" 6 o/off "$(printf 'd%.0s' $(seq 40))"
 t "a 404 on the runs where Actions are off is the same answer (6)" 6 o/off404 "$(printf 'd%.0s' $(seq 40))"
 t "a 404 on the runs where Actions are on stays a failed read (1)" 1 o/on404 "$(printf 'd%.0s' $(seq 40))"
+sha2() { printf "$1%.0s" $(seq 20); }
+t "only the declaration changed, no run: the green parent answers" 0 o/r "$(sha2 0a)"
+t "two such commits in a row: still the green commit below them" 0 o/r "$(sha2 0b)"
+t "only the declaration changed on a red parent reads red" 1 o/r "$(sha2 0c)"
+t "the declaration and another file, no run: no run" 4 o/r "$(sha2 0d)"
+t "the declaration in a merge commit, no run: no run" 4 o/r "$(sha2 0e)"
+t "an empty commit without a run: no run" 4 o/r "$(sha2 0f)"
+t "a file of that name in another folder is no declaration" 4 o/r "$(sha2 1a)"
 t "a commit id that is not hex is a usage error" 2 o/r main
 t "uppercase hex is a usage error (lowercase only)" 2 o/r AAAAAAA
 t "a cancelled newest run with no failure is no result (5)" 5 o/r 7777777

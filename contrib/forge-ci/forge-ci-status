@@ -17,6 +17,9 @@
 #   4 = the forge has no verdict run at all for that commit (a verdict workflow that does not run on that push,
 #       or not started yet): NOT CHECKED; never "green", and it no longer means "older than the newest runs"
 #   6 = no verdict run and the repository's Actions are off: NOT CHECKED, and no run will start by itself
+# A commit without any run that changes nothing but the repository's declaration (`.holds`: is there a clean version, is
+# anything locked) answers with its parent's result: no check reads that file, and 134 repositories got it on
+# 2026-12-31 without a run, because one run each would have proved again what the parent had proved.
 # Without a commit it only lists the newest runs and exits 0.
 # forge-ci-status --jobs <owner/repo> <full sha> prints one JSON array, one entry per run of that commit:
 # {"id", "workflow" (the workflow file), "status", "started", "jobs": [{"name", "status", "attempt"}]}. Exit 0, 1 when
@@ -251,7 +254,21 @@ while :; do
   [ "$page" -le 20 ] || break
 done
 rm -f "$next_all"
+# No run, and only the declaration changed: the parent, else empty (see the header). A commit that cannot be read, has more
+# than one parent or changes any other file stays "no run". The two older names stood there for an hour on 2026-12-31.
+parent=
+if [ "$(cat "$all_file")" = '[]' ]; then
+  parent=$(get "git/commits/$full?stat=false&verification=false&files=true" 2> /dev/null | jq -r '
+    select((.parents | length) == 1 and (.files | length) > 0)
+    | select([.files[].filename] - [".holds", ".holds.toml", ".ci/holds.toml"] == [])
+    | .parents[0].sha' 2> /dev/null) || parent=
+fi
 unset tok
+if [[ $parent =~ ^[0-9a-f]{40}$ ]]; then
+  rm -f "$all_file" "$toml_file"
+  echo "forge-ci-status: ${full:0:12} changes only the declaration (.holds) and has no run: asking its parent ${parent:0:12}" >&2
+  exec "$0" "$repo" "$parent"
+fi
 # The newest run of each workflow (highest run id) decides; the older ones are listed as superseded.
 rows=$(jq -r 'group_by(.workflow_id // .title // "?") | map(max_by(.id // .run_number // 0)) | sort_by(-(.id // .run_number // 0)) | .[]
   | [(.commit_sha // "?")[0:7], (.workflow_id // .title // "?"), .status, ((.updated // "")[0:19])] | @tsv' "$all_file" 2> /dev/null) || fail1 "forge-ci-status: cannot read the runs of $repo at ${full:0:12}"
